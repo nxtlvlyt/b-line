@@ -1631,7 +1631,7 @@ struct Server::Impl final : core::EventSink {
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
       sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
       if (!sp.constraint)
-        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format"});
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;

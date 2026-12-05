@@ -130,6 +130,11 @@ numbers.
   `XEN_OTHER_CONTAINERS_OK=1` skips it. The launcher's own check (`tools/launch`) is unchanged.
   The check is `xen_gpu_containers` in the new `scripts/container-check.sh`. `start-server.sh` also refuses an
   `XEN_UNCOMPRESSED` other than `peer`, `all` or `none` before launch (the engine does the same, later and less friendly).
+- Structured output: a JSON schema's string `pattern` is supported instead of answering 400 (`src/text/json_regex.cpp`:
+  the ECMA-262 subset without lookaround, backreferences or `\b`, compiled to a byte DFA over the decoded value; ^ / $
+  only at the ends of top-level alternatives). It also applies to a `tool_choice` named / required tool's parameters,
+  where agents such as omp put patterns. A schema the grammar cannot express under `tool_choice` now answers 400 with
+  `param` `tool_choice` instead of `response_format`.
 - `scripts/oneapi-env.sh`: a component-layout oneAPI with neither the umbrella folder nor `setvars.sh` is found through
   `compiler/2026.2*` / `compiler/latest` (and `dnnl/...`).
 

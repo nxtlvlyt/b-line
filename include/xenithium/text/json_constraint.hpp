@@ -11,9 +11,12 @@
 // required one must appear), and additionalProperties defaults to false; an object schema without
 // a "properties" keyword accepts any object. Whitespace is allowed between tokens inside the value, at
 // most 32 bytes per run (a greedy model would otherwise emit whitespace until max_tokens), and not
-// before or after the root value. Not supported (400 at compile):
-// pattern, patternProperties, prefixItems, not, if/then/else, enum/const sets over 64 values,
-// more than 64 properties in one object, property names that need JSON escapes, nesting over 24.
+// before or after the root value. A string's "pattern" (json_regex.hpp) is matched on its decoded value; there a
+// \uXXXX escape may not be a surrogate (a character outside the BMP is written as its UTF-8 bytes), and the bytes
+// must be valid UTF-8. Not supported (400 at compile): patternProperties, prefixItems, not, if/then/else, a
+// pattern json_regex.hpp refuses, patterns over 16384 DFA states in one schema, enum/const sets over 64 values, more than 64 properties in one object, property
+// names that need JSON escapes, nesting over 24.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <cstdint>

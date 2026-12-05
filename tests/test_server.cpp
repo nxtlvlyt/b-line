@@ -3094,6 +3094,22 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
       {R"({"type":"object","properties":{"t":{"const":"fixed"},"l":{"type":"array","items":{"type":"boolean"}}},"required":["t","l"]})", false,
        {R"({"t":"fixed","l":[true,false,true]})", R"({"t":"fixed","l":[]})"}, {R"({"t":"other","l":[]})", R"({"t":"fixed","l":[null]})"}},
       {R"(["yes","no","not sure","n"])", true, {"yes", "no", "not sure", "n"}, {"maybe", " yes", "yes!", "nope", "yes ", "\nno"}},
+      // pattern: omp's bash tool (a service name: empty / blank, or 1-48 of [A-Za-z0-9._-] not starting with . _ -)
+      {R"({"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","pattern":"^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$"}},"required":["command"],"additionalProperties":false})", false,
+       {R"({"command":"ls","name":"web-1.v2_x"})", R"({"command":"ls"})", R"({"command":"ls","name":""})", R"({"command":"ls","name":"  \t"})",
+        R"({"command":"ls","name":"a23456789012345678901234567890123456789012345678"})"},
+       {R"({"command":"ls","name":"-x"})", R"({"command":"ls","name":"a b"})", R"({"command":"ls","name":"a234567890123456789012345678901234567890123456789"})",
+        R"({"command":"ls","name":"é"})"}},
+      {R"({"type":"string","pattern":"^[0-9]{3}-[0-9]{4}$"})", false, {R"("555-1234")"}, {R"("5551234")", R"("555-12345")", R"("x555-1234")", R"("")"}},
+      {R"({"type":"string","pattern":"ab"})", false, {R"("xxabyy")", R"("ab")", R"("éab")"}, {R"("a")", R"("ba")", R"("")"}},  // unanchored: anywhere
+      {R"({"type":"string","pattern":"^a\\nb$|^\\/$"})", false, {R"("a\nb")", R"("a\u000ab")", R"("\/")", R"("/")"}, {R"("anb")", R"("a\\nb")"}},  // escapes decoded
+      {R"({"type":"string","pattern":"^é+$"})", false, {R"("é")", R"("\u00e9é\u00E9")"}, {R"("\u00e8")", R"("e")", R"("\u0065")", R"("")"}},
+      {R"({"type":"string","pattern":"^[α-ω]{2}[^a-z]$"})", false, {R"("αβZ")", R"("ωω😀")"}, {R"("αβz")", R"("ab1")", R"("α")"}},
+      {R"({"type":"string","pattern":"^.$"})", false, {R"("😀")", R"("x")"}, {R"("\ud83d\ude00")", R"("\n")", R"("xy")"}},  // no surrogate escapes
+      {R"({"enum":["ab","cd",1],"pattern":"^a"})", false, {R"("ab")", "1"}, {R"("cd")"}},
+      {R"({"pattern":"^x"})", false, {R"("xy")", "3", "null", "[1]"}, {R"("yx")"}},  // no type: strings must match, other values pass
+      {R"({"type":["string","null"],"pattern":"^[a-z]+$","maxLength":3})", false, {R"("abc")", "null"}, {R"("abcd")", R"("")", R"("A")"}},
+      {R"({"type":"string","pattern":"^(?:foo|ba(?<x>r|z))+?\\d?$"})", false, {R"("foobar")", R"("baz7")", R"("foo")"}, {R"("fooba")", R"("")", R"("foo77")"}},
   };
   int good = 0, good_total = 0, bad = 0, bad_total = 0, computed = 0;
   std::string first_fail;
@@ -3140,11 +3156,26 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
   expect(good == good_total, label + ": every valid document is offered token by token, ends complete, no dead state (" + std::to_string(good) + " / " +
                                  std::to_string(good_total) + ")" + (first_fail.empty() ? "" : "; " + first_fail));
   expect(bad == bad_total, label + ": every invalid document is refused (" + std::to_string(bad) + " / " + std::to_string(bad_total) + ")");
-  {
+  {  // what a pattern may not use is refused with a reason that names it
+    const std::vector<std::pair<const char *, const char *>> refused = {
+        {"(?=a)b", "lookaround"}, {"(a)\\\\1", "backreference"}, {"a^", "'^'"}, {"a$b", "'$'"}, {"\\\\bx", "word boundar"}, {"[a-", "']'"},
+        {"(a", "')'"}, {"a)", "')'"}, {"a{3,2}", "m < n"}, {"a{2000}", "above"}, {"[^\\\\s\\\\S]", "matches no string"}, {"\\\\p{L}", "property"},
+        {"\\\\ud800", "surrogate"}, {"\\\\q", "escape"}, {"*a", "nothing to repeat"}};
+    int ok = 0;
+    std::string miss;
+    for (const auto &[pat, why] : refused) {
+      json::Value s;
+      json::parse(std::string(R"({"type":"string","pattern":")") + pat + "\"}", s);
+      std::string err;
+      if (!text::compile_json_constraint(s, false, cv, -1, err) && err.find(why) != std::string::npos) ++ok;
+      else if (miss.empty()) miss = std::string(pat) + ": " + (err.empty() ? "compiled" : err);
+    }
+    expect(ok == static_cast<int>(refused.size()), label + ": an unsupported pattern is refused with a reason (" + std::to_string(ok) + " / " +
+                                                       std::to_string(refused.size()) + ")" + (miss.empty() ? "" : "; " + miss));
     json::Value s;
-    json::parse(R"({"type":"string","pattern":"a+"})", s);
+    json::parse(R"({"type":"string","not":{"const":"x"}})", s);
     std::string err;
-    expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("pattern") != std::string::npos, label + ": pattern is refused with a reason");
+    expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("'not'") != std::string::npos, label + ": not is still refused with a reason");
   }
   {  // whitespace runs are capped (a greedy model cannot stall on spaces)
     json::Value s;
@@ -3209,6 +3240,17 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     const double warm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     std::printf("%s: %zu-token document: %d states computed in %.1f ms (%.2f ms each); again, cached: %.2f ms (%d computed)\n", label.c_str(), ids.size(),
                 r1.masks_computed, cold, r1.masks_computed ? cold / r1.masks_computed : 0.0, warm, r2.masks_computed);
+    // the same with omp's bash tool schema (a pattern: no plain-string shortcut inside "name")
+    json::parse(R"({"type":"object","properties":{"command":{"type":"string"},"name":{"type":"string","pattern":"^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$"}},"required":["command"]})", s);
+    const auto t2 = std::chrono::steady_clock::now();
+    const auto ps = text::compile_json_constraint(s, false, cv, -1, err);
+    const double compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+    const auto pids = tok.encode(R"({"command": "npm run dev -- --port 5173", "name": "frontend-dev.server_01"})");
+    const auto t3 = std::chrono::steady_clock::now();
+    const auto r3 = ps ? text::walk_constraint(*ps, pids) : text::WalkResult{};
+    const double pat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t3).count();
+    std::printf("%s: pattern schema compiled in %.2f ms; %zu-token document: %d states computed in %.1f ms (%.2f ms each)\n", label.c_str(), compile_ms, pids.size(),
+                r3.masks_computed, pat_ms, r3.masks_computed ? pat_ms / r3.masks_computed : 0.0);
   }
   (void)computed;
 }
@@ -4214,8 +4256,8 @@ void test_server(const std::string &tokdir) {
     int st = 0;
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_regex\":\"a+\"}", &st);
     expect(st == 400, "server: guided_regex answers 400");
-    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_json\":{\"type\":\"string\",\"pattern\":\"a\"}}", &st);
-    expect(st == 400, "server: a schema with pattern answers 400");
+    post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"guided_json\":{\"type\":\"string\",\"pattern\":\"(?=a)\"}}", &st);
+    expect(st == 400, "server: a schema with a pattern the grammar cannot express (lookahead) answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":0}", &st);
     expect(st == 400, "server: max_tokens 0 answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"model\":\"other\"}", &st);
@@ -4325,6 +4367,33 @@ void test_server(const std::string &tokdir) {
     const std::string *args = fn ? fn->get_string("arguments") : nullptr;
     expect(st == 200 && fn && *fn->get_string("name") == "get_date" && args && !args->empty() && args->front() == '{',
            "server + batch engine: a named tool_choice -> that function, its arguments the guided JSON text, starting at \"{\" (" + (args ? *args : std::string("?")) + ")");
+    // a named tool whose parameters have a pattern: the arguments match it
+    const std::string ptools = "[{\"type\":\"function\",\"function\":{\"name\":\"svc\",\"parameters\":{\"type\":\"object\",\"properties\":"
+                               "{\"name\":{\"type\":\"string\",\"pattern\":\"^[a-z][a-z0-9-]{1,3}$\"}},\"required\":[\"name\"]}}}]";
+    v = post(r3.base + "/v1/chat/completions",
+             "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"max_tokens\":200,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false},"
+             "\"tools\":" + ptools + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"svc\"}}}",
+             &st);
+    c = v.get_array("choices");
+    msg = c && !c->arr.empty() ? c->arr[0].get_object("message") : nullptr;
+    calls = msg ? msg->get_array("tool_calls") : nullptr;
+    fn = calls && calls->arr.size() == 1 ? calls->arr[0].get_object("function") : nullptr;
+    args = fn ? fn->get_string("arguments") : nullptr;
+    json::Value pargs;
+    const std::string *pname = args && json::parse(*args, pargs) ? pargs.get_string("name") : nullptr;
+    bool pname_ok = pname && pname->size() >= 2 && pname->size() <= 4 && (*pname)[0] >= 'a' && (*pname)[0] <= 'z';
+    for (size_t i = 1; pname_ok && i < pname->size(); ++i) pname_ok = std::islower(static_cast<unsigned char>((*pname)[i])) || std::isdigit(static_cast<unsigned char>((*pname)[i])) || (*pname)[i] == '-';
+    expect(st == 200 && pname_ok, "server + batch engine: a named tool_choice with a pattern in its schema -> arguments that match it (" + json::dump(v).substr(0, 600) + ")");
+    // a tool schema the grammar cannot express: the 400 names tool_choice, not response_format
+    const std::string ntools = "[{\"type\":\"function\",\"function\":{\"name\":\"svc\",\"parameters\":{\"type\":\"object\",\"properties\":"
+                               "{\"name\":{\"not\":{\"const\":\"x\"}}}}}}]";
+    v = post(r3.base + "/v1/chat/completions",
+             "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"max_tokens\":20,\"tools\":" + ntools +
+                 ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"svc\"}}}",
+             &st);
+    const json::Value *eo = v.get_object("error");
+    const std::string *eparam = eo ? eo->get_string("param") : nullptr;
+    expect(st == 400 && eparam && *eparam == "tool_choice", "server: a forced tool's schema that cannot compile is a 400 with param tool_choice (" + json::dump(v).substr(0, 300) + ")");
     r3.srv->stop();
     r3.th.join();
     be.stop();
