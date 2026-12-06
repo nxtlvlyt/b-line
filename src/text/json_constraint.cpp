@@ -1,3 +1,4 @@
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/text/json_constraint.hpp"
 
 #include <algorithm>
@@ -6,6 +7,8 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+
+#include "xenithium/text/json_regex.hpp"
 
 namespace xenithium::text {
 
@@ -17,6 +20,7 @@ constexpr int kMaxNumDigits = 24;  // digits per number part
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
 constexpr size_t kMaxConfigs = 32;
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
+constexpr size_t kMaxSchemaRegexStates = 16384;  // all of a schema's pattern DFAs (1 KB each state: 16 MB at most)
 
 // ---------------------------------------------------------------- the compiled schema
 
@@ -38,6 +42,7 @@ struct Node {
   int64_t min_items = 0, max_items = -1;
   // string
   int64_t min_len = 0, max_len = -1;
+  int re = -1;  // "pattern": its DFA in Grammar::res
   // literals: raw bytes each (JSON text, or a guided_choice's text)
   std::vector<std::string> lits;
   // union
@@ -63,6 +68,8 @@ class Compiler {
     nodes_[0].branches = {1, 2, 3, 4, 5};
   }
   std::vector<Node> nodes_;
+  std::vector<RegexDfa> res_;  // the patterns' DFAs (Node::re)
+  size_t re_states_ = 0;
   std::string err;
 
   int add(Node n) {
@@ -75,10 +82,18 @@ class Compiler {
     if (depth > kMaxDepth) return fail("the schema nests deeper than " + std::to_string(kMaxDepth));
     if (s.is_bool()) return s.b ? 0 : fail("a false schema matches nothing");
     if (!s.is_object()) return fail("a schema must be an object or a boolean");
-    for (const char *k : {"pattern", "patternProperties", "prefixItems", "not", "if", "then", "else"})
+    for (const char *k : {"patternProperties", "prefixItems", "not", "if", "then", "else"})
       if (s.get(k)) return fail(std::string("the schema keyword '") + k + "' is not supported");
     if (const std::string *ref = s.get_string("$ref")) return compile_ref(*ref, depth);
+    // const / enum with a pattern: a string value must match it too (other types are not strings: kept)
+    const RegexDfa *pat = nullptr;
+    RegexDfa pat_dfa;
+    if (const std::string *pt = s.get_string("pattern"); pt && (s.get("const") || s.get("enum"))) {
+      if (!compile_regex(*pt, pat_dfa, err)) return 0;
+      pat = &pat_dfa;
+    }
     if (const json::Value *c = s.get("const")) {
+      if (pat && c->is_string() && !regex_matches(*pat, c->str)) return fail("const does not match the schema's pattern");
       Node n;
       n.k = K::literals;
       n.lits.push_back(json::dump(*c));
@@ -89,7 +104,9 @@ class Compiler {
       if (e->arr.size() > kMaxLits) return fail("enum has more than " + std::to_string(kMaxLits) + " values");
       Node n;
       n.k = K::literals;
-      for (const auto &v : e->arr) n.lits.push_back(json::dump(v));
+      for (const auto &v : e->arr)
+        if (!pat || !v.is_string() || regex_matches(*pat, v.str)) n.lits.push_back(json::dump(v));
+      if (n.lits.empty()) return fail("no enum value matches the schema's pattern");
       return add(std::move(n));
     }
     for (const char *k : {"anyOf", "oneOf"})
@@ -108,6 +125,12 @@ class Compiler {
     if (!t) {
       if (s.get("properties") || s.get("additionalProperties") || s.get("required")) return compile_typed(s, "object", depth);
       if (s.get("items")) return compile_typed(s, "array", depth);
+      if (s.get("pattern")) {  // any value; a string must match
+        Node n;
+        n.k = K::union_;
+        n.branches = {1, 2, compile_typed(s, "string", depth), 4, 5};
+        return add(std::move(n));
+      }
       return 0;  // no constraint: any value
     }
     if (t->is_string()) return compile_typed(s, t->str, depth);
@@ -207,6 +230,16 @@ class Compiler {
       n.max_len = int_of(s.get("maxLength"), -1);
       if (n.max_len >= 0 && n.max_len < n.min_len) return fail("maxLength < minLength");
       if (n.min_len > 60000 || n.max_len > 60000) return fail("minLength / maxLength above 60000");
+      if (const json::Value *pv = s.get("pattern")) {
+        if (!pv->is_string()) return fail("pattern must be a string");
+        RegexDfa d;
+        std::string e;
+        if (!compile_regex(pv->str, d, e)) return fail(e);
+        re_states_ += d.states();
+        if (re_states_ > kMaxSchemaRegexStates) return fail("the schema's patterns need more than " + std::to_string(kMaxSchemaRegexStates) + " states together");
+        n.re = static_cast<int>(res_.size());
+        res_.push_back(std::move(d));
+      }
       return add(std::move(n));
     }
     if (type == "number") return 4;
@@ -245,8 +278,8 @@ struct Frame {
   uint8_t t = 0, ph = 0;
   uint16_t a = 0;  // obj: chosen property (O_KEY_DONE / O_VALUE), 0xffff = an additional key; arr: items; str: chars; num: digits; lit / key: position
   uint16_t b = 0;  // obj: next property index (ordered); str: 1 = a key string of the object below
-  uint16_t pad = 0;
-  uint32_t pad2 = 0;  // no implicit padding: frames are compared and hashed as bytes
+  uint16_t u = 0;  // str with a pattern: the \uXXXX escape's digits so far
+  uint32_t rs = 0;  // str with a pattern: the DFA state (no implicit padding: frames are compared and hashed as bytes)
   uint64_t m = 0;  // lit / key: candidate mask
 };
 static_assert(sizeof(Frame) == 24, "Frame has no padding bytes");
@@ -269,12 +302,34 @@ struct Config {
 
 struct Grammar {
   std::vector<Node> nodes;
+  std::vector<RegexDfa> res;
   int root = 0;
 
   static void add(std::vector<Config> &out, const Config &c) {
     for (const auto &o : out)
       if (o.same(c)) return;
     if (out.size() < kMaxConfigs) out.push_back(c);
+  }
+
+  // The DFA state after code point cp's UTF-8 bytes from s, -1 = no match can follow.
+  static int32_t re_step_cp(const RegexDfa &d, int32_t s, uint32_t cp) {
+    uint8_t o[4];
+    int n;
+    if (cp < 0x80) {
+      o[0] = static_cast<uint8_t>(cp);
+      n = 1;
+    } else if (cp < 0x800) {
+      o[0] = static_cast<uint8_t>(0xC0 | (cp >> 6));
+      o[1] = static_cast<uint8_t>(0x80 | (cp & 63));
+      n = 2;
+    } else {
+      o[0] = static_cast<uint8_t>(0xE0 | (cp >> 12));
+      o[1] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 63));
+      o[2] = static_cast<uint8_t>(0x80 | (cp & 63));
+      n = 3;
+    }
+    for (int i = 0; i < n && s >= 0; ++i) s = d.step(s, o[i]);
+    return s;
   }
 
   // A value of `node` starts with byte b at the top of c (the VAL frame there is replaced).
@@ -305,6 +360,7 @@ struct Grammar {
         if (b != '"') return;
         f.t = F_STR;
         f.ph = S_NORMAL;
+        if (n.re >= 0) f.rs = static_cast<uint32_t>(res[static_cast<size_t>(n.re)].start);
         c.ws = 0;
         add(out, c);
         return;
@@ -513,10 +569,19 @@ struct Grammar {
       case F_STR: {
         const Node &n = nodes[f.node];
         const bool bounded = n.min_len > 0 || n.max_len >= 0;
+        // a pattern sees the decoded value: the bytes as they are, an escape's character once it is complete
+        const RegexDfa *re = n.re >= 0 ? &res[static_cast<size_t>(n.re)] : nullptr;
+        auto step = [&](uint8_t v) {
+          const int32_t t = re->step(static_cast<int32_t>(f.rs), v);
+          if (t < 0) return false;
+          f.rs = static_cast<uint32_t>(t);
+          return true;
+        };
         switch (f.ph) {
           case S_NORMAL:
             if (b == '"') {
               if (bounded && f.a < n.min_len) return;
+              if (re && !re->accept[f.rs]) return;
               if (f.b == 1) {  // a free key: the object below takes it
                 --c.depth;
                 c.top().ph = O_KEY_DONE;
@@ -533,16 +598,45 @@ struct Grammar {
               f.a = static_cast<uint16_t>(std::min<int>(f.a + 1, 65535));
             }
             if (b == '\\') f.ph = S_ESC;
+            else if (re && !step(b)) return;
             add(out, c);
             return;
           case S_ESC:
-            if (b == 'u') f.ph = S_U1;
-            else if (std::strchr("\"\\/bfnrt", b) && b) f.ph = S_NORMAL;
-            else return;
+            if (b == 'u') {
+              f.ph = S_U1;
+              f.u = 0;
+            } else if (std::strchr("\"\\/bfnrt", b) && b) {
+              f.ph = S_NORMAL;
+              if (re) {
+                static const char from[] = "\"\\/bfnrt", to[] = "\"\\/\b\f\n\r\t";
+                if (!step(static_cast<uint8_t>(to[std::strchr(from, b) - from]))) return;
+              }
+            } else {
+              return;
+            }
             add(out, c);
             return;
           default:  // \uXXXX
             if (!std::isxdigit(b)) return;
+            if (re) {
+              // the digits so far must leave a code point the pattern can take (no surrogates: a pair is not
+              // followed here); the last one steps the DFA by its UTF-8 bytes
+              const int digits = f.ph - S_U1 + 1;
+              const uint32_t v = (static_cast<uint32_t>(f.u) << 4) | static_cast<uint32_t>(std::isdigit(b) ? b - '0' : (b | 0x20) - 'a' + 10);
+              const int rest = 4 - digits;
+              const uint32_t lo = v << (4 * rest), hi = lo + (1u << (4 * rest)) - 1;
+              int32_t to = -1;
+              for (uint32_t cp = lo; cp <= hi && to < 0; ++cp) {
+                if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+                to = re_step_cp(*re, static_cast<int32_t>(f.rs), cp);
+              }
+              if (to < 0) return;
+              f.u = static_cast<uint16_t>(v);
+              if (digits == 4) {
+                f.rs = static_cast<uint32_t>(to);
+                f.u = 0;
+              }
+            }
             f.ph = f.ph == S_U4 ? S_NORMAL : static_cast<uint8_t>(f.ph + 1);
             add(out, c);
             return;
@@ -829,13 +923,13 @@ class Spec final : public core::ConstraintSpec {
     const auto &V = vocab();
     std::vector<uint64_t> m(static_cast<size_t>((V.vocab + 63) / 64), 0);
     auto allow = [&](int32_t id) { m[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
-    // A plain string (no length bounds, not in an escape): every plain token keeps it; walk only the
+    // A plain string (no length bounds or pattern, not in an escape): every plain token keeps it; walk only the
     // tokens with a quote / backslash / control byte.
     bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
     if (plain) {
       const Frame &f = set[0].f[set[0].depth - 1];
       const Node &n = g_.nodes[f.node];
-      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0;
+      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0 && n.re < 0;
     }
     if (plain) {
       m = V.plain;
@@ -956,6 +1050,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
       return nullptr;
     }
     g.nodes = std::move(c.nodes_);
+    g.res = std::move(c.res_);
     g.root = root;
   }
   return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after);
