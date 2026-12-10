@@ -18,6 +18,10 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Unreleased
+
+- The opt-in `XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens` setting caps generated tokens, including reasoning, for Chat Completions, Responses and Completions. The launcher exposes it as **Max output**. `0` disables the cap.
+
 ## rc7 (Dec 2026, Eastern, unreleased): prebuilt engine path, native downloader with import-local, community rows
 
 Nothing below changes what the server answers. Defaults: step 3 uses the prebuilt engine when the pin matches your machine (`rc7-pin`: the engine built from the tag `bline-rc7`, asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, sha256 `71d8f9c7ada9be7f8659c7226a4a5933d7d3e5a6a6e1046043cff023c4c9d3f2`) and compiles otherwise; the model download is still the Hugging Face tool.

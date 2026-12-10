@@ -4766,6 +4766,65 @@ void test_context_error(const std::string &tokdir) {
   r.th.join();
 }
 
+void test_output_token_limit(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 256;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 1;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+               [](xenithium::server::Config &cfg) { cfg.max_output_tokens = 8; });
+
+  json::Value model;
+  auto h = xenithium::http::request("GET", r.base + "/v1/models/test-model", "", 10);
+  json::parse(h.body, model);
+  const auto *limit = model.get("max_output_tokens");
+  expect(h.status == 200 && limit && limit->num == 8, "server: model detail reports the configured output cap");
+
+  const std::string messages = R"({"messages":[{"role":"user","content":"hi"}],"ignore_eos":true)";
+  const std::string input = R"({"input":"hi","ignore_eos":true)";
+  const std::string prompt = R"({"prompt":[5],"ignore_eos":true)";
+  for (const auto &[route, body, field, usage_field] : {
+           std::tuple<std::string, std::string, std::string, std::string>{"/v1/chat/completions", messages, "max_completion_tokens", "completion_tokens"},
+           {"/v1/responses", input, "max_output_tokens", "output_tokens"},
+           {"/v1/completions", prompt, "max_tokens", "completion_tokens"}}) {
+    int st = 0;
+    for (const std::string &params : {std::string{}, ",\"" + field + "\":8"}) {
+      const auto v = post(r.base + route, body + params + "}", &st);
+      const auto *usage = v.get_object("usage");
+      const auto *tokens = usage ? usage->get(usage_field) : nullptr;
+      expect(st == 200 && tokens && tokens->num == 8,
+             "server: " + route + (params.empty() ? " defaults to" : " accepts") + " the configured output cap");
+    }
+    const auto v = post(r.base + route, body + ",\"" + field + "\":9}", &st);
+    const auto *error = v.get_object("error");
+    const auto *message = error ? error->get_string("message") : nullptr;
+    const auto *param = error ? error->get_string("param") : nullptr;
+    expect(st == 400 && message && *message == "max_tokens 9 is over the server limit of 8 tokens." &&
+               param && *param == "max_tokens",
+           "server: " + route + " reports the requested tokens and the configured output cap");
+  }
+  int st = 0;
+  post(r.base + "/v1/chat/completions", messages + R"(,"max_tokens":9,"max_completion_tokens":8})", &st);
+  expect(st == 200, "server: output cap respects max_completion_tokens precedence");
+
+  std::string ids = "[5";
+  for (int i = 1; i < 255; ++i) ids += ",5";
+  const auto v = post(r.base + "/v1/completions", "{\"prompt\":" + ids + "],\"max_tokens\":2}", &st);
+  const auto *error = v.get_object("error");
+  const auto *message = error ? error->get_string("message") : nullptr;
+  expect(st == 400 && message && message->find("maximum context length is 256 tokens") != std::string::npos,
+         "server: the configured output cap still requires the request to fit the context");
+}
+
 void test_prefix_mark(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -6634,6 +6693,7 @@ int main() {
   test_health_readiness(dir);
   test_prefix_mark(dir);
   test_context_error(dir);
+  test_output_token_limit(dir);
   test_reasoning_wiring(dir);
   test_images(dir);
   test_responses(dir);

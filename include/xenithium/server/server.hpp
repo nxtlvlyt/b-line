@@ -123,6 +123,8 @@ struct Config {
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;
+  // Maximum generated tokens per API request, including reasoning. 0 = disabled.
+  int max_output_tokens = 0;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

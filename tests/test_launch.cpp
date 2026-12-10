@@ -138,6 +138,11 @@ void test_catalog(const std::string &root) {
   expect(all, "every start-server.sh variable is in the catalog with its default (" + std::to_string(vars.size()) + ")");
   const Spec *port = cat.find("XEN_PORT");
   expect(port && port->def == "8000" && port->flag == "--port" && !port->help.empty(), "XEN_PORT: default, flag and help from the script and docs");
+  const Spec *output = cat.find("XEN_MAX_OUTPUT_TOKENS");
+  expect(output && output->kind == Kind::Int && output->def == "0" && output->flag == "--max-output-tokens" &&
+             check_value(*output, "0", "qwen38", root).empty() && check_value(*output, "65536", "qwen38", root).empty() &&
+             !check_value(*output, "-1", "qwen38", root).empty() && !check_value(*output, "2147483648", "qwen38", root).empty(),
+         "XEN_MAX_OUTPUT_TOKENS: optional nonnegative integer cap, off by default");
   const Spec *hot = cat.find("XEN_HOT_RANK");
   expect(hot && hot->def == "auto" && hot->path_auto, "XEN_HOT_RANK keeps its ${X-default} default (auto: the model's own ranking)");
   expect(!cat.find("XEN_ROUTE_STATE"), "XEN_ROUTE_STATE is gone (round 169: the ranking file is recorded while serving)");

@@ -277,6 +277,14 @@ namespace xenithium::server_cli {
 
 namespace {
 
+int parse_nonnegative_int(const char *v) {
+  char *end = nullptr;
+  errno = 0;
+  const long long x = std::strtoll(v, &end, 10);
+  if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
+  return static_cast<int>(x);
+}
+
 struct Flag {
   std::string_view name, arg;  // arg empty = a switch without a value
   std::function<void(const std::string &)> set;
@@ -305,6 +313,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       // sequences, KV, cards
       {"--slots", "N", i32(o.slots)},
       {"--context", "N", i64(o.context)},
+      {"--max-output-tokens", "N", [&o](const std::string &v) { o.max_output_tokens = parse_nonnegative_int(v.c_str()); }},
       {"--kv-pool-tokens", "auto|N", str(kv_pool)},
       {"--kv", "int8|bf16|int8-v4|int8-v4h", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
@@ -522,6 +531,8 @@ int validate(const serve::Options &o) {
     return bad("--host takes an address (127.0.0.1 is the default: this machine only; 0.0.0.0 or this machine's own address opens the API to the network, and then --api-key-file is required)");
   if (o.host.find_first_not_of("0123456789.") == std::string::npos && !valid_ipv4(o.host))
     return bad(("--host: " + o.host + " is not an IPv4 address (four parts of 0..255); give an address or a host name getaddrinfo resolves").c_str());
+  if (o.max_output_tokens < 0)
+    return bad("--max-output-tokens / XEN_MAX_OUTPUT_TOKENS takes a nonnegative integer (0 = off)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
   if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
@@ -675,13 +686,8 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
   }
   const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
-  const auto parse_env_int = [](const char *v) -> int {
-    char *end = nullptr;
-    errno = 0;
-    const long long x = std::strtoll(v, &end, 10);
-    if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
-    return static_cast<int>(x);
-  };
+  if (!given("--max-output-tokens"))
+    if (const char *v = std::getenv("XEN_MAX_OUTPUT_TOKENS"); v && *v) o.max_output_tokens = parse_nonnegative_int(v);
   const auto parse_env_double = [](const char *v) -> double {
     char *end = nullptr;
     errno = 0;
@@ -697,10 +703,10 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = parse_env_double(v);
   // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
   if (!given("--prefill-burst-min") && o.pf_burst_min == 0)
-    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_env_int(v);
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_nonnegative_int(v);
   // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
   if (!given("--thinking-budget") && o.thinking_budget == 0)
-    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_env_int(v);
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_nonnegative_int(v);
   if (!given("--thinking-budget-table") && o.thinking_budget_table.empty())
     if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
   // c171: the repetition stop the same way; --repetition-detection wins (also an explicit "off")

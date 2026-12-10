@@ -354,6 +354,7 @@ int server_main(int argc, char **argv) {
   scfg.sse_keepalive_ms = o.sse_keepalive_ms;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
+  scfg.max_output_tokens = o.max_output_tokens;
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());

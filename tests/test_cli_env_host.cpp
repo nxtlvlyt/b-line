@@ -22,7 +22,7 @@ int parse_line(const std::vector<const char *> &args, xenithium::serve::Options 
   return xenithium::server_cli::parse(static_cast<int>(argv.size()), argv.data(), o);
 }
 void clear_env() {
-  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS"})
+  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
     unsetenv(k);
 }
 }  // namespace
@@ -32,16 +32,16 @@ int main() {
   {
     xenithium::serve::Options o;
     expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && std::fabs(o.drafter_cut - 0.02) < 1e-9 &&
-               o.sample_threads == 4 && o.kv_split == "heads" && o.prefix_live == 0 && !o.prefill_graphs,
+               o.sample_threads == 4 && o.kv_split == "heads" && o.prefix_live == 0 && !o.prefill_graphs && o.max_output_tokens == 0,
            "defaults unchanged when env is unset");
   }
   // Empty env vars keep defaults
-  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS"})
+  for (const char *k : {"XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS", "XEN_MAX_OUTPUT_TOKENS"})
     setenv(k, "", 1);
   {
     xenithium::serve::Options o;
     expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && std::fabs(o.drafter_cut - 0.02) < 1e-9 &&
-               o.sample_threads == 4 && o.kv_split == "heads" && o.prefix_live == 0 && !o.prefill_graphs,
+               o.sample_threads == 4 && o.kv_split == "heads" && o.prefix_live == 0 && !o.prefill_graphs && o.max_output_tokens == 0,
            "empty env vars keep defaults");
   }
   // Env sets every switch when CLI flag is omitted (including XEN_DRAFTER_CUT=0 overriding 0.02)
@@ -50,20 +50,21 @@ int main() {
   setenv("XEN_KV_SPLIT", "tokens", 1);
   setenv("XEN_PREFIX_LIVE", "1", 1);
   setenv("XEN_PREFILL_GRAPHS", "1", 1);
+  setenv("XEN_MAX_OUTPUT_TOKENS", "65536", 1);
   {
     xenithium::serve::Options o;
     expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.drafter_cut == 0.0 && o.sample_threads == 8 &&
-               o.kv_split == "tokens" && o.prefix_live == 1 && o.prefill_graphs,
+               o.kv_split == "tokens" && o.prefix_live == 1 && o.prefill_graphs && o.max_output_tokens == 65536,
            "env overrides defaults when CLI flags are omitted");
   }
   // Explicit CLI flags win over env (including explicit 0 / heads)
   {
     xenithium::serve::Options o;
     expect(parse_line({"xenithium-server", "--model", "/tmp", "--drafter-cut", "0.05", "--sample-threads", "2", "--kv-split",
-                       "heads", "--prefix-live", "0", "--prefill-graphs", "0"},
+                       "heads", "--prefix-live", "0", "--prefill-graphs", "0", "--max-output-tokens", "0"},
                       o) == -1 &&
                std::fabs(o.drafter_cut - 0.05) < 1e-9 && o.sample_threads == 2 && o.kv_split == "heads" && o.prefix_live == 0 &&
-               !o.prefill_graphs,
+               !o.prefill_graphs && o.max_output_tokens == 0,
            "CLI flags win over env values");
   }
   // CLI --drafter-cut 0 wins over non-zero env
@@ -102,6 +103,13 @@ int main() {
   bad_env("XEN_PREFIX_LIVE", "yes", "XEN_PREFIX_LIVE=yes exits 2");
   bad_env("XEN_PREFILL_GRAPHS", "2", "XEN_PREFILL_GRAPHS=2 exits 2");
   bad_env("XEN_PREFILL_GRAPHS", "on", "XEN_PREFILL_GRAPHS=on exits 2");
+
+  for (const char *v : {"-1", "16x", "2147483648"}) {
+    bad_env("XEN_MAX_OUTPUT_TOKENS", v, std::string("invalid XEN_MAX_OUTPUT_TOKENS=") + v + " exits 2");
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--max-output-tokens", v}, o) == 2,
+           std::string("invalid --max-output-tokens ") + v + " exits 2");
+  }
 
   clear_env();
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);

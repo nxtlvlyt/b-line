@@ -148,6 +148,11 @@ const char *brief_of(std::string_view key) {
        "- flint needs no YaRN.\n"
        "\n"
        "Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does."},
+      {"XEN_MAX_OUTPUT_TOKENS",
+       "Per-request cap on generated tokens, including reasoning. `0` disables the cap. Applies to Chat Completions, Responses and Completions. Requests that explicitly exceed it get HTTP 400. "
+       "Omitted limits use the endpoint default bounded by the cap. The context limit still applies. "
+       "Chat Completions that reach the cap report `finish_reason: \"length\"`, including when a tool call is cut short. "
+       "When enabled, `GET /v1/models` and `GET /v1/models/{id}` report `max_output_tokens`. For example, set `XEN_MAX_OUTPUT_TOKENS=65536`."},
       {"XEN_KV_POOL_TOKENS",
        "The size of the KV pool: one block of KV memory shared by all slots, so a long conversation can use the room the others leave free.\n"
        "\n"
@@ -1617,6 +1622,14 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_CONTEXT", "Max context", cap, Kind::Int);
     s.lo = 256;
     s.choices = {"8192", "32768", "65536", "131072", "262144", "524288", "1048576"};
+    s.unit = "tokens";
+  }
+  {
+    auto &s = add("XEN_MAX_OUTPUT_TOKENS", "Max output", cap, Kind::Int);
+    s.lo = 0;
+    s.hi = INT_MAX;
+    s.choices = {"0", "65536"};
+    s.names = {{"0", "0 (off)"}};
     s.unit = "tokens";
   }
   {

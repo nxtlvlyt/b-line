@@ -28,6 +28,7 @@ struct Options {
   // ---- sequences, KV, cards ----
   int slots = 4;
   int64_t context = 32768;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
+  int max_output_tokens = 0;  // per-request API output cap; 0 = disabled
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
   std::string kv = "int8";  // int8 | bf16
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)

@@ -1052,6 +1052,10 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
+    if (cfg.max_output_tokens > 0) {
+      s += ",\"max_output_tokens\":";
+      append_int(s, cfg.max_output_tokens);
+    }
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.
@@ -1340,9 +1344,11 @@ struct Server::Impl final : core::EventSink {
     if (!read_bool(r, "ignore_eos", sp.ignore_eos, err)) return false;
     if (!read_logit_bias(r, tok.vocab_size(), sp.logit_bias, err)) return false;
 
-    // max_tokens: chat may say max_completion_tokens; unset in chat = the rest of the context.
+    // max_tokens: chat may say max_completion_tokens; by default chat uses the remaining context and completions
+    // use 16 tokens. A configured output cap also bounds these defaults.
     const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt_len);
     long long mt = chat ? room : 16;
+    if (cfg.max_output_tokens > 0) mt = std::min(mt, static_cast<long long>(cfg.max_output_tokens));
     bool have = false;
     if (chat) {
       if (!read_int(r, "max_completion_tokens", iv, present, err)) return false;
@@ -1355,6 +1361,12 @@ struct Server::Impl final : core::EventSink {
     // Only a cap the client sent can be "< 1": an unset one defaults to the room left, which is < 1 exactly when the
     // prompt does not fit, and that is the context error below, not a max_tokens one.
     if (have && mt < 1) return err = {400, "max_tokens must be at least 1", "BadRequestError", "max_tokens"}, false;
+    if (cfg.max_output_tokens > 0 && mt > cfg.max_output_tokens) {
+      err = {400, "max_tokens " + std::to_string(mt) + " is over the server limit of " +
+                      std::to_string(cfg.max_output_tokens) + " tokens.",
+             "BadRequestError", "max_tokens"};
+      return false;
+    }
     if (static_cast<long long>(prompt_len) >= model.max_model_len || mt > room) {
       mt = std::max(mt, 0LL);  // an unset cap defaults to a negative room here; do not report a negative request
       err = {400,
