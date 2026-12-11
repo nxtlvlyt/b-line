@@ -210,6 +210,27 @@ without them.
 CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
 ```
 
+**One card (HyperCache 3-tier KV preset, 16 slots + disk spill; requires the B-Line build):**
+
+```bash
+CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 \
+  XEN_KV_SPILL_DIR=/path/to/ssd/kv-spill scripts/b70/serve-hypercache.sh
+```
+
+`serve-hypercache.sh` wraps `serve-1card.sh`. Unlike `serve-1card.sh` (`XEN_KV_POOL_TOKENS=auto`, ~1.05M tokens), it deliberately caps the VRAM pool at `262144` tokens to leave headroom for 16 concurrent slots, vision, and graphs, spilling idle sessions to RAM and disk. Spill files are reused across restarts once PR #17 (`index.bin` persistence) is included. The spill directory holds copies of user prompt tokens and is safe to clear anytime.
+
+| Variable | Default | Why |
+|---|---|---|
+| `XEN_SLOTS` | `16` | Up to 16 concurrent sequences sharing the VRAM pool |
+| `XEN_CONTEXT` | `262144` | Max context per request (`256K`) |
+| `XEN_KV_POOL_TOKENS` | `262144` | Deliberately smaller than `auto` (~1.05M) to keep headroom across 16 slots + vision + graphs |
+| `XEN_PREFIX_CACHE_GIB` | `2` | Pinned host-RAM prefix cache tier |
+| `XEN_KV_SPILL_DIR` | `${BLINE_HOME:-$HOME/.local/share/bline}/kv-spill` | Disk spill folder (created `0700`; holds user prompt tokens, safe to clear) |
+| `XEN_KV_SPILL_GIB` | `200` | Disk cap; script refuses to start if it exceeds 80% of free space on `XEN_KV_SPILL_DIR` |
+| `XEN_RESERVE` | `2.6` | VRAM headroom per card (above the 1.6 GiB minimum with vision on) |
+| `XEN_UNCOMPRESSED` | `peer` | Safe compression policy across kernels |
+| `XEN_PLE_RESIDENT` | `1` if `MemAvailable >= 33000 MiB`, else `0` | Free host RAM check at start (server refuses resident PLE below ~21 GB table + 8 GiB margin) |
+
 The server runs in the foreground and is ready when it logs `serving on` and `/health` answers `200` (about 20-30 s on 2 cards; `/health` and `/ping` return `503` until all prefix-cache snapshot host buffers are pinned, and any early request waits for pinning to finish). Use a second
 terminal for everything after this. The scripts write `models/qwen4-35b-a3b.env`, a copy of the shipped preset that
 names your `MODEL` folder. Any `XEN_*` setting in the table below can be overridden from the environment
