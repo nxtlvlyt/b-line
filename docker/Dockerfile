@@ -23,11 +23,13 @@ FROM ${BASE} AS deps
 ARG XEN_DEPS=locked
 # a mirror of the locked GPU-driver .deb files, tried before the PPA's file store (scripts/install-deps.sh)
 ARG XEN_DEPS_MIRROR=
+# local folder with the locked .debs (podman build --volume), tried before the PPA file store
+ARG XEN_DEPS_DEBS=
 WORKDIR /opt/xenithium
 COPY docker/keys/ docker/keys/
 COPY docker/deps.lock docker/
 COPY scripts/install-deps.sh scripts/
-RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_STRICT=1 scripts/install-deps.sh && \
+RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_DEBS=${XEN_DEPS_DEBS} XEN_DEPS_STRICT=1 scripts/install-deps.sh && \
     rm -rf /var/lib/apt/lists/*
 # No oneCCL, by design (the two-card exchange is the engine's own): fail if anything pulls it in.
 RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in this image" >&2; exit 1; fi
@@ -59,11 +61,13 @@ FROM ${BASE} AS runtime
 LABEL org.xenithium=1
 ARG XEN_DEPS=locked
 ARG XEN_DEPS_MIRROR=
+# local folder with the locked .debs (podman build --volume), tried before the PPA file store
+ARG XEN_DEPS_DEBS=
 WORKDIR /opt/xenithium
 COPY docker/keys/ docker/keys/
 COPY docker/deps.lock docker/
 COPY scripts/install-deps.sh scripts/
-RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_STRICT=1 scripts/install-deps.sh --runtime && \
+RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_DEBS=${XEN_DEPS_DEBS} XEN_DEPS_STRICT=1 scripts/install-deps.sh --runtime && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
