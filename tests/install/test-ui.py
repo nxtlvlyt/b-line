@@ -341,6 +341,30 @@ def sec_lib(work):
     check(S, "tracker: peak retained across reset",
           tr.update("c1", {G: 1300.0}, 2.0) == 600.0 and tr.update("c1", {G: 5.0}, 3.0) == 0.0
           and tr.peak_tps("c1") == 600.0 and tr.decode_tps("c1") == 0.0)
+    P = LIB.PROMPT_METRIC
+    trp = LIB.MetricsTracker()
+    check(S, "tracker prompt: unknown copy -> 0.0", trp.prompt_tps("nope") == 0.0 and trp.peak_prompt_tps("nope") == 0.0 and trp.total_prompt_tps() == 0.0)
+    check(S, "tracker prompt: two samples -> delta/dt", trp.update("c1", {P: 100.0}, 0.0) == 0.0 and trp.update("c1", {P: 3100.0}, 1.0) == 0.0 and trp.prompt_tps("c1") == 3000.0 and trp.peak_prompt_tps("c1") == 3000.0)
+    check(S, "tracker prompt: total sums copies", trp.update("c2", {P: 50.0}, 0.0) == 0.0 and trp.total_prompt_tps() == 3000.0)
+    check(S, "tracker prompt: counter reset clears window",
+          trp.update("c1", {P: 10.0}, 2.0) == 0.0 and trp.prompt_tps("c1") == 0.0 and trp.peak_prompt_tps("c1") == 3000.0)
+    trs = LIB.MetricsTracker()
+    check(S, "tracker stats: no positive samples -> None avg/min/max",
+          trs.update("c1", {G: 100.0, P: 1000.0}, 0.0) == 0.0 and trs.decode_avg("c1") is None and trs.decode_min("c1") is None and trs.decode_max("c1") is None
+          and trs.prompt_avg("c1") is None and trs.prompt_min("c1") is None and trs.prompt_max("c1") is None
+          and trs.total_decode_avg() is None and trs.total_prompt_max() is None)
+    trs.update("c1", {G: 400.0, P: 4000.0}, 1.0)
+    check(S, "tracker stats: first positive samples set avg=min=max",
+          trs.decode_avg("c1") == 300.0 and trs.decode_min("c1") == 300.0 and trs.decode_max("c1") == 300.0
+          and trs.prompt_avg("c1") == 3000.0 and trs.prompt_min("c1") == 3000.0 and trs.prompt_max("c1") == 3000.0)
+    trs.update("c1", {G: 500.0, P: 5000.0}, 2.0)
+    check(S, "tracker stats: window rates averaged, totals mirror",
+          trs.decode_avg("c1") == 250.0 and trs.decode_min("c1") == 200.0 and trs.decode_max("c1") == 300.0
+          and trs.prompt_avg("c1") == 2500.0 and trs.total_decode_avg() == 250.0 and trs.total_prompt_max() == 3000.0
+          and trs.total_decode_min() == 200.0 and trs.total_prompt_min() == 2000.0)
+    check(S, "tracker stats: idle expiry keeps retained stats",
+          trs.update("c1", {G: 500.0, P: 5000.0}, 10.0) == 0.0 and trs.prompt_tps("c1") == 0.0
+          and trs.decode_avg("c1") == 250.0 and trs.prompt_avg("c1") == 2500.0 and trs.decode_min("c1") == 200.0)
     tr2 = LIB.MetricsTracker(window_s=6.0)
     tr2.update("c", {G: 0.0}, 0.0)
     check(S, "tracker: sample at exactly window_s kept", tr2.update("c", {G: 600.0}, 6.0) == 100.0)
@@ -455,18 +479,26 @@ def sec_lib(work):
     p = LIB.build_status_payload("router", "http://127.0.0.1:8000/v1", "/k", [full], 0.0, tracker=None, sysfs_root="")
     check(S, "payload: exact top-level key set",
           set(p) == {"schema_version", "mode", "credit", "api_base_url", "key_file_path", "waiting",
-                     "total_decode_tps", "copies", "gpus"}, sorted(p))
+                     "total_decode_tps", "total_prompt_tps", "total_decode_tps_avg", "total_decode_tps_min",
+                     "total_decode_tps_max", "total_prompt_tps_avg", "total_prompt_tps_min",
+                     "total_prompt_tps_max", "copies", "gpus"}, sorted(p))
     check(S, "payload: full copy dict exact",
           p["copies"] == [{"name": "copy1", "url": "http://127.0.0.1:9", "up": True, "inflight": 2, "served": 7,
                            "last_error": "", "metrics_ok": True, "running": 3, "waiting": 0, "slots": 8,
-                           "decode_tps": None, "kv_used_perc": 0.42, "kv_used_tokens": 1024, "kv_pool_tokens": 1048576,
+                           "decode_tps": None, "prompt_tps": None,
+                           "decode_tps_avg": None, "decode_tps_min": None, "decode_tps_max": None,
+                           "prompt_tps_avg": None, "prompt_tps_min": None, "prompt_tps_max": None,
+                           "kv_used_perc": 0.42, "kv_used_tokens": 1024, "kv_pool_tokens": 1048576,
                            "prefix_hit_rate": 0.4, "prompt_tokens_total": 32, "generation_tokens_total": 4128,
                            "rss_gib": 2.0}], p["copies"])
     check(S, "payload: top scalars (schema 1, credit, waiting int 0, no tracker/gpus)",
           p["schema_version"] == 1 and p["mode"] == "router"
           and p["credit"] == "B-Line, built on Niluthon's Xenithium"
           and p["api_base_url"] == "http://127.0.0.1:8000/v1" and p["key_file_path"] == "/k"
-          and p["waiting"] == 0 and p["total_decode_tps"] is None and p["gpus"] == [], p)
+          and p["waiting"] == 0 and p["total_decode_tps"] is None and p["total_prompt_tps"] is None
+          and p["total_decode_tps_avg"] is None and p["total_decode_tps_min"] is None and p["total_decode_tps_max"] is None
+          and p["total_prompt_tps_avg"] is None and p["total_prompt_tps_min"] is None and p["total_prompt_tps_max"] is None
+          and p["gpus"] == [], p)
     deg = [
         {"name": "a", "url": "u", "up": False, "inflight": 0, "served": 0, "last_error": "boom", "metrics": None},
         {"name": "b", "url": "u", "up": True, "inflight": 0, "served": 0, "last_error": "", "metrics": {}},
@@ -551,7 +583,9 @@ def sec_router(work):
     if p:
         check(S, "status: top-level shape",
               set(p) == {"schema_version", "mode", "credit", "api_base_url", "key_file_path", "waiting",
-                         "total_decode_tps", "copies", "gpus"}
+                         "total_decode_tps", "total_prompt_tps", "total_decode_tps_avg", "total_decode_tps_min",
+                         "total_decode_tps_max", "total_prompt_tps_avg", "total_prompt_tps_min",
+                         "total_prompt_tps_max", "copies", "gpus"}
               and p["schema_version"] == 1 and p["mode"] == "router"
               and p["credit"] == "B-Line, built on Niluthon's Xenithium"
               and p["api_base_url"] == "http://127.0.0.1:%d/v1" % rp
@@ -565,6 +599,18 @@ def sec_router(work):
         check(S, "status: decode_tps plausible per copy and total sums",
               all(50 < t < 1000 for t in tps) and abs(p["total_decode_tps"] - sum(tps)) < 1e-9 and p["total_decode_tps"] > 100,
               (tps, p["total_decode_tps"]))
+        ptps = [c["prompt_tps"] for c in p["copies"]]
+        check(S, "status: prompt_tps zero (fakes emit no prompt counter) and total sums",
+              all(t == 0.0 for t in ptps) and abs(p["total_prompt_tps"] - sum(ptps)) < 1e-9 and p["total_prompt_tps"] == 0.0,
+              (ptps, p["total_prompt_tps"]))
+        check(S, "status: decode avg/min/max ordered with totals, prompt stats None (no prompt counter)",
+              all(c["decode_tps_min"] is not None and c["decode_tps_min"] - 1e-9 <= c["decode_tps_avg"] <= c["decode_tps_max"] + 1e-9 for c in p["copies"])
+              and abs(p["total_decode_tps_avg"] - sum(c["decode_tps_avg"] for c in p["copies"])) < 1e-9
+              and p["total_decode_tps_min"] == min(c["decode_tps_min"] for c in p["copies"])
+              and p["total_decode_tps_max"] == max(c["decode_tps_max"] for c in p["copies"])
+              and all(c["prompt_tps_avg"] is None and c["prompt_tps_min"] is None and c["prompt_tps_max"] is None for c in p["copies"])
+              and p["total_prompt_tps_avg"] is None and p["total_prompt_tps_min"] is None and p["total_prompt_tps_max"] is None,
+              p["copies"])
         c0 = p["copies"][0]
         check(S, "status: numeric metric fields present and in range",
               isinstance(c0["generation_tokens_total"], float) and c0["generation_tokens_total"] > 4096

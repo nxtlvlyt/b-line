@@ -270,6 +270,7 @@ details.reasoning .reason-body {
 .kvbar > span.hot { background: var(--warn); }
 .kvbar > span.full { background: var(--bad); }
 .kv-text { font-size: 11.5px; color: var(--faint); font-family: var(--mono); }
+.spark { display: block; width: 100%; height: 40px; margin-top: 2px; }
 .err-line { font-size: 12.5px; color: var(--bad); font-family: var(--mono); overflow-wrap: anywhere; }
 .section-space { margin-top: 18px; }
 table.models { width: 100%; border-collapse: collapse; font-size: 13.5px; }
@@ -394,7 +395,6 @@ pre.snippet-body {
       <button type="button" role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true">Chat</button>
       <button type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="false">Status</button>
       <button type="button" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
-      <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false">Models</button>
     </nav>
 
     <!-- Chat panel -->
@@ -451,10 +451,8 @@ pre.snippet-body {
         <div class="setup-meta" id="setup-meta"></div>
         <div id="setup-snippets"></div>
       </div>
-    </section>
 
-    <!-- Models panel -->
-    <section id="panel-models" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden>
+      <!-- Model picker and served models (merged into Setup) -->
       <div class="card">
         <h2>Model picker</h2>
         <p class="muted">
@@ -563,6 +561,7 @@ pre.snippet-body {
     models: [],
     model: "",
     history: [],
+    hist: {},
     status: null,
     statusOk: false,
     pollTimer: null,
@@ -717,6 +716,7 @@ pre.snippet-body {
     state.models = [];
     state.model = "";
     state.history = [];
+    state.hist = {};
     state.status = null;
     state.statusOk = false;
     pk.data = null;
@@ -1146,6 +1146,45 @@ pre.snippet-body {
     return c;
   }
 
+  /* Unit line for tok/s cards: the live rate stays the big number, and the
+     session average with min-max rides along so idle cards keep meaningful
+     numbers instead of decaying to 0. */
+  function tpsUnit(avg, min, max) {
+    if (typeof avg !== "number" || !isFinite(avg)) { return "tok/s"; }
+    return "tok/s · avg " + num(avg, 1) + " · " + num(min, 0) + "-" + num(max, 0);
+  }
+
+  /* Per-copy sparkline, one series per pane (client-side history, last 90 polls ~3 min).
+     Decode and prefill get separate panes with their own scales: prefill rates (thousands of
+     tok/s) would otherwise flatten the decode line (hundreds) against the axis. */
+  var SPARK_MAX = 90;
+  function drawSpark(cv, hist, key, color) {
+    var ctx = cv.getContext("2d");
+    if (!ctx) { return; }
+    var W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    var maxv = 10, i, v;
+    for (i = 0; i < hist.length; i += 1) {
+      v = hist[i][key];
+      if (typeof v === "number" && isFinite(v)) { maxv = Math.max(maxv, v); }
+    }
+    ctx.strokeStyle = "rgba(127,127,127,0.35)";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, H - 0.5); ctx.lineTo(W, H - 0.5); ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    var started = false;
+    for (i = 0; i < hist.length; i += 1) {
+      v = hist[i][key];
+      if (typeof v !== "number" || !isFinite(v)) { started = false; continue; }
+      var x = hist.length > 1 ? (i / (hist.length - 1)) * (W - 2) + 1 : 1;
+      var y = H - 2 - (v / maxv) * (H - 6);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+    }
+    ctx.stroke();
+  }
+
   function renderStatus(payload) {
     var p = (payload && typeof payload === "object") ? payload : {};
     var copies = Array.isArray(p.copies) ? p.copies : [];
@@ -1156,7 +1195,10 @@ pre.snippet-body {
     clearNode(sum);
     sum.appendChild(statCard("Mode", p.mode ? String(p.mode) : "unknown", ""));
     sum.appendChild(statCard("Healthy copies", upCount + " / " + copies.length, ""));
-    sum.appendChild(statCard("Total decode", num(p.total_decode_tps, 1), "tok/s"));
+    sum.appendChild(statCard("Total decode", num(p.total_decode_tps, 1),
+      tpsUnit(p.total_decode_tps_avg, p.total_decode_tps_min, p.total_decode_tps_max)));
+    sum.appendChild(statCard("Total prefill", num(p.total_prompt_tps, 1),
+      tpsUnit(p.total_prompt_tps_avg, p.total_prompt_tps_min, p.total_prompt_tps_max)));
     sum.appendChild(statCard("Waiting queue", intStr(p.waiting), "requests"));
 
     var cc = $("copy-cards");
@@ -1191,18 +1233,37 @@ pre.snippet-body {
 
     if (copy.metrics_ok !== true) {
       card.appendChild(el("div", "kv-text",
-        "decode tps n/a \u00b7 kv n/a \u00b7 prefix n/a (scrape failed for this copy)"));
+        "decode tps n/a \u00b7 prefill n/a \u00b7 kv n/a \u00b7 prefix n/a (scrape failed for this copy)"));
       if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
       return card;
     }
 
     var grid = el("div", "card-grid");
-    grid.appendChild(statCard("Decode", num(copy.decode_tps, 1), "tok/s"));
+    grid.appendChild(statCard("Decode", num(copy.decode_tps, 1),
+      tpsUnit(copy.decode_tps_avg, copy.decode_tps_min, copy.decode_tps_max)));
+    grid.appendChild(statCard("Prefill", num(copy.prompt_tps, 1),
+      tpsUnit(copy.prompt_tps_avg, copy.prompt_tps_min, copy.prompt_tps_max)));
     grid.appendChild(statCard("Running", intStr(copy.running) + " / " + intStr(copy.slots),
       "inflight " + intStr(copy.inflight)));
     grid.appendChild(statCard("Prefix hit", pct(copy.prefix_hit_rate), ""));
     grid.appendChild(statCard("RSS", num(copy.rss_gib, 1), "GiB"));
     card.appendChild(grid);
+
+    var hist = state.hist[copy.name] || (state.hist[copy.name] = []);
+    hist.push({ d: copy.decode_tps, p: copy.prompt_tps });
+    if (hist.length > SPARK_MAX) { hist.shift(); }
+    var sparkRows = [["d", "decode", copy.decode_tps, "#58a6ff"], ["p", "prefill", copy.prompt_tps, "#f0883e"]];
+    for (var si = 0; si < sparkRows.length; si += 1) {
+      var lab = el("div", "kv-text");
+      var sp = el("span", null, sparkRows[si][1] + " "); sp.style.color = sparkRows[si][3];
+      lab.appendChild(sp);
+      lab.appendChild(document.createTextNode(num(sparkRows[si][2], 0) + " tok/s · last 3 min"));
+      card.appendChild(lab);
+      var cv = el("canvas", "spark");
+      cv.width = 600; cv.height = 40;
+      drawSpark(cv, hist, sparkRows[si][0], sparkRows[si][3]);
+      card.appendChild(cv);
+    }
 
     var bar = el("div", "kvbar");
     var fill = el("span");
@@ -1586,7 +1647,7 @@ pre.snippet-body {
   }
 
   /* ---------------------------------- tabs & wiring ---------------------------------- */
-  var TAB_IDS = ["chat", "status", "setup", "models"];
+  var TAB_IDS = ["chat", "status", "setup"];
 
   function selectTab(name) {
     var i, tab, panel;
@@ -1597,7 +1658,7 @@ pre.snippet-body {
       setHidden(panel, TAB_IDS[i] !== name);
     }
     if (name === "setup" && state.authed) { checkStatusOnce(); }
-    if (name === "models" && state.authed) { refreshModels(); }
+    if (name === "setup" && state.authed) { refreshModels(); }
   }
 
   function wireTabs() {

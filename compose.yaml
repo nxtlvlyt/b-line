@@ -72,6 +72,32 @@ services:
       timeout: 5s
       start_period: 600s
 
+  # Optional dashboard: scripts/bline-router.py in front of the server (chat + status at /ui).
+  #   scripts/docker.sh up -d ui
+  # The router checks the same API key file as the server, so the browser asks for the key once;
+  # the published port stays on the host's loopback (${XEN_UI_PORT:-8002}).
+  ui:
+    image: python:3.12-slim
+    profiles: ["ui"]
+    user: "${XEN_UID:-1000}:${XEN_GID:-1000}"
+    working_dir: /work
+    command: ["python3", "-I", "scripts/bline-router.py", "--listen", "0.0.0.0:8002", "--backend", "http://server:${XEN_PORT:-8000}", "--key-file", "/run/xen/api-key", "--api-base", "http://127.0.0.1:${XEN_UI_PORT:-8002}/v1"]
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      HOME: ${HOME}
+    volumes:
+      - .:/work:ro
+      - ${XEN_API_KEY_FILE:-./api-key}:/run/xen/api-key:ro
+    ports:
+      - "127.0.0.1:${XEN_UI_PORT:-8002}:8002"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+
   tools:
     <<: *xenithium
     profiles: ["tools"]
