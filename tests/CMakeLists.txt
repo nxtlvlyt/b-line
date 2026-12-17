@@ -259,11 +259,11 @@ target_compile_options(xenithium-test-ds41-attn-dec-bench PRIVATE -ffp-contract=
 xenithium_test(ds41-spec-host SOURCE ds41_spec_host.cpp)
 target_include_directories(xenithium-test-ds41-spec-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
 # c764: the step bridge (B-Line BatchEngine -> RemoteStepModel -> /v1/sm/* -> StepServer) over a toy engine, loopback only
-xenithium_test(ds41-step-bridge-host SOURCE ds41_step_bridge_host.cpp)
+xenithium_test(ds41-step-bridge-host SOURCE ds41_step_bridge_host.cpp LIBS xenithium_serve xenithium_model)
 xenithium_test(ds41-gumbel-host SOURCE ds41_gumbel_host.cpp)  # c810: the cards' Gumbel-max pick keeps the target's distribution under chains / trees
 target_include_directories(xenithium-test-ds41-gumbel-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
 xenithium_test(hybrid-engine-host SOURCE hybrid_engine_host.cpp)  # c810: HybridEngine routing
-xenithium_test(ds41-tree-host SOURCE ds41_tree_host.cpp)  # c774: draft trees (layout, walk, best-first, trunk bookkeeping sim, Engram path ids, spec loop)
+xenithium_test(ds41-tree-host SOURCE ds41_tree_host.cpp LIBS xenithium_model)  # c774: draft trees (layout, walk, best-first, trunk bookkeeping sim, Engram path ids, spec loop)
 target_include_directories(xenithium-test-ds41-tree-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
 # c749: fused rollback kernel vs plain copies, real row sizes, one card
 xenithium_test(ds41-rollback-card GPU TIMEOUT 300 SOURCE ds41_rollback_card.cpp)

@@ -23,7 +23,7 @@ target_include_directories(xenithium-ds41-run PRIVATE ${PROJECT_SOURCE_DIR}/src/
 target_compile_definitions(xenithium-ds41-run PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # c220 m7: the pipeline planner, host only: --plan prints per-card VRAM, pinned host RAM and the expected PCIe bytes per token of PP3 x TP2
 xenithium_tool(xenithium-ds41-pipe HOST SOURCES ../src/arch/ds41/pipeline_main.cpp LIBS xenithium_model)
-target_include_directories(xenithium-ds41-pipe PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_include_directories(xenithium-ds41-pipe PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
 target_compile_definitions(xenithium-ds41-pipe PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 
