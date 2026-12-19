@@ -104,6 +104,7 @@ Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mo
 MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0
 SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT= UI_ON=0 UI_FRONT=0
+IDLE_UNLOAD_S= WAKE_TIMEOUT= LAZY_START=0
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2
@@ -137,6 +138,9 @@ Flags:
   --ui-port N           optional separate loopback port for the web dashboard when there is ONE copy (default: same as --port,
                         single-port API + /ui). With several copies the router serves the dashboard on --port: http://<host>:<port>/ui
   --no-ui               start no web dashboard (with several copies the router then runs without its own /ui too)
+  --idle-unload-s S     unload idle backend copies after S seconds with zero active requests (default: 0 = off; frees GPU VRAM)
+  --wake-timeout S      seconds an incoming request waits for a sleeping copy to reload (default: 300)
+  --lazy-start          start with backend copies asleep; load the model on demand when the first inference request arrives
   --share-host          other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
                         them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
   --no-serve            stop after step 5 (checks, runtime, build, model, bake): nothing is started. Cards and ports
@@ -192,6 +196,9 @@ while [ $# -gt 0 ]; do
     --low-ram) LOW_RAM_REQ=${2:?--low-ram auto|on|off}; shift ;;
     --no-ui) NO_UI=1 ;;
     --ui-port) UI_PORT=${2:?--ui-port N}; shift ;;
+    --idle-unload-s) IDLE_UNLOAD_S=${2:?--idle-unload-s S}; shift ;;
+    --wake-timeout) WAKE_TIMEOUT=${2:?--wake-timeout S}; shift ;;
+    --lazy-start) LAZY_START=1 ;;
     --uninstall) UNINSTALL=1 ;; --purge-models) PURGE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown flag $1 (see --help)" >&2; exit 2 ;;
@@ -228,6 +235,8 @@ derive_model_vars() {
 derive_model_vars
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$UI_PORT" ] || { [[ $UI_PORT =~ ^[0-9]+$ ]] && [ "$UI_PORT" -ge 1024 ] && [ "$UI_PORT" -le 65000 ] || { echo "install.sh: --ui-port must be 1024-65000" >&2; exit 2; }; }
+[ -z "$IDLE_UNLOAD_S" ] || { [[ $IDLE_UNLOAD_S =~ ^[0-9]+$ ]] || { echo "install.sh: --idle-unload-s must be a non-negative integer (seconds)" >&2; exit 2; }; }
+[ -z "$WAKE_TIMEOUT" ] || { [[ $WAKE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || { echo "install.sh: --wake-timeout must be a positive integer (seconds)" >&2; exit 2; }; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
 [[ $HOST =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $HOST == localhost ]] || { echo "install.sh: --host takes an IPv4 address (127.0.0.1, 0.0.0.0, or one of this machine's)" >&2; exit 2; }
 # --pci: full lower-case addresses (0000:c3:00.0), in the order given, each once
@@ -2054,7 +2063,10 @@ write_layout() {
     for i in "${!LAY_NAME[@]}"; do echo "copy ${LAY_NAME[$i]} $(ze_list "${LAY_CARDS[$i]}") ${LAY_PORT[$i]} $(nodes_of "${LAY_CARDS[$i]}")"; done
     # ui_port= only for a single copy (bline-ctl starts scripts/bline-ui.py on it); no_ui=1 only recorded for a router (it gets --no-ui)
     [ -z "$ROUTER_PORT" ] || echo "router $ROUTER_PORT"; [ -z "$UI_PORT" ] || echo "ui_port=$UI_PORT"
-    [ $NO_UI = 0 ] || [ "${#LAY_NAME[@]}" = 1 ] || echo "no_ui=1"; } > "$BLINE_HOME/layout.new"
+    [ $NO_UI = 0 ] || [ "${#LAY_NAME[@]}" = 1 ] || echo "no_ui=1"
+    [ -z "$IDLE_UNLOAD_S" ] || [ "$IDLE_UNLOAD_S" = 0 ] || echo "idle_unload_s=$IDLE_UNLOAD_S"
+    [ -z "$WAKE_TIMEOUT" ] || echo "wake_timeout=$WAKE_TIMEOUT"
+    [ "$LAZY_START" != 1 ] || echo "lazy_start=1"; } > "$BLINE_HOME/layout.new"
 }
 CTL=$REPO/scripts/bline-ctl.sh
 if [ "$MODEL_KIND" = qwen38 ]; then envfile=$REPO/models/$Q38_ENV_ID.env
@@ -2115,7 +2127,13 @@ else
   fi
 fi
 # wait for health
-if [ $DRY = 1 ]; then
+if [ "$LAZY_START" = 1 ] && { [ -n "$ROUTER_PORT" ] || [ "$UI_FRONT" = 1 ]; }; then
+  if [ $DRY = 1 ]; then
+    plan "lazy-start enabled: skip preloading copies at boot (they load on the first inference request)"
+  else
+    ok "lazy-start enabled: copies start sleeping until the first inference request"
+  fi
+elif [ $DRY = 1 ]; then
   plan "wait up to $((WAIT_S/60 + NCOP)) minutes for every copy to answer /health (loading takes about 30-90 s each, started one after the other)"
 else
   deadline=$(( $(date +%s) + WAIT_S + 60*NCOP ))
