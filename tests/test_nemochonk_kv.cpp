@@ -1,10 +1,47 @@
 #include "../src/arch/nemochonk/attention.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <random>
 
 using namespace xenithium::nemochonk;
+
+static void check_index(sycl::queue &q) {
+  constexpr int ctx = 262144, top = 2048, width = top + 1;
+  StageScratch scratch(q, 36); // exactly four outputs plus eight tiles per row
+  Layer l(q, 0, ctx, &scratch);
+  std::vector<uint32_t> ranks(4 * ctx);
+  std::mt19937 rng(43);
+  for (int i = 0; i < ctx; ++i) {
+    ranks[i] = rng();
+    ranks[ctx + i] = 7; // all equal
+    ranks[2 * ctx + i] = i % 5; // >32767 ties at the threshold
+    ranks[3 * ctx + i] = i;
+  }
+  auto *keys = l.alloc<uint32_t>(ranks.size());
+  q.copy(ranks.data(), keys, ranks.size());
+  auto *out = l.alloc<int32_t>(scratch.rows * width);
+  for (int pos : {65535, 65536, 98302, 131070, 133118, ctx - 4}) {
+    for (int rows = 1; rows <= 4; ++rows) {
+      select_sparse(l, keys, out, pos, rows, true);
+      std::vector<int32_t> ids(rows * width);
+      q.copy(out, ids.data(), ids.size()).wait_and_throw();
+      for (int r = 0; r < rows; ++r) {
+        std::vector<int> order(pos + r + 1);
+        std::iota(order.begin(), order.end(), 0);
+        const auto *rank = ranks.data() + r * ctx;
+        std::partial_sort(order.begin(), order.begin() + top, order.end(),
+                          [&](int a, int b) { return rank[a] == rank[b] ? a < b : rank[a] > rank[b]; });
+        std::sort(order.begin(), order.begin() + top);
+        if (ids[r * width + top] != top ||
+            !std::equal(order.begin(), order.begin() + top, ids.begin() + r * width))
+          throw std::runtime_error("incorrect causal top-k selection");
+      }
+    }
+  }
+}
 
 // Compare every FP32 head output, including the last partial segment and
 // noncontiguous causal selections that differ between the verifier rows.
@@ -53,6 +90,82 @@ static void check_attention(sycl::queue &q) {
   for (int rows = 1; rows <= 4; ++rows)
     compare(2048, rows, selected);
   compare(2048, kRows, selected);
+}
+
+// Full replacement, hits shared across verifier rows, invalidation after a
+// rejected suffix and a rewind from host storage to identity addressing.
+static void check_stream(sycl::queue &q, int slots) {
+  constexpr int top = 2048, width = 16 * 256;
+  const int rows = slots / top, ctx = 2 * slots + 33;
+  Layer l(q, 0, ctx);
+  PackedKV full, gpu;
+  StreamKV stream;
+  full.allocate(l);
+  gpu.allocate(l, slots);
+  stream.allocate(l, slots, true);
+  auto input = [&](int n, int seed) {
+    float *p = l.alloc<float>(n);
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+      const unsigned x = (unsigned(id[0]) + seed) * 2654435769u;
+      p[id] = float(int((x ^ (x >> 16)) & 1023) - 512) / 256;
+    });
+    return p;
+  };
+  auto *k = input(ctx * 256, 12), *v = input(ctx * 256, 47), *query = input(rows * width, 97);
+  full.append(q, k, v, 0, ctx);
+  gpu.append(q, k, v, 0, slots);
+  stream.spill(l, gpu, slots);
+  stream.host.append(q, k + slots * 256, v + slots * 256, slots, ctx - slots);
+  auto *partial = l.alloc<float>(rows * 16 * 16 * 258);
+  auto *out = l.alloc<float>(rows * width);
+  std::vector<int32_t> ids(rows * (top + 1));
+  auto *selected = l.alloc<int32_t>(ids.size());
+  auto compare = [&](int start, int stride, bool direct = false) {
+    for (int r = 0; r < rows; ++r)
+      for (int i = 0; i < top; ++i)
+        ids[r * (top + 1) + i] = start + r * stride + i;
+    q.copy(ids.data(), selected, ids.size());
+    auto compute = [&](PackedKV kv) {
+      std::vector<float> result(rows * width);
+      kv.attend(q, query, selected, ctx - rows, rows, partial, out, nullptr, PackedKV::HeadMode::adaptive);
+      q.copy(out, result.data(), result.size()).wait_and_throw();
+      return result;
+    };
+    const auto ref = compute(full);
+    if (!direct)
+      stream.resolve(l, gpu, selected, rows);
+    const auto actual = compute(gpu);
+    if (std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)))
+      throw std::runtime_error("streamed attention changed head output");
+  };
+  compare(slots, top);
+  compare(slots - 79, 1);
+  // The second tile overlaps the previous one except for the 79 positions
+  // below slots. Count the shared cold references separately from true hits.
+  StreamKV::Reads stats[2];
+  stream.drain(l, stats);
+  if (stats[0].references || stats[1].references != 2u * slots || stats[1].misses != slots + 79u ||
+      stats[1].merged != uint64_t(rows * 79 - rows * (rows - 1) / 2 - 79))
+    throw std::runtime_error("incorrect KV demand statistics");
+  l.prefill = true;
+  compare(0, top);
+  stream.drain(l, stats);
+  if (stats[0].references != unsigned(slots) || stats[0].misses != unsigned(slots - 79) ||
+      stats[0].merged || stats[1].references)
+    throw std::runtime_error("KV interval reset or phase mismatch");
+  compare(slots, top);
+  const int p = 2 * slots - 3;
+  stream.rewind(l, gpu, p, ctx);
+  full.append(q, v, k, p, ctx - p);
+  stream.host.append(q, v, k, p, ctx - p);
+  compare(slots, top);
+  stream.rewind(l, gpu, slots - 1, ctx);
+  compare(0, 1, true);
+  // Cross again on a partial batch, including a rewritten last GPU row.
+  stream.spill(l, gpu, slots - 1);
+  full.append(q, v, k, slots - 1, 17);
+  stream.host.append(q, v, k, slots - 1, 17);
+  compare(1, top);
 }
 
 int main() try {
@@ -114,6 +227,9 @@ int main() try {
     }
   }
   check_attention(q);
+  check_index(q);
+  check_stream(q, 16384);
+  check_stream(q, 32768);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

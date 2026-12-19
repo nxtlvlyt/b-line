@@ -6,6 +6,21 @@
 namespace xenithium::nemochonk {
 inline constexpr int kMaxRows = 1024;
 
+// One packed GPU working set per attention layer, including NextN.
+// Short contexts keep the normal allocation and need no host backing.
+inline int configured_kv_slots(int context, bool packed) {
+  const char *v = std::getenv("XEN_NEMO_KV_SLOTS");
+  if (!v || std::string_view(v) == "0")
+    return 0;
+  const std::string_view value(v);
+  const int slots = value == "16384" ? 16384 : value == "32768" ? 32768 : 0;
+  if (!slots)
+    throw std::invalid_argument("XEN_NEMO_KV_SLOTS expects 0, 16384 or 32768");
+  if (!packed)
+    throw std::invalid_argument("XEN_NEMO_KV_SLOTS requires int8-v4");
+  return slots < context ? slots : 0;
+}
+
 inline bool prefill_option(const char *key) {
   const char *v = std::getenv(key);
   return v && std::string_view(v) == "1";

@@ -1,5 +1,7 @@
 #pragma once
 #include "gdp.hpp"
+#include "batch_overlap.hpp"
+#include "checkpoint.hpp"
 #include <array>
 #include <cstddef>
 #include <string>
@@ -9,6 +11,7 @@ namespace xenithium::nemochonk {
 
 // The MTP cache stores pairs (h[i], token[i + 1]). A prefix of N target
 // tokens has N - 1 complete pairs and one unpaired hidden row.
+inline constexpr size_t kMtpScratchBytes = 10 * (4096 + 768) * sizeof(float);
 inline constexpr int kHiddenDim = 3072;
 inline constexpr size_t kGdpFloats = 32 * Gdp::snapshot_floats;
 inline constexpr size_t snapshot_floats(bool mtp) {
@@ -41,8 +44,12 @@ struct Placement {
   std::array<size_t, 2> dense{};
 };
 
+// Validate the same host boundaries in --plan and before allocating device weights.
+using OverlapPlan = std::array<BatchOverlap, 2>;
+OverlapPlan plan_overlap(const Index &index, const HotMap &hot, int batch, int window, bool graphs);
+
 // Read and authenticate the same small indices as the loader, without mapping
 // any weights or creating a device queue.
-Placement plan_placement(const std::string &dir, const std::string &mtp);
+Placement plan_placement(const std::string &dir, const std::string &mtp, int window, bool graphs);
 
 } // namespace xenithium::nemochonk

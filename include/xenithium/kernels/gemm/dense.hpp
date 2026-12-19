@@ -86,6 +86,7 @@ sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, 
 // bits do not depend on the shape, and the k split depends only on (n, k). 33-64 rows = one 64-row launch or two
 // launches (rows 0-31, then the rest); x and y then hold 64 rows.
 sycl::event dense_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
+#ifdef XENITHIUM_NEMOCHONK
 // Up to 1024 rows on an in-order queue. Uses a grid of 64-row tiles for
 // aligned bf16/i8 and falls back to sequential step kernels for other shapes.
 sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
@@ -93,6 +94,8 @@ sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi:
 // result per row for aligned BF16 or INT8 prompts of 129 through 1024 rows.
 sycl::event dense_prompt_pair(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &lo,
                               const DenseWeights &hi, float *y, int ksplit);
+#endif
+
 // (the two-stage lm_head): y[r][t*16 .. t*16 + 16) for the 16-column tiles t = tiles[r * per_row + i]
 // (i < per_row) of each row r < rows only, every other y element untouched. One work-group per (row, listed tile) runs
 // dense_gemm's tile body for that one row: the same bits as dense_gemm(q, any rows, x, w, y) at those positions, which

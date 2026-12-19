@@ -1,6 +1,8 @@
 // Optional dual-card test with a prepared text model and native NextN sidecar.
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "../src/arch/nemochonk/prefill.hpp"
 #include <algorithm>
+#include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -79,6 +81,33 @@ static void exercise(Model &model, int n, int depth) {
   std::cout << "prefix " << n << " depth " << depth << " OK" << std::endl;
 }
 
+// Single-batch calls bypass overlap. Compare the same physical batches
+// with the pipeline, starting mid-context and ending in a partial batch.
+static void check_overlap(Model &model) {
+  const int batch = xenithium::nemochonk::configured_prefill_rows();
+  const int n = std::min(model.prefill_chunk() - 1, 2 * batch + 1);
+  std::vector<int32_t> tokens(n);
+  for (int i = 0; i < n; ++i)
+    tokens[i] = 2050 + (i * 13) % 1031;
+  auto run = [&](int stride) {
+    model.begin(0);
+    model.set_depth(3);
+    const int32_t first = 1;
+    model.prefill(0, &first, 1, -1);
+    for (int i = 0; i < n; i += stride)
+      model.prefill(0, tokens.data() + i, std::min(stride, n - i), -1);
+    Result r;
+    model.prefill_logits(r.logits);
+    r.draft = model.first_drafts(0, model.prefill_pick(), 3, 1);
+    return r;
+  };
+  auto reference = run(batch), pipeline = run(n);
+  compare(reference, pipeline);
+  check(!reference.logits.empty() && !reference.draft.empty() &&
+            !std::memcmp(reference.logits.data(), pipeline.logits.data(), reference.logits.size() * sizeof(float)),
+        "overlap lost bit parity");
+}
+
 int main() try {
   const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
   const char *mtp = std::getenv("XEN_NEMO_TEST_MTP");
@@ -88,11 +117,17 @@ int main() try {
   }
   check(dir && mtp && *dir && *mtp, "set both model directories");
   const char *kv = std::getenv("XEN_NEMO_KV");
-  Model model(dir, 4096, 1, false, mtp, 3, kv && std::string_view(kv) == "int8-v4");
+  const bool packed = kv && std::string_view(kv) == "int8-v4";
+  const int slots = xenithium::nemochonk::configured_kv_slots(65536, packed);
+  Model model(dir, slots ? slots + 128 : 4096, 1, false, mtp, 3, packed);
   check(!model.prefix_strict(), "unexpected look-ahead requirement");
   exercise(model, 1, 1);
   exercise(model, 127, 2);
   exercise(model, 2048, 3);
+  if (slots)
+    exercise(model, slots + 17, 3);
+  if (xenithium::nemochonk::prefill_option("XEN_NEMO_OVERLAP_BATCHES"))
+    check_overlap(model);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

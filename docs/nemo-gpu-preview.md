@@ -7,8 +7,8 @@ same model, with the experts, the Gated Delta Net, the MQA attention and the pro
 The GPU implementation is the community port by **TanWeiXuan** (`nemochonk-b60`, a branch of B-Line based on v1.1.3,
 88 commits) with measurements on 2x B70 by **deriknel**. We merged it onto `main` (build option
 `XENITHIUM_NEMOCHONK`, off by default), fixed the two merge/device issues listed below, and measured it on our own
-2x B70 pair. See `scripts/nemochonk/README.md` for the full upstream notes and `scripts/nemochonk/RESULTS.md` for the
-B60 results.
+2x B70 pair. See the [setup and test guide](../scripts/nemochonk/README.md) and
+[B60 results](../scripts/nemochonk/RESULTS.md).
 
 ## Requirements
 
@@ -16,14 +16,16 @@ B60 results.
   the model files and the host staging buffers.
 - **Two matching cards** — two Arc Pro B60 (24 GB) or two Arc Pro B70 (32 GB). The all-28-blocks layout needs B70s
   (14 expert blocks per card, ~27.3 GiB of 31.85 GiB used at 32K); the 20-block mixed layout runs on B60s or B70s
-  (8 expert blocks stay on the CPU).
+  (8 expert blocks stay on the CPU). The optional [24-block layout](../scripts/nemochonk/README.md#optional-12-expert-blocks-per-b60)
+  leaves four expert blocks on the CPU. It requires an additional conversion step.
 - **Driver**: compute-runtime 26.44.40734.8 (NEO 1.18, IGC 2.43.9). The system NEO 1.14.37020 reports the card by PCI
   id only and fails device allocations past ~21 GiB (`std::bad_alloc` with all 28 blocks); the newer runtime reports
   `Intel(R) Arc(TM) Pro B70 Graphics global=31.89 GiB max_alloc=31.25 GiB`. On octo the c840-kit runtime under
   `~/neo-26.44*` was used.
 - About 60 GiB free for the checkpoint + the bake (+12.4 GiB for the all-28 layout), and a filesystem supporting sparse
   files.
-- Text only; one sequence per slot; no vision, no tool parser, no chat template in this preview.
+- One text slot. The GPU server renders chat prompts and parses tool calls. The client executes any requested tools.
+  The standalone [CPU preview](nemo-cpu-preview.md) takes plain text.
 
 ## 1. Get the checkpoint
 
@@ -100,7 +102,7 @@ reference): +1.50 % / +2.02 % BF16 and +2.45 % / +1.65 % INT8 on 89 code / 99 pr
 
 ## Limits and notes
 
-- **Two cards only** in this preview (no 1-card, no 4-card/EP4 path yet); `NEMOCHONK` is off by default.
+- **Two cards only** in this preview (no 1-card, no 4-card/EP4 path yet); `XENITHIUM_NEMOCHONK` is off by default.
 - The checkpoint is the community's INT4-g128 conversion (`nemo-nano-b60-int4-v1`), not an official Mistral pack;
   the original MXFP4 checkpoint also runs through `scripts/nemochonk/prepare.py`.
 - MTP: native MTP works (sidecar from the same checkpoint; `--mtp ... --mtp-depth 2 --lookup 0`); on our pair the

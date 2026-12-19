@@ -1,7 +1,7 @@
 """Exercise the offline prompt profiler without SYCL, weights or /proc."""
 import unittest
 
-from profile_prefill import activity, report
+from profile_prefill import activity, kernel_totals, report
 
 
 def batch(card, pos=0, rows=1024):
@@ -46,6 +46,21 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(a["stages"]["0"]["hit_routes"], 45)
         self.assertEqual(a["stages"]["0"]["fills"], 2)
         self.assertEqual(a["stages"]["1"]["hits"], 0)
+
+    def test_diagnostics(self):
+        lines = ["diagnostic_host_replay prompt exclude_from_throughput"]
+        for c in (0, 1):
+            for layer in (3, 7):
+                lines.append(f"NemoChonk prefill_host layer={c*20+layer} pos=0 rows=1024 compute_ms=35.5 bins8=7")
+            lines.extend([f"NemoChonk prefill_stage card={c} pos=0 rows=1024 sync=1 gap_ms=0", batch(c)])
+        job, = report(lines + [END], [])
+        self.assertIsNone(job["tokens_s"])
+        self.assertEqual(job["stages"]["1"]["workers"][0]["compute_ms"], 35.5)
+        with self.assertRaises(ValueError):
+            report(lines[2:] + [END], [])
+        totals = kernel_totals([f"NemoChonk kernel {phase} card=0 op=expert_up calls=2 ms=1.5"
+                                for phase in ["prefill", "decode", "prefill"]])
+        self.assertEqual(totals["0"]["experts"]["ms"], 3.)
 
     def test_incomplete(self):
         for lines in ([], [batch(0), END], [batch(0), batch(1), END, copy(-1)],

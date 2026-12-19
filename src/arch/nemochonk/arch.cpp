@@ -3,7 +3,7 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 
 #include "prefill.hpp"
-#include <openssl/evp.h>
+#include "checkpoint.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,8 +22,6 @@ using model::TensorRole;
 namespace fs = std::filesystem;
 
 constexpr auto kBase = "3ab2a4c131d728ff6e4f20505a727510b805766bec7771d92d83584a42f71da1";
-constexpr auto kIndex = "5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
-constexpr int64_t kBaseBytes = 58024733888LL;
 constexpr int64_t kExpertBytes = 2 * 768 * 4096 / 128 * 66; // up + down, one expert
 constexpr int64_t kOverlayBytes = kExpertBytes / 2 * 512;
 constexpr int64_t kGiB = 1LL << 30;
@@ -106,22 +104,15 @@ struct Card {
 
 std::array<Card, 2> inspect(const fs::path &dir) {
   const auto base = dir / "base.gguf";
-  require(fs::file_size(base) == kBaseBytes, "base.gguf size mismatch");
+  require(fs::file_size(base) == ::xenithium::nemochonk::kBaseBytes, "base.gguf size mismatch");
   char magic[4];
   std::ifstream f(base, std::ios::binary);
   require(f.read(magic, 4) && std::string_view(magic, 4) == "GGUF", "invalid GGUF header");
-  const auto index = dir / "tensors.tsv";
-  require(fs::file_size(index) < 1024 * 1024, "oversized tensor index");
-  const auto text = model::read_text_file(index.string());
-  const int per_card = gpu_blocks_per_card(text);
-
+  int per_card;
+  const auto tensors = ::xenithium::nemochonk::read_base_specs(dir.string(), per_card);
   std::array<Card, 2> cards{};
-  std::istringstream rows(text);
-  std::string key, type, digest;
-  int k, n, experts, count = 0;
-  int64_t offset, bytes;
-  while (rows >> key >> type >> k >> n >> experts >> offset >> bytes >> digest) {
-    ++count;
+  for (const auto &tensor : tensors) {
+    const auto &key = tensor.key;
     const auto role = classify_name(key);
     require(role.comp != Component::other, "unknown tensor " + key);
     if (role.comp == Component::embedding)
@@ -129,20 +120,19 @@ std::array<Card, 2> inspect(const fs::path &dir) {
     // Non-layer weights other than the host embedding live on the head card.
     auto &card = cards[role.layer < 0 || role.layer >= 20 ? 1 : 0];
     if (role.comp == Component::routed_experts) {
-      const bool gpu = digest != "-";
+      const bool gpu = tensor.sha != "-";
       if (gpu)
         require(fs::file_size(dir / "int4" / (key + ".i4")) == kOverlayBytes, "bad overlay size for " + key);
       if (key.ends_with(".ffn_up_exps.weight"))
         ++(gpu ? card.gpu_moe : card.host_moe);
     } else {
-      card.dense += bytes;
+      card.dense += tensor.bytes;
       if (key.ends_with(".ffn_up.weight"))
         ++card.dense_ff;
       if (key.ends_with(".indexer.proj.weight"))
         ++card.attention;
     }
   }
-  require(count == 1048, "truncated tensor index");
   for (auto &c : cards)
     require(c.gpu_moe == per_card && c.host_moe == 14 - per_card && c.attention == 4, "unexpected layer split");
   return cards;
@@ -245,27 +235,6 @@ public:
   }
 };
 } // namespace
-
-int gpu_blocks_per_card(std::string_view text) {
-  // This pins every name, shape, dtype, byte extent, placement and overlay
-  // digest. prepare.py hashes the GGUF; the GPU loader hashes the INT4 files.
-  unsigned char hash[32];
-  unsigned len = 0;
-  require(EVP_Digest(text.data(), text.size(), hash, &len, EVP_sha256(), nullptr) == 1 && len == 32, "hash failed");
-  constexpr char hex[] = "0123456789abcdef";
-  std::string sha;
-  for (auto b : hash) {
-    sha += hex[b >> 4];
-    sha += hex[b & 15];
-  }
-  if (sha == kIndex)
-    return 10;
-  if (sha == "2c375d7fc23b9a9775be19d36cf3c35d31fff3bcdef9dcb3fd8889d619839ea5")
-    return 12;
-  require(sha == "a2bf8012c7b1ea7ec50f5747e5b4d272aff9589ab795b97003eb54ba2687378b",
-          "unexpected tensors.tsv, expected a pinned 20-, 24- or 28-block INT4 layout");
-  return 14;
-}
 
 model::ArchEntry entry() {
   return {

@@ -235,6 +235,66 @@ sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsig
   });
 }
 
+// A 512-row prompt has hundreds of bins. Use that parallelism for K
+// reduction instead of splitting one output across a work-group. The
+// 8x16 ownership and once-per-token cast follow Xenithium PR #94. Keep
+// this model's signed g128 weights, original partial boundaries and FMA
+// order, including the unequal 1/2/1/2 groups in the up projection.
+template <bool Up>
+sycl::event project_register(sycl::queue &q, Matrix w, const int *bins, const int *ids, int rows,
+                             const bf16 *input, float *out) {
+  constexpr int n = Up ? kHidden : kLatent, k = Up ? kLatent : kHidden;
+  constexpr int tiles = n / kWidth, groups = k / kGroup, bin_rows = 8, local = 16;
+  constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
+  static_assert(tiles % local == 0);
+  const int routes = rows * kRoutes;
+  const int limit = std::min(routes, routes / bin_rows + kExperts);
+  return q.parallel_for(
+      sycl::nd_range<1>(limit * tiles, local), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        const int idx = it.get_global_id(0), bin = idx / tiles, tile = idx % tiles;
+        if (bin >= bins[0])
+          return;
+        const int *slots = bins + 1 + bin * bin_rows;
+        const size_t expert = ids[slots[0]];
+        auto run = [&]<int M>() SYCL_ESIMD_FUNCTION {
+          esimd::simd<float, M * kWidth> total(0.f);
+#pragma unroll 1
+          for (int part = 0; part < split; ++part) {
+            esimd::simd<float, M * kWidth> acc(0.f);
+            for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
+              auto raw = kernels::w4::load_block(w.codes + expert * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
+              esimd::simd<float, kWidth> scale =
+                  esimd::block_load<sycl::half, kWidth>(w.scales + expert * kScales + g * n + tile * kWidth);
+              esimd::simd<bf16, M * kGroup> x;
+#pragma unroll
+              for (int r = 0; r < M; ++r) {
+                const int slot = slots[r] < 0 ? slots[0] : slots[r];
+                const int row = Up ? slot / kRoutes : slot;
+                x.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(input + row * k + g * kGroup);
+              }
+              kernels::w4::apply_scale<M>(acc, kernels::w4::group_dot<M>(raw, x), scale);
+            }
+            total += acc;
+          }
+#pragma unroll
+          for (int r = 0; r < M; ++r) {
+            if (slots[r] >= 0) {
+              esimd::simd<float, kWidth> v = total.template select<kWidth, 1>(r * kWidth);
+              v.copy_to(out + slots[r] * n + tile * kWidth);
+            }
+          }
+        };
+        if (slots[4] >= 0)
+          run.template operator()<8>();
+        else if (slots[2] >= 0)
+          run.template operator()<4>();
+        else if (slots[1] >= 0)
+          run.template operator()<2>();
+        else
+          run.template operator()<1>();
+      });
+}
+
 // Reuse each packed 16-column tile across the routes in one bin. The
 // single-token kernel and this kernel split K and sum partials identically.
 template <int Bin, bool Up, bool Tiered, bool Shard, bool Whole>
@@ -355,8 +415,8 @@ sycl::event project_bins(int width, sycl::queue &q, Matrix w, const int *ids, co
 // signed VNNI dword in registers, so no expanded weight cache is needed.
 template <int M>
 inline esimd::simd<int, M * 16> dot8(esimd::simd<uint8_t, 1024> raw,
-                                     esimd::simd<int8_t, M * 128> x) SYCL_ESIMD_FUNCTION {
-  esimd::simd<int, M * 16> dot(0);
+                                     esimd::simd<int8_t, M * 128> x, esimd::simd<int8_t, M * 128> lo) SYCL_ESIMD_FUNCTION {
+  esimd::simd<int, M * 16> dot(0), low(0);
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     esimd::simd<int8_t, 512> w;
@@ -374,8 +434,12 @@ inline esimd::simd<int, M * 16> dot8(esimd::simd<uint8_t, 1024> raw,
     for (int r = 0; r < M; ++r)
       a.template select<32, 1>(r * 32) = x.template select<32, 1>(r * 128 + c * 32);
     dot = dpas::accumulate<M>(dot, w, a);
+#pragma unroll
+    for (int r = 0; r < M; ++r)
+      a.template select<32, 1>(r * 32) = lo.template select<32, 1>(r * 128 + c * 32);
+    low = dpas::accumulate<M>(low, w, a);
   }
-  return dot;
+  return dot * 256 + low;
 }
 
 struct ExpertA8 {
@@ -397,14 +461,30 @@ struct ExpertA8 {
         return;
       float x = Up ? float(bf16(latent[i])) : float(hidden[i]);
       float peak = sycl::reduce_over_group(it.get_group(), sycl::fabs(x), sycl::maximum<float>());
-      float step = peak / 127.f;
-      if (!it.get_local_linear_id())
-        s[i / kGroup] = step;
-      a[i] = step > 0 ? int8_t(sycl::clamp(sycl::rint(x / step), -127.f, 127.f)) : 0;
+      // A BF16 value near the group peak has an eight-bit significand.
+      // Use a power of two and two signed base-256 digits. The positive
+      // endpoint 32640 needs a carry, so move that group up one exponent.
+      const unsigned bits = sycl::bit_cast<unsigned>(peak);
+      const unsigned exp = sycl::max(15u, (bits + 0x10000u) >> 23);
+      const float step = sycl::bit_cast<float>((exp - 14) << 23);
+      const int value = sycl::isfinite(x) ? int(sycl::rint(x / step)) : 0;
+      const int hi = (value + 128) >> 8;
+      // Require exact input reconstruction. A signed nibble has magnitude
+      // at most eight, so this bound makes every partial dot exact in FP32.
+      // One rejected lane forces the reference group operation for its tile.
+      const unsigned cost = float(value) * step == x ? sycl::abs(value) : (1u << 22);
+      const unsigned total = sycl::reduce_over_group(it.get_group(), cost, sycl::plus<unsigned>());
+      const int group = i / kGroup, lane = i % kGroup;
+      if (!lane)
+        s[group] = total <= (1u << 21) ? step : 0.f;
+      a[group * 2 * kGroup + lane] = int8_t(hi);
+      a[group * 2 * kGroup + kGroup + lane] = int8_t(value - 256 * hi);
     });
     if (stats)
       stats->add(quant, "expert_quant");
-    return q.parallel_for(sycl::range<1>(count * tiles), [=](sycl::id<1> item) [[intel::sycl_explicit_simd]] {
+    constexpr int split = kernels::w4a16_ksplit_for(Up ? kHidden : kLatent, k, kernels::kW4MinWorkItems);
+    const int limit = std::min(count, count / width + (side < 0 ? kExperts : kExperts / 2));
+    return q.parallel_for(sycl::range<1>(limit * tiles), [=](sycl::id<1> item) [[intel::sycl_explicit_simd]] {
       int bin = item[0] / tiles, tile = item[0] % tiles;
       if (bin >= bins[0])
         return;
@@ -412,31 +492,54 @@ struct ExpertA8 {
       const size_t e = side < 0 ? ids[slots[0]] : ids[slots[0]] % 256;
       auto run = [&]<int M>(int first) SYCL_ESIMD_FUNCTION {
         esimd::simd<float, M * 16> acc(0.f);
-        for (int g = 0; g < groups; ++g) {
-          esimd::simd<int8_t, M * kGroup> x;
-          esimd::simd<float, M> scale;
+        for (int part = 0; part < split; ++part) {
+          esimd::simd<float, M * 16> partial(0.f);
+          for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
+            int index[M];
+            float scale[M];
+            bool exact = true;
 #pragma unroll
-          for (int r = 0; r < M; ++r) {
-            int slot = slots[first + r];
-            int route = slot < 0 ? slots[0] : slot;
-            int plane = groups / ranks;
-            int index = Up ? route / kRoutes * groups + g : (g / plane * count + route) * plane + g % plane;
-            x.template select<kGroup, 1>(r * kGroup) = esimd::block_load<int8_t, kGroup>(a + index * kGroup);
-            scale[r] = s[index];
-          }
-          auto raw = kernels::w4::load_block(w.codes + e * (kCodes / ranks) + (g * tiles + tile) * 1024);
-          auto dot = dot8<M>(raw, x);
-          esimd::simd<float, 16> ws =
-              esimd::block_load<sycl::half, 16>(w.scales + e * (kScales / ranks) + g * n + tile * 16);
+            for (int r = 0; r < M; ++r) {
+              const int slot = slots[first + r];
+              const int route = slot < 0 ? slots[first] : slot;
+              const int plane = groups / ranks;
+              index[r] = Up ? route / kRoutes * groups + g : (g / plane * count + route) * plane + g % plane;
+              scale[r] = s[index[r]];
+              exact &= scale[r] != 0.f;
+            }
+            auto raw = kernels::w4::load_block(w.codes + e * (kCodes / ranks) + (g * tiles + tile) * 1024);
+            esimd::simd<float, M * 16> dot;
+            if (exact) {
+              esimd::simd<int8_t, M * kGroup> hi, lo;
 #pragma unroll
-          for (int r = 0; r < M; ++r) {
-            esimd::simd<float, 16> v = dot.template select<16, 1>(r * 16).read();
-            // Fix the contraction order across singleton and full DPAS
-            // tiles. Changing a later row must not perturb an earlier one.
-            const esimd::simd<float, 16> scaled = v * float(scale[r]);
-            auto sum = acc.template select<16, 1>(r * 16);
-            sum = esimd::simd<float, 16>(__builtin_elementwise_fma(scaled.data(), ws.data(), sum.read().data()));
+              for (int r = 0; r < M; ++r) {
+                const auto *ptr = a + index[r] * 2 * kGroup;
+                hi.template select<kGroup, 1>(r * kGroup) = esimd::block_load<int8_t, kGroup>(ptr);
+                lo.template select<kGroup, 1>(r * kGroup) = esimd::block_load<int8_t, kGroup>(ptr + kGroup);
+              }
+              auto integer = dot8<M>(raw, hi, lo);
+#pragma unroll
+              for (int r = 0; r < M; ++r) {
+                esimd::simd<float, 16> v = integer.template select<16, 1>(r * 16).read();
+                dot.template select<16, 1>(r * 16) = v * scale[r];
+              }
+            } else {
+              esimd::simd<bf16, M * kGroup> x;
+#pragma unroll
+              for (int r = 0; r < M; ++r) {
+                if constexpr (Up)
+                  x.template select<kGroup, 1>(r * kGroup) = esimd::simd<bf16, kGroup>(
+                      esimd::block_load<float, kGroup>(latent + index[r] * kGroup));
+                else
+                  x.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(hidden + index[r] * kGroup);
+              }
+              dot = kernels::w4::group_dot<M>(raw, x);
+            }
+            esimd::simd<float, 16> ws =
+                esimd::block_load<sycl::half, 16>(w.scales + e * (kScales / ranks) + g * n + tile * 16);
+            kernels::w4::apply_scale<M>(partial, dot, ws);
           }
+          acc += partial;
         }
 #pragma unroll
         for (int r = 0; r < M; ++r) {
@@ -470,6 +573,7 @@ struct Experts::Impl {
   unsigned *occupancy = nullptr;
   static constexpr size_t counters = 2 * kExperts * max_bin;
   const int bin_rows = configured_bin_rows();
+  const bool register_prefill = prefill_option("XEN_NEMO_EXPERT_REG");
   const bool direct_ep = std::getenv("XEN_NEMO_DIRECT_EP") &&
                          std::string_view(std::getenv("XEN_NEMO_DIRECT_EP")) == "1";
   const bool bin_stats = std::getenv("XEN_NEMO_BIN_STATS") &&
@@ -538,7 +642,7 @@ struct Experts::Impl {
       down = matrix();
     }
     if (prefill_option("XEN_NEMO_EXPERT_A8")) {
-      work(a8.codes, Slot::expert_a8, capacity * kRoutes * kHidden);
+      work(a8.codes, Slot::expert_a8, 2 * capacity * kRoutes * kHidden);
       work(a8.scales, Slot::expert_scales, capacity * kRoutes * kHidden / kGroup);
     }
     work(bins, Slot::bins, 1 + capacity * kRoutes * bin_rows);
@@ -747,7 +851,21 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       peer_copy(PrefillTrace::experts, s.q, s.values + half, p.values, half * sizeof(float), other);
     }
   } else {
-    auto ev_up = a8 ? prompt.template operator()<true>(s, ids, latent, -1, events)
+    const bool reg = s.register_prefill && prefill && !a8 && bin_rows == 8;
+    if (reg) {
+      // This in-order queue does not need the hidden buffer until the
+      // activation after up. Use its prefix for one BF16 cast per token.
+      auto cast = s.q.parallel_for(sycl::range<1>(rows * kLatent / kGroup),
+                                   [=](sycl::id<1> i) [[intel::sycl_explicit_simd]] {
+        const int offset = i[0] * kGroup;
+        esimd::simd<bf16, kGroup> x(esimd::block_load<float, kGroup>(latent + offset));
+        x.copy_to(hidden + offset);
+      });
+      if (events)
+        events->add(cast, "expert_cast");
+    }
+    auto ev_up = reg ? project_register<true>(s.q, s.up, s.bins, ids, rows, hidden, pre)
+                     : a8 ? prompt.template operator()<true>(s, ids, latent, -1, events)
                     : rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
                            : s.tiered ? project_bins<true, true>(bin_rows, s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)
                            : project_bins<true, false>(bin_rows, s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
@@ -763,7 +881,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     });
     if (events)
       events->add(ev_act, "expert_act");
-    auto ev_down = a8 ? prompt.template operator()<false>(s, ids, nullptr, -1, events)
+    auto ev_down = reg ? project_register<false>(s.q, s.down, s.bins, ids, rows, hidden, values)
+                       : a8 ? prompt.template operator()<false>(s, ids, nullptr, -1, events)
                       : rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
                              : s.tiered ? project_bins<false, true>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, hidden, values)
                              : project_bins<false, false>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);

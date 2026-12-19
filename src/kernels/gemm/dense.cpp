@@ -412,6 +412,7 @@ int dense_auto_ksplit(int n, int k) {
 
 sycl::event dense_gemm_m4(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, int ksplit) { return run<kDenseRows>(q, x, w, y, ksplit); }
 
+#ifdef XENITHIUM_NEMOCHONK
 sycl::event dense_prompt_pair(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &lo, const DenseWeights &hi, float *y, int ks) {
   if (rows <= kMaxShape || rows > 1024 || !lo.valid() || !hi.valid() || lo.kind != hi.kind || lo.kind == DenseKind::i2 ||
       lo.n != hi.n || lo.k != hi.k || !a2d_ok(x) || ks < 1 || ks > 16 || ks > lo.k / kGroup)
@@ -437,6 +438,7 @@ sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const bf16 *x, const Den
   }
   return dense_gemm(q, rows, x, w, y, ksplit);
 }
+#endif
 
 sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("dense_gemm: rows 1.." + std::to_string(kMaxShape) + ", got " + std::to_string(rows));

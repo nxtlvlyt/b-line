@@ -38,14 +38,23 @@ int main(int argc, char **argv) try {
                                      argc == 6 ? argv[5] : "", 0, v4);
   xenithium::core::StepModel &model = native;
   printf("loaded %.5f\n", now() - start);
+  const char *replay = std::getenv("XEN_NEMO_HOST_REPLAY");
+  const bool diagnostic = replay && string(replay) == "1";
+  const char *intervals = std::getenv("XEN_NEMO_PROFILE_JOBS");
+  const bool per_job = intervals && string(intervals) == "1";
+  vector<int32_t> captured;
   set<string> seen;
   string name;
   while (jobs >> name) {
+    if (per_job && !seen.empty())
+      native.flush_profile();
     int n, cap, mode;
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != string::npos ||
         !seen.insert(name).second || !(jobs >> n >> cap >> mode) || n < 1 || n > ctx || cap < 1 || cap > ctx - n ||
         mode < 0 || mode > 5)
       throw invalid_argument("invalid request " + name);
+    if (per_job)
+      fprintf(stderr, "NemoChonk profile job=%s prompt=%d\n", name.c_str(), n);
     // With an MTP directory each job includes depth before token IDs.
     // Mode 4 exercises all four commit lengths against serial target logits.
     int depth = 0;
@@ -64,6 +73,14 @@ int main(int argc, char **argv) try {
     reply.exceptions(ios::failbit | ios::badbit);
     model.begin(0);
     native.set_depth(depth);
+    if (diagnostic) {
+      if (n > 4096 || (mode != 5 && mode != 1) || (!captured.empty() && captured != ids))
+        throw runtime_error("CPU replay requires identical prompts (<=4096, mode 5 or 1)");
+      native.begin_host_replay(captured.empty());
+      printf("diagnostic_host_%s %s exclude_from_throughput\n", captured.empty() ? "capture" : "replay", name.c_str());
+      if (captured.empty())
+        captured = ids;
+    }
     printf("phase %.6f prefill %s %d\n", now(), name.c_str(), n);
     double t = now();
     if (mode == 2) {
@@ -111,6 +128,8 @@ int main(int argc, char **argv) try {
         if (n >= 512)
           printf("progress %s %d %.4f\n", name.c_str(), j + b, now() - t);
       }
+      if (diagnostic)
+        native.finish_host_replay();
     };
     if (mode == 5) {
       // Keep the actual batched prefill path, including a partial final tile.
@@ -242,6 +261,8 @@ int main(int argc, char **argv) try {
     printf("result %s %d %d %.5f %.5f %.5f %d\n", name.c_str(), n, count, first - t, n / (first - t),
            count == 1 ? 0 : (count - 1) / elapsed, eos);
   }
+  if (diagnostic && seen.size() < 2)
+    throw runtime_error("CPU replay requires at least two jobs");
   if (seen.empty())
     throw runtime_error("no jobs");
   printf("phase %.6f unload\n", now());

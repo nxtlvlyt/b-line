@@ -1,4 +1,3 @@
-#include "prefill_trace.hpp"
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
@@ -7,18 +6,18 @@
 #include "layer.hpp"
 #include "selection.hpp"
 #include "placement.hpp"
+#include "prefill_trace.hpp"
+#include "checkpoint.hpp"
 #include "experts.hpp"
 #include "mtp_experts.hpp"
 #include "gdp.hpp"
 #include "attention.hpp"
 #include "host.hpp"
 #include "host_worker.hpp"
+#include "batch_overlap.hpp"
+#include <functional>
+#include "host_replay.hpp"
 #include "staging.hpp"
-#include <openssl/evp.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <array>
 #include <future>
 #include <optional>
@@ -28,25 +27,17 @@
 #include <cstdlib>
 #include <bit>
 #include <cstdio>
-#include <fstream>
 #include <cstring>
 #include <cmath>
-#include <sstream>
 #include <algorithm>
-#include <filesystem>
 
 namespace xenithium::nemochonk {
 namespace {
 constexpr int dim = kHiddenDim, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
 constexpr float epsilon = 1e-5f;
-constexpr size_t file_bytes = 58024733888ull;
 void ensure(bool ok, const std::string &s) {
   if (!ok)
     throw std::runtime_error("NemoChonk: " + s);
-}
-bool enabled(const char *key) {
-  const auto *value = std::getenv(key);
-  return value && std::string_view(value) == "1";
 }
 float draft_margin() {
   const char *v = std::getenv("XEN_NEMO_DRAFT_MARGIN");
@@ -108,86 +99,6 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
 }
 
 namespace {
-// The shortlist is used for recursive draft proposals only. Sorting keeps
-// the usual smallest-token-ID tie rule after gathering the original rows.
-std::vector<int> draft_ids() {
-  const char *path = std::getenv("XEN_NEMO_DRAFT_IDS");
-  if (!path || !*path)
-    return {};
-  std::ifstream in(path);
-  ensure(bool(in), "cannot open draft token IDs");
-  std::vector<int> ids;
-  while (in >> std::ws && !in.eof()) {
-    int id;
-    ensure(bool(in >> id) && unsigned(id) < vocab_size && ids.size() < vocab_size, "invalid draft token ID");
-    ids.push_back(id);
-  }
-  std::sort(ids.begin(), ids.end());
-  ensure(!in.bad() && ids.size() >= 256 && ids.size() < vocab_size && ids.size() % 256 == 0 &&
-             std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
-         "draft IDs require distinct tokens in multiples of 256");
-  return ids;
-}
-struct Mapping {
-  const uint8_t *data;
-  explicit Mapping(const std::string &path) {
-    ensure(std::filesystem::file_size(path) == file_bytes, "unexpected GGUF length");
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    ensure(fd >= 0, "open " + path);
-    void *p = mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    ensure(p != MAP_FAILED, "mmap failed");
-    data = static_cast<const uint8_t *>(p);
-    ensure(!memcmp(data, "GGUF", 4), "invalid GGUF");
-  }
-  ~Mapping() { munmap(const_cast<uint8_t *>(data), file_bytes); }
-};
-struct Spec {
-  std::string key, type, sha;
-  int k, n, e;
-  size_t offset, bytes;
-};
-using Index = std::array<std::vector<Spec>, 41>;
-std::string digest(const void *data, size_t bytes) {
-  unsigned char md[32];
-  unsigned int size = 0;
-  ensure(EVP_Digest(data, bytes, md, &size, EVP_sha256(), nullptr) == 1 && size == 32, "index digest");
-  char actual[65];
-  for (int i = 0; i < 32; i++)
-    std::sprintf(actual + 2 * i, "%02x", md[i]);
-  return actual;
-}
-Index read_index(const std::string &dir, int &gpu_blocks) {
-  std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)), {});
-  gpu_blocks = arch::nemochonk::gpu_blocks_per_card(text);
-  std::istringstream input(text);
-  Index idx;
-  Spec s;
-  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha) {
-    int layer = 40;
-    if (s.key.starts_with("blk.")) {
-      auto end = s.key.find('.', 4);
-      layer = std::stoi(s.key.substr(4, end - 4));
-      s.key.erase(0, end + 1);
-    }
-    idx.at(layer).push_back(s);
-  }
-  return idx;
-}
-std::vector<Spec> read_mtp_index(const std::string &dir) {
-  std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)), {});
-  ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
-         "unsupported MTP index");
-  std::istringstream input(text);
-  std::vector<Spec> tensors;
-  Spec s;
-  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha)
-    tensors.push_back(s);
-  return tensors;
-}
-
 // DPAS expects VNNI tiles. Stream the 1.5 GiB output projection by row slices
 // into the final packed allocation rather than retaining a second full head.
 void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
@@ -198,7 +109,7 @@ void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
     // Experimental W8A16. Quantise only aligned BF16 projections. FP32
     // router parameters, indexer, embeddings, shared and routed experts
     // stay in the original representations. Limit host staging by tile.
-    const bool w8 = int8_projection(s.key, t.bf16, s.n, enabled("XEN_NEMO_INT8"));
+    const bool w8 = int8_projection(s.key, t.bf16, s.n, prefill_option("XEN_NEMO_INT8"));
     if (w8)
       t.row_scale = l.alloc<float>(s.n);
     auto dst = l.alloc<uint8_t>(w8 ? s.bytes / 2 : s.bytes);
@@ -334,37 +245,14 @@ struct Phase {
     }
   }
 };
-using HotMap = std::array<std::vector<int>, 40>;
-HotMap hot_map(const Index &index) {
-  HotMap map;
-  const char *path = std::getenv("XEN_NEMO_HOT_MAP");
-  if (!path || !*path)
-    return map;
-  std::ifstream in(path);
-  ensure(bool(in), "cannot open hot expert map");
-  while (in >> std::ws && !in.eof()) {
-    int layer, expert;
-    ensure(bool(in >> layer >> expert) && unsigned(layer) < map.size() && unsigned(expert) < 512, "invalid hot expert");
-    auto &list = map[layer];
-    if (list.empty())
-      ensure(std::any_of(index[layer].begin(), index[layer].end(), [](const Spec &s) {
-        return s.key == "ffn_up_exps.weight" && s.sha == "-" && s.type == "MXFP4";
-      }), "hot map references a non-host layer");
-    ensure(std::find(list.begin(), list.end(), expert) == list.end(), "duplicate hot expert");
-    list.push_back(expert);
-  }
-  ensure(!in.bad(), "hot map read error");
-  return map;
-}
-
 constexpr size_t mx_bytes = MtpExperts::stack_bytes / 512;
-constexpr size_t hot_per_row = (MtpExperts::scratch_bytes + routes * latent * sizeof(float));
+static_assert(MtpExperts::scratch_bytes == kMtpScratchBytes);
 struct HotExperts {
   std::array<int, 512> slots;
   int *map;
   float *cold;
   MtpExperts gpu{};
-  const bool cpu_act = enabled("XEN_NEMO_HOT_CPU_ACT");
+  const bool cpu_act = prefill_option("XEN_NEMO_HOT_CPU_ACT");
   std::vector<float> mid, result, merged;
   std::optional<sycl::event> activation_ready;
   HotExperts(Layer &l, const std::vector<int> &list) {
@@ -442,11 +330,18 @@ struct ExpertStage {
         local(owner, rows), remote(peer, rows) {}
 };
 struct HostRequest {
+  // Written by the worker, consumed only after join. The ticket must be
+  // destroyed first, including if submission of independent GPU work fails.
+  PrefillTrace::Clock::time_point submitted{};
+  bool trace = false;
+  int pos = 0;
+  double dispatch_ms = 0, readback_ms = 0, compute_ms = 0;
   std::optional<sycl::event> ready;
   std::optional<HostWorker::Ticket> job;
 };
 struct Block {
   HostWorker *worker = nullptr;
+  std::unique_ptr<HostReplay> replay;
   PrefillStage *staging = nullptr;
   std::unique_ptr<PrefillStage::Cache> cache;
   ExpertStage *expert_stage = nullptr;
@@ -463,7 +358,9 @@ struct Block {
   std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
-  const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
+  HostPrefill host_prefill{prefill_option("XEN_NEMO_HOST_EIGHT"), prefill_option("XEN_NEMO_HOST_COUNT"),
+                                 prefill_option("XEN_NEMO_HOST_FUSED"), false, prefill_option("XEN_NEMO_HOST_PANEL")};
+  const bool fuse_streams = prefill_option("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
@@ -476,7 +373,7 @@ struct Block {
       else if (std::string_view(flag) == "wide")
         l.router_min_rows = 5;
     }
-    if (other && enabled("XEN_NEMO_TP_BACKBONE")) {
+    if (other && prefill_option("XEN_NEMO_TP_BACKBONE")) {
       peer = std::make_unique<Layer>(*other, i, ctx, peer_pool);
       l.peer = peer.get();
     }
@@ -561,7 +458,7 @@ struct Block {
       }
       experts = std::make_unique<Experts>(stage ? stage->owner : q, prefix + "up_exps.weight.i4",
                                           prefix + "down_exps.weight.i4", up, down,
-                                          enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"),
+                                          prefill_option("XEN_NEMO_TP_EXPERTS") ? other : nullptr, prefill_option("XEN_NEMO_EP"),
                                           pool, peer_pool, configured_expert_switch());
     }
   }
@@ -585,17 +482,30 @@ struct Block {
     l.record(route(l, logits, ids, weights, rows), "route");
     l.mv("ffn_latent_down.weight", skip, z, rows);
   }
-  void compute_host(int rows, Phase *profile, sycl::event ready) {
-    const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
-    ready.wait_and_throw();
+  void compute_host(int rows, Phase *profile, HostRequest &request) {
+    const auto wait_start = profile || request.trace ? Phase::Clock::now() : Phase::Clock::time_point{};
+    request.ready->wait_and_throw();
+    if (request.trace) {
+      request.dispatch_ms = std::chrono::duration<double, std::milli>(wait_start - request.submitted).count();
+      request.readback_ms = PrefillTrace::ms(wait_start);
+    }
     if (profile)
       profile->readback += Phase::seconds(wait_start);
     auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
-    const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+    const auto before = profile || request.trace ? Phase::Clock::now() : Phase::Clock::time_point{};
     if (hot && hot->cpu_act)
       hot->activate(l, rows, ids, h_ids.data());
-    host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
-             h_out.data(), rows, hot ? hot->slots.data() : nullptr);
+    auto compute = [&] {
+      host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
+               h_out.data(), rows, hot ? hot->slots.data() : nullptr,
+               l.prefill && rows > 4 ? host_prefill : HostPrefill{});
+    };
+    if (replay && l.prefill)
+      replay->run(request.pos, rows, h_in.data(), h_ids.data(), h_weights.data(), h_out.data(), compute);
+    else
+      compute();
+    if (request.trace)
+      request.compute_ms = PrefillTrace::ms(before);
     if (profile) {
       profile->host += Phase::seconds(before);
       for (int j = 0; j < rows * routes; ++j)
@@ -611,15 +521,20 @@ struct Block {
     l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
     l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
     request.ready = l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
+    if (prompt_trace) {
+      request.trace = true;
+      request.submitted = PrefillTrace::Clock::now();
+    }
     // The optional hot CPU activation path submits more work to l.q and
     // must remain on the stage thread after hot->start.
     if (worker && !(hot && hot->cpu_act)) {
-      request.job.emplace(worker->submit([this, rows, profile, ready = *request.ready] {
-        compute_host(rows, profile, ready);
+      request.job.emplace(worker->submit([this, rows, profile, &request] {
+        compute_host(rows, profile, request);
       }));
     }
   }
-  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
+  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false,
+               const std::function<void()> &independent = {}) {
     // Start the host expert readback before scheduling attention.
     HostRequest request;
     std::optional<sycl::event> expert_done;
@@ -638,7 +553,12 @@ struct Block {
         router(rows);
         staging->run(l, ids, h_ids.data(), z, weights, reduced, rows, cache.get());
       } else if (!experts) {
+        request.pos = pos;
         readback(request, rows, profile);
+        // For a pure host layer the in-order downloads are the last users
+        // of router scratch. The worker reads private host buffers only.
+        if (independent)
+          independent();
       }
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
@@ -687,9 +607,13 @@ struct Block {
         if (request.job)
           request.job->join();
         else
-          compute_host(rows, profile, *request.ready);
-        if (prompt_trace)
-          prompt_trace->join_ms += PrefillTrace::ms(start);
+          compute_host(rows, profile, request);
+        if (prompt_trace) {
+          const auto join = PrefillTrace::ms(start);
+          prompt_trace->join_ms += join;
+          prompt_trace->host(l.id, request.pos, rows, h_ids.data(), request.dispatch_ms,
+                             request.readback_ms, request.compute_ms, join);
+        }
         if (hot && hot->cpu_act)
           hot->finish(l, rows, h_ids.data(), h_weights.data(), h_out.data(), reduced);
         else if (hot)
@@ -719,14 +643,7 @@ struct Draft {
   std::vector<uint16_t> staging;
   Draft(Layer &head, const std::string &dir, bool v4) : staging(head.capacity * dim) {
     const auto tensors = read_mtp_index(dir);
-    constexpr size_t bytes = 1872648192;
-    std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
-    ensure(bin.tellg() == std::streampos(bytes), "MTP length");
-    data.resize(bytes);
-    bin.seekg(0);
-    ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
-               digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
-           "MTP digest");
+    data = read_mtp_weights(dir);
     block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4,
                                     std::vector<int>{}, nullptr, head.scratch);
     if (block->gpu_mtp) {
@@ -795,46 +712,6 @@ struct Draft {
   }
 };
 } // namespace
-Placement plan_placement(const std::string &dir, const std::string &mtp) {
-  Placement plan;
-  plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
-  plan.split_prefill = enabled("XEN_NEMO_SPLIT_PREFILL");
-  ensure(!plan.split_prefill || plan.tp, "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
-  plan.tp_experts = enabled("XEN_NEMO_TP_EXPERTS");
-  plan.whole_experts = plan.tp_experts && enabled("XEN_NEMO_EP");
-  plan.tp_gdp = plan.tp && enabled("XEN_NEMO_INT8") && enabled("XEN_NEMO_TP_GDP");
-  const auto index = read_index(dir, plan.gpu_blocks);
-  const auto hot = hot_map(index);
-  for (size_t i = 0; i < hot.size(); ++i)
-    if (!hot[i].empty()) {
-      plan.hot[i / 20] += hot[i].size();
-      plan.hot_scratch[i / 20] += std::max(kRows, configured_prefill_rows()) * hot_per_row + 512 * sizeof(int);
-    }
-  const bool int8 = enabled("XEN_NEMO_INT8");
-  auto count = [&](int card, const std::vector<Spec> &tensors, bool trunk = false) {
-    for (const auto &s : tensors) {
-      const auto bytes = dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
-      if ((s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) ||
-          trunk_plane(s.key, s.type == "BF16", s.n, s.k, s.e, trunk && plan.tp)) {
-        plan.dense[0] += bytes / 2;
-        plan.dense[1] += bytes / 2;
-        if (trunk && plan.split_prefill)
-          plan.dense[card] += bytes / 2;
-      } else {
-        plan.dense[card] += bytes;
-      }
-    }
-  };
-  for (size_t i = 0; i < index.size(); ++i)
-    count(i < 20 ? 0 : 1, index[i], i < 40); // the shared output head is at index 40
-  if (!mtp.empty()) {
-    count(1, read_mtp_index(mtp));
-    const int n = static_cast<int>(draft_ids().size());
-    plan.dense[1] += dense_bytes("output.weight", true, n, 1, size_t(n) * dim * 2, int8);
-  }
-  return plan;
-}
-
 namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
   // Both KV prefixes stay in place. The host stores GDP state and, for
@@ -844,10 +721,10 @@ struct Model::Impl {
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
-  const bool detailed = enabled("XEN_NEMO_EVENTS");
-  const bool trace = enabled("XEN_NEMO_PREFILL_TRACE");
-  const bool sync_copies = enabled("XEN_NEMO_SYNC_COPIES");
-  const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
+  const bool detailed = prefill_option("XEN_NEMO_EVENTS");
+  const bool trace = prefill_option("XEN_NEMO_PREFILL_TRACE");
+  const bool sync_copies = prefill_option("XEN_NEMO_SYNC_COPIES");
+  const bool profile = detailed || prefill_option("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
   KernelTimes peer_draft, peer_times[2][2];
   Phase draft_phase;
@@ -859,12 +736,26 @@ struct Model::Impl {
   float margin = 0;
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
+    try {
+      flush_profile();
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "NemoChonk incomplete profile: %s\n", e.what());
+    }
+  }
+  void flush_profile() {
     for (auto &q : queues)
       q.wait();
+    for (const auto &b : blocks)
+      if (b && b->att)
+        b->att->report();
+    if (draft)
+      draft->block->att->report();
     if (profile)
       for (int c = 0; c < 2; ++c)
-        for (int d = 0; d < 2; ++d)
+        for (int d = 0; d < 2; ++d) {
           phases[c][d].report(c, d ? "decode" : "prefill");
+          phases[c][d] = {};
+        }
     if (detailed) {
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
@@ -877,6 +768,7 @@ struct Model::Impl {
       draft_kernels.report(1, "draft");
       std::fprintf(stderr, "NemoChonk draft proposals=%lld host_ms=%.3f readback_ms=%.3f\n",
                    static_cast<long long>(draft_phase.rows), draft_phase.host * 1000, draft_phase.readback * 1000);
+      draft_phase = {};
     }
   }
   Mapping base;
@@ -958,10 +850,16 @@ struct Model::Impl {
   // Decode only. Capture runs of GPU-only GDP blocks. All USM addresses
   // are fixed for the model lifetime. Attention consumes a dynamic position
   // and CPU experts synchronize with the host, so both are graph boundaries.
+  PrefillTrace::Clock::time_point previous_end[2]{};
   void stage(int card, int position, int rows, Phase *phase) {
     PrefillTrace stats;
     stats.sync = sync_copies;
     TraceScope scope(trace && !decoding ? &stats : nullptr);
+    if (prompt_trace) {
+      if (stats.sync)
+        queues[card].wait_and_throw();
+      stats.begin(position ? previous_end[card] : PrefillTrace::Clock::time_point{});
+    }
     float *x = stream[card];
     const int end = (card + 1) * 20;
     for (int i = card * 20; i < end; ++i) {
@@ -1032,22 +930,28 @@ struct Model::Impl {
       q.ext_oneapi_graph(*graphs[i]);
       i = j;
     }
-    if (prompt_trace)
+    if (prompt_trace) {
+      if (stats.sync)
+        q.wait_and_throw();
+      previous_end[card] = PrefillTrace::Clock::now();
       stats.report(card, position, rows);
+    }
   }
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
   const int outer;
-  float *alternate = nullptr;
+  float *alternate = nullptr, *consumer_slot = nullptr;
+  OverlapPlan overlap_plan{};
   const int batch = configured_prefill_rows();
   const int row_capacity = std::max(kRows, batch);
   std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
   std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(outer * dim);
   int *d_pick = nullptr;
   Winner *d_winners = nullptr;
-  bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
-  const bool serial = enabled("XEN_NEMO_SERIAL");
+  bool device_pick = !prefill_option("XEN_NEMO_HOST_PICK");
+  const bool serial = prefill_option("XEN_NEMO_SERIAL");
+  const bool split_host_team = prefill_option("XEN_NEMO_HOST_SPLIT_TEAM");
   bool device_verify = false;
   bool wide_handoff = false;
   std::vector<float> row;
@@ -1058,13 +962,16 @@ struct Model::Impl {
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
-    const bool int8 = enabled("XEN_NEMO_INT8");
+    const bool overlap = prefill_option("XEN_NEMO_OVERLAP_BATCHES");
+    const bool int8 = prefill_option("XEN_NEMO_INT8");
     std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
-                 outer, int8 && enabled("XEN_NEMO_DENSE_A8"), enabled("XEN_NEMO_EXPERT_A8"),
-                 enabled("XEN_NEMO_STAGE"), enabled("XEN_NEMO_GDP_CHUNK"));
+                 outer, int8 && prefill_option("XEN_NEMO_DENSE_A8"), prefill_option("XEN_NEMO_EXPERT_A8"),
+                 prefill_option("XEN_NEMO_STAGE"), prefill_option("XEN_NEMO_GDP_CHUNK"));
     if (int8)
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 decode activations\n");
     std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
+    if (int slots = configured_kv_slots(ctx, v4))
+      std::fprintf(stderr, "NemoChonk KV streaming: %d GPU rows per attention layer, pinned host history\n", slots);
     int gpu_blocks = 0;
     Index idx = read_index(dir, gpu_blocks);
     auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);
@@ -1075,12 +982,12 @@ struct Model::Impl {
            "expected matching dual B60 or B70 devices (28 GPU blocks require B70s), got " + first + " and " + second);
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
-    const bool tp = enabled("XEN_NEMO_TP_BACKBONE") || enabled("XEN_NEMO_TP_EXPERTS");
+    const bool tp = prefill_option("XEN_NEMO_TP_BACKBONE") || prefill_option("XEN_NEMO_TP_EXPERTS");
     ensure(!tp || !capture, "TP2 backbone requires eager execution");
-    if (enabled("XEN_NEMO_SPLIT_PREFILL")) {
-      ensure(enabled("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
+    if (prefill_option("XEN_NEMO_SPLIT_PREFILL")) {
+      ensure(prefill_option("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
       std::fprintf(stderr, "NemoChonk backbone prefill=layer decode=tp2 experts=%s\n",
-                   enabled("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
+                   prefill_option("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
     }
     queues.reserve(tp ? 4 : 2);
     ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
@@ -1093,30 +1000,36 @@ struct Model::Impl {
       // Only a shared context can submit cross-device USM copies with
       // event dependencies. Keep the staged diagnostic and graph paths.
       wide_handoff = !serial && !detailed && !capture && batch > 128;
-      device_verify = !serial && !detailed && !capture && enabled("XEN_NEMO_VERIFY_DEVICE");
+      device_verify = !serial && !detailed && !capture && prefill_option("XEN_NEMO_VERIFY_DEVICE");
       sycl::context shared(dev);
       for (int i = 0; i < (tp ? 4 : 2); ++i)
         queues.emplace_back(shared, dev[i % 2], props);
       std::fprintf(stderr, "NemoChonk TP2 dense=%d experts=%d, layer-owned state\n",
-                   enabled("XEN_NEMO_TP_BACKBONE"), enabled("XEN_NEMO_TP_EXPERTS"));
+                   prefill_option("XEN_NEMO_TP_BACKBONE"), prefill_option("XEN_NEMO_TP_EXPERTS"));
     } else {
       for (auto &d : dev)
         queues.emplace_back(d, props);
     }
-    if (enabled("XEN_NEMO_VERIFY_DEVICE"))
+    if (prefill_option("XEN_NEMO_VERIFY_DEVICE"))
       std::fprintf(stderr, "NemoChonk verification transfer=%s\n", device_verify ? "device" : "host");
     if (batch > kRows)
       for (size_t i = 0; i < queues.size(); ++i)
         pools[i] = std::make_unique<StageScratch>(queues[i], batch);
-    if (enabled("XEN_NEMO_OVERLAP_EP") && enabled("XEN_NEMO_TP_EXPERTS") && enabled("XEN_NEMO_EP") &&
+    if (prefill_option("XEN_NEMO_OVERLAP_EP") && prefill_option("XEN_NEMO_TP_EXPERTS") && prefill_option("XEN_NEMO_EP") &&
         !serial && !detailed) {
       for (int i = 0; i < 2; ++i)
         expert_stages[i] = std::make_unique<ExpertStage>(queues[i], queues[3 - i], row_capacity);
       std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
     }
     const auto hot = hot_map(idx);
+    if (overlap) {
+      overlap_plan = plan_overlap(idx, hot, batch, outer, capture);
+      for (const auto &plan : overlap_plan)
+        std::fprintf(stderr, "NemoChonk overlapping prefill card=%d host=%d,%d gpu_suffix=%d..%d\n",
+                     plan.begin / 20, plan.first, plan.second, plan.second + 1, plan.end - 1);
+    }
     const int keep = configured_stage_keep();
-    if (enabled("XEN_NEMO_STAGE")) {
+    if (prefill_option("XEN_NEMO_STAGE")) {
       ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
              "XEN_NEMO_STAGE requires an empty hot map");
       if (keep)
@@ -1130,7 +1043,7 @@ struct Model::Impl {
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
                                   tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
                                   expert_stages[i / 20].get());
-      if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
+      if (!b->h_in.empty() && !b->hot && prefill_option("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)
           stage = std::make_unique<PrefillStage>(b->l.q, row_capacity);
@@ -1138,7 +1051,7 @@ struct Model::Impl {
         if (keep)
           b->cache = std::make_unique<PrefillStage::Cache>(b->l, row_capacity, keep);
       }
-      if (!b->h_in.empty() && enabled("XEN_NEMO_HOST_WORKER")) {
+      if (!b->h_in.empty() && prefill_option("XEN_NEMO_HOST_WORKER")) {
         auto &worker = workers[i / 20];
         if (!worker)
           worker = std::make_unique<HostWorker>();
@@ -1164,7 +1077,7 @@ struct Model::Impl {
     }
     head = std::make_unique<Layer>(queues[1], 40, ctx, pools[1].get());
     for (auto s : idx[40]) {
-      if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
+      if (s.key == "output.weight" && prefill_option("XEN_NEMO_TP_HEAD")) {
         ensure(device_pick, "TP head requires device picks");
         ensure(s.n == vocab_size && s.k == dim && s.type == "BF16", "unsupported output matrix");
         peer_head = std::make_unique<Layer>(queues[0], 40, ctx);
@@ -1185,6 +1098,8 @@ struct Model::Impl {
     if (outer >= 1024 && batch < outer && !serial && !detailed)
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
+    if (overlap)
+      consumer_slot = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
     gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
     emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(row_capacity * dim);
@@ -1204,21 +1119,24 @@ struct Model::Impl {
     for (auto &b : blocks)
       b->reset();
   }
-  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
-    auto *phase = profile ? &phases[0][decoding] : nullptr;
-    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+  void embed_batch(const int32_t *tokens, int rows, int offset, float *first) {
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
     for (int i = 0; i < rows; ++i) {
       ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
       std::memcpy(embedding_rows.data() + (offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
     }
     auto *e = emb;
-    auto *first = stream[0];
     queues[0].memcpy(e, embedding_rows.data() + offset * dim, rows * dim * 2);
     queues[0].parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
       int i = j[0];
       first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
     });
+  }
+  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
+    auto *phase = profile ? &phases[0][decoding] : nullptr;
+    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+    auto *first = stream[0];
+    embed_batch(tokens, rows, offset, first);
     stage(0, position, rows, phase);
     auto done = out ? queues[0].memcpy(out, first, rows * sizeof(Streams)) : queues[0].ext_oneapi_submit_barrier();
     if (out)
@@ -1229,17 +1147,20 @@ struct Model::Impl {
     }
     return done;
   }
+  void prime_batch(float *residual, int position, int rows, const int32_t *tokens) {
+    if (depth) {
+      read_streams(*head, residual, "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
+      if (!verifying)
+        draft->prime(position, tokens, rows);
+    }
+  }
   void second_card(const Streams *in, int position, int rows, const int32_t *tokens) {
     auto *phase = profile ? &phases[1][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     if (in)
       queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
     stage(1, position, rows, phase);
-    if (depth) {
-      read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
-      if (!verifying)
-        draft->prime(position, tokens, rows);
-    }
+    prime_batch(stream[1], position, rows, tokens);
     // Device 1 can still have queued work when submission ends.
     if (phase) {
       phase->rows += rows;
@@ -1330,6 +1251,82 @@ struct Model::Impl {
     out.resize(size_t(rows) * vocab_size);
     queues[1].memcpy(out.data(), gpu_logits, out.size() * sizeof(float)).wait_and_throw();
   }
+  // The stage-local workspace is shared across layers on one in-order
+  // queue. Only the residual must survive a switch to the other batch.
+  void overlap_pipeline(const int32_t *tokens, int n) {
+    const int count = (n + batch - 1) / batch;
+    const auto rows = [&](int i) { return std::min(batch, n - i * batch); };
+    auto run = [&](int card, auto wait, auto send) {
+      auto &q = queues[card];
+      auto *phase = profile ? &phases[card][0] : nullptr;
+      const auto &plan = overlap_plan[card];
+      for (int j = plan.begin; j < plan.end; ++j) {
+        blocks[j]->l.prefill = true;
+        if (blocks[j]->peer)
+          blocks[j]->peer->prefill = true;
+      }
+      // Keep the last consumer residual in stream[1] for deferred logits.
+      auto residual = [&](int i) {
+        if (card)
+          return (count - 1 - i) % 2 ? consumer_slot : stream[1];
+        return i % 2 ? alternate : stream[0];
+      };
+      auto gpu = [&](int i, int begin, int end) {
+        for (int j = begin; j < end; ++j)
+          blocks[j]->forward(residual(i), pos + i * batch, rows(i), phase);
+      };
+      auto host = [&](int i, int j, auto work) {
+        blocks[j]->forward(residual(i), pos + i * batch, rows(i), phase, false, work);
+      };
+      auto finish = [&](int i) {
+        if (card)
+          prime_batch(residual(i), pos + i * batch, rows(i), tokens + i * batch);
+        else
+          send(q.ext_oneapi_submit_barrier());
+      };
+      for (int i = 0; i < count; ++i) {
+        const int offset = i * batch;
+        const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+        PrefillTrace stats;
+        stats.sync = sync_copies;
+        TraceScope scope(trace ? &stats : nullptr);
+        if (trace)
+          stats.begin(pos + offset ? previous_end[card] : PrefillTrace::Clock::time_point{});
+        if (card) {
+          // Resolve cross-device dependencies on the submitting threads.
+          // A slot is readable only after all producer kernels finish,
+          // and writable again only after the peer copy has completed.
+          wait(i).wait_and_throw();
+          send(peer_copy(PrefillTrace::stage, q, residual(i), i % 2 ? alternate : stream[0],
+                         rows(i) * sizeof(Streams)));
+        } else {
+          if (i >= 2)
+            wait(i - 2).wait_and_throw();
+          embed_batch(tokens + offset, rows(i), offset, residual(i));
+        }
+        plan.step(i, count, gpu, host, finish);
+        if (trace) {
+          // A step includes the prior batch's suffix and the final drain.
+          if (stats.sync)
+            q.wait_and_throw();
+          previous_end[card] = PrefillTrace::Clock::now();
+          stats.report(card, pos + offset, rows(i));
+        }
+        if (phase) {
+          phase->rows += rows(i);
+          phase->elapsed += Phase::seconds(before);
+        }
+      }
+    };
+    try {
+      overlap_stages<sycl::event>(count, run);
+    } catch (...) {
+      // Both submitters and all host tickets have joined before draining.
+      for (auto &q : queues)
+        q.wait();
+      throw;
+    }
+  }
   // Keep both residual buffers on device 0. The consumer copies directly
   // into its in-order stream. Only reuse a slot after that copy completes.
   // Each embedding upload has a distinct host slice for the full chunk.
@@ -1377,7 +1374,15 @@ struct Model::Impl {
   void forward(const int32_t *tokens, int n) {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
     place_experts(decoding);
-    if (!decoding && alternate && n > batch) {
+    if (!decoding && split_host_team) {
+      // Decide before launching either stage. Single-batch prompts and
+      // serial execution keep the full eight threads.
+      for (auto &block : blocks)
+        block->host_prefill.split_team = n > batch && !serial;
+    }
+    if (!decoding && consumer_slot && n > batch) {
+      overlap_pipeline(tokens, n);
+    } else if (!decoding && alternate && n > batch) {
       pipeline(tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {
       // A single physical prompt batch needs no producer thread or second
@@ -1482,7 +1487,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
-    if (!impl->draft->block->gpu_mtp && enabled("XEN_NEMO_HOST_WORKER")) {
+    if (!impl->draft->block->gpu_mtp && prefill_option("XEN_NEMO_HOST_WORKER")) {
       auto &worker = impl->workers[1];
       if (!worker)
         worker = std::make_unique<HostWorker>();
@@ -1492,8 +1497,30 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   }
   set_depth(depth);
 }
+void Model::begin_host_replay(bool capture) {
+  ensure(!impl->pos, "CPU diagnostic requires a fresh sequence");
+  bool found = false;
+  for (auto &b : impl->blocks) {
+    if (b->h_in.empty())
+      continue;
+    ensure(!b->hot && !b->staging, "CPU replay needs ordinary host experts");
+    if (!b->replay)
+      b->replay = std::make_unique<HostReplay>();
+    b->replay->begin(capture);
+    found = true;
+  }
+  ensure(found, "no CPU experts to replay");
+}
+void Model::finish_host_replay() const {
+  for (const auto &b : impl->blocks)
+    if (b->replay)
+      b->replay->finish();
+}
 double Model::draft_seconds() const {
   return impl->draft_time;
+}
+void Model::flush_profile() {
+  impl->flush_profile();
 }
 int Model::prefill_chunk() const {
   return impl->outer;

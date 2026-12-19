@@ -15,11 +15,9 @@
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
-option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo CACHE INTERNAL "arch modules under src/arch/")
 if(XENITHIUM_NEMOCHONK)
   list(APPEND XENITHIUM_ARCHS nemochonk)
-  set_property(SOURCE model/registry.cpp serve/registry.cpp APPEND PROPERTY COMPILE_DEFINITIONS XENITHIUM_NEMOCHONK)
 endif()
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
@@ -33,8 +31,11 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/json_regex.cpp text/jinja.cpp text/chat_registry.cpp
-  text/chat/nemochonk.cpp text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
+  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/formats.cpp)
+if(XENITHIUM_NEMOCHONK)
+  target_sources(xenithium_text PRIVATE text/tekken_v15.cpp text/chat/nemochonk.cpp)
+endif()
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
@@ -54,6 +55,11 @@ add_library(xenithium_model STATIC
   model/kv_spill.cpp  # the Tier-2 KV spill store (plain file I/O; include/xenithium/model/kv_spill.hpp)
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
+if(XENITHIUM_NEMOCHONK)
+  # Authenticate the prepared GGUF and packed expert stacks on the host.
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(xenithium_model PRIVATE OpenSSL::Crypto)
+endif()
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)
 # ds41 host sources (device_weights.hpp -> iq_experts.hpp) include the kernels' portable bodies as "ds41/iqk_body.hpp"
 target_include_directories(xenithium_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kernels)
@@ -67,6 +73,10 @@ add_subdirectory(kernels)
 
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
+if(XENITHIUM_NEMOCHONK)
+  target_link_libraries(xenithium_arch PRIVATE OpenSSL::Crypto)
+  target_link_options(xenithium_arch INTERFACE -fiopenmp)  # host expert worker teams
+endif()
 target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels)
 
 # c220 ds41: DeepSeek-V4.1 device code in ONE library: the kernels (src/kernels/ds41), the forward ops and forward skeleton, the SYCL allocator
@@ -116,11 +126,3 @@ target_compile_options(xenithium_quant_gpu PRIVATE -O3 -fp-model=precise -fofflo
 # the link line the compile flag above has no effect.
 target_link_options(xenithium_quant_gpu INTERFACE -foffload-fp32-prec-div)
 target_link_libraries(xenithium_quant_gpu PUBLIC xenithium_quant)
-
-if(XENITHIUM_NEMOCHONK)
-  # Verify packed expert stacks and use the Intel OpenMP runtime for the host experts.
-  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-  target_link_libraries(xenithium_arch PUBLIC OpenSSL::Crypto)
-  target_link_options(xenithium_arch INTERFACE -fiopenmp)
-  target_link_libraries(xenithium_model PUBLIC OpenSSL::Crypto)
-endif()

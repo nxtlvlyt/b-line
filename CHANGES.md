@@ -18,6 +18,15 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## NemoChonk GPU follow-up (unreleased)
+
+- Keep the GPU tokenizer, chat adapter and wide projection kernels behind `XENITHIUM_NEMOCHONK`.
+  Share checkpoint validation and CPU/GPU overlap checks between the memory planner and the loader.
+- Add opt-in [prefill kernels and CPU expert overlap](scripts/nemochonk/README.md#optional-exact-prompt-kernels)
+  for the mixed checkpoint. The default scheduler and the CPU preview are unchanged.
+- Allow an optional 16K or 32K GPU working set per attention block with packed KV in pinned host RAM.
+  Keep the full sparse index on the GPU and include the host history in the memory plan.
+
 ## Muse-Glimmer-1.5-30B on Arc Pro B70: GPU preview (19 Dec 2026)
 
 The dense 30B model (`muse` arch) now runs on one Arc Pro B70 through the B-Line engine: W4 `ct_zp` g32 projections

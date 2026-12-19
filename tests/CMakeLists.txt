@@ -97,16 +97,11 @@ if(XENITHIUM_NEMOCHONK)
   # The CPU quantization oracle must use correctly rounded FP32 division
   # before nearest-even rounding. Reciprocal estimates can change a tie.
   target_compile_options(xenithium-test-nemochonk-gdp PRIVATE -fp-model=precise)
-  target_link_options(xenithium-test-nemochonk-gdp PRIVATE -fiopenmp)
   xenithium_test(nemochonk-kv GPU LIBS xenithium_arch xenithium_model xenithium_pack)
-  target_link_options(xenithium-test-nemochonk-kv PRIVATE -fiopenmp)
   xenithium_test(nemochonk-mtp GPU LIBS xenithium_arch xenithium_model)
-  target_link_options(xenithium-test-nemochonk-mtp PRIVATE -fiopenmp)
   xenithium_test(nemochonk-experts GPU LIBS xenithium_arch xenithium_model xenithium_pack)
-  target_link_options(xenithium-test-nemochonk-experts PRIVATE -fiopenmp)
   set_tests_properties(nemochonk-experts PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
   xenithium_test(nemochonk-prefix GPU TIMEOUT 600 LIBS xenithium_arch xenithium_serve)
-  target_link_options(xenithium-test-nemochonk-prefix PRIVATE -fiopenmp)
   set_tests_properties(nemochonk-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 endif()
 # Qwen4-35B-A3B (qwen4_moe under arch qwen38) without weights: its config, the official checkpoint's tensors as sparse

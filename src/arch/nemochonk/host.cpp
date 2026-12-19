@@ -4,7 +4,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
-#include <numeric>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #if defined(__AVX512BW__)
@@ -38,19 +38,19 @@ template <int N> inline float dot(const uint8_t *p, const float *x) {
   return sum;
 #endif
 }
-// One packed matrix row shared by up to four routes. Retain the original
+// One packed matrix row shared by up to eight routes. Retain the original
 // pairwise FMA and reduction order for each input independently.
-template <bool Up, int R>
+template <bool Up, int R, bool Local = false>
 void tile(const uint8_t *matrix, const float *input, float *output, const int *slots, int start) {
   constexpr int k = Up ? 768 : 4096;
   constexpr int n = Up ? 4096 : 768;
   const float *x[R];
   float *y[R];
   for (int i = 0; i < R; ++i) {
-    x[i] = input + (Up ? slots[i] / 10 : slots[i]) * k;
-    y[i] = output + slots[i] * n;
+    x[i] = input + (Up ? slots[i] / 10 : Local ? i : slots[i]) * k;
+    y[i] = output + (Up && Local ? i : slots[i]) * n;
   }
-  for (int j = start; j < start + n / 4; ++j) {
+  for (int j = start; j < start + (Local ? n : n / 4); ++j) {
     auto *p = matrix + j * (k / 32 * 17);
     float sum[R];
 #if defined(__AVX512BW__)
@@ -89,6 +89,19 @@ void tile(const uint8_t *matrix, const float *input, float *output, const int *s
 struct Bin {
   int start, count;
 };
+template <class Work>
+void by_size(int count, Work work) {
+  switch (count) {
+  case 1: return work.template operator()<1>();
+  case 2: return work.template operator()<2>();
+  case 3: return work.template operator()<3>();
+  case 4: return work.template operator()<4>();
+  case 5: return work.template operator()<5>();
+  case 6: return work.template operator()<6>();
+  case 7: return work.template operator()<7>();
+  case 8: return work.template operator()<8>();
+  }
+}
 template <bool Up>
 void project(const uint8_t *stack, const float *input, float *output, const int *ids, const int *order, const Bin *bins,
              int size) {
@@ -100,20 +113,77 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
     auto slots = order + b.start;
     auto w = stack + size_t(ids[slots[0]]) * 4096 * 408;
     const int j = (i % 4) * (n / 4);
-    switch (b.count) {
-    case 1:
-      tile<Up, 1>(w, input, output, slots, j);
-      break;
-    case 2:
-      tile<Up, 2>(w, input, output, slots, j);
-      break;
-    case 3:
-      tile<Up, 3>(w, input, output, slots, j);
-      break;
-    case 4:
-      tile<Up, 4>(w, input, output, slots, j);
-      break;
+    by_size(b.count, [&]<int R>() { tile<Up, R>(w, input, output, slots, j); });
+  }
+}
+
+#if defined(__AVX512BW__)
+// A full eight-route down tile has 128 KiB of input. Load each input pair
+// once for two adjacent output channels (four on narrower bins), retaining
+// 16 or fewer accumulators and each original dot product's dependency chain.
+template <bool Up, int R>
+void panel(const uint8_t *matrix, const float *input, float *output, const int *slots) {
+  constexpr int k = Up ? 768 : 4096, n = Up ? 4096 : 768;
+  constexpr int cols = R > 4 ? 2 : 4, stride = k / 32 * 17;
+  const auto table = _mm512_load_ps(lut);
+  for (int j = 0; j < n; j += cols) {
+    __m512 acc[cols][R]{};
+    for (int col = 0; col < k; col += 32) {
+      __m512 lo[cols], hi[cols], scale[cols];
+#pragma unroll
+      for (int t = 0; t < cols; ++t) {
+        const auto *p = matrix + (j + t) * stride + col / 32 * 17;
+        auto z = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1)));
+        lo[t] = _mm512_permutexvar_ps(z, table);
+        hi[t] = _mm512_permutexvar_ps(_mm512_srli_epi32(z, 4), table);
+        scale[t] = _mm512_castsi512_ps(_mm512_set1_epi32(int(p[0]) << 23));
+      }
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        const float *x = input + (Up ? slots[i] / 10 : i) * k + col;
+        const auto a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+#pragma unroll
+        for (int t = 0; t < cols; ++t) {
+          auto pair = _mm512_fmadd_ps(lo[t], a, _mm512_mul_ps(hi[t], b));
+          acc[t][i] = _mm512_fmadd_ps(pair, scale[t], acc[t][i]);
+        }
+      }
     }
+#pragma unroll
+    for (int t = 0; t < cols; ++t)
+      for (int i = 0; i < R; ++i) {
+        float v = _mm512_reduce_add_ps(acc[t][i]);
+        if constexpr (Up) {
+          v = v <= 0.f ? 0.f : 16.f * std::tanh(v / 16.f);
+          v *= v;
+        }
+        output[(Up ? i : slots[i]) * n + j + t] = v;
+      }
+  }
+}
+#endif
+
+// Give the whole bin to one worker. Only the projected 768-vectors
+// survive until the ordered reduction, even with 1,024 prompt rows.
+void fused_bins(const uint8_t *up, const uint8_t *down, const float *input, float *output,
+                const int *ids, const int *order, const Bin *bins, int size, bool paired) {
+  alignas(64) thread_local float mid[8 * 4096];
+#pragma omp for schedule(dynamic, 1)
+  for (int i = 0; i < size; ++i) {
+    const auto b = bins[i];
+    const int *slots = order + b.start;
+    const size_t offset = size_t(ids[slots[0]]) * 4096 * 408;
+    by_size(b.count, [&]<int R>() {
+#if defined(__AVX512BW__)
+      if (paired) {
+        panel<true, R>(up + offset, input, mid, slots);
+        panel<false, R>(down + offset, mid, output, slots);
+        return;
+      }
+#endif
+      tile<true, R, true>(up + offset, input, mid, slots, 0);
+      tile<false, R, true>(down + offset, mid, output, slots, 0);
+    });
   }
 }
 
@@ -144,7 +214,7 @@ void host_merge(float *out, const float *hot, const float *cold, const float *we
   }
 }
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
-              float *out, int rows, const int *resident) {
+              float *out, int rows, const int *resident, HostPrefill options) {
   if (rows < 1 || rows > kMaxRows)
     throw std::invalid_argument("invalid CPU row count");
   if (rows > 1 || resident) {
@@ -155,30 +225,57 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       if (unsigned(ids[i]) >= 512)
         throw std::runtime_error("invalid CPU expert");
     thread_local std::vector<float> scratch;
-    scratch.resize(count * (resident ? 4096 : 4096 + 768));
+    const bool fused = options.fused || options.panel;
+    const int mid_size = fused ? 0 : count * 4096;
+    scratch.resize(mid_size + (resident ? 0 : count * 768));
     auto *mid = scratch.data();
-    auto *result = resident ? out : mid + count * 4096;
+    auto *result = resident ? out : mid + mid_size;
     int order[kMaxRows * 10];
     int cold = 0;
-    for (int i = 0; i < count; ++i)
-      if (!resident || resident[ids[i]] < 0)
-        order[cold++] = i;
+    if (options.counting) {
+      // Expert ids have already been range checked. Exclusive offsets
+      // preserve token order within each expert without moving activations.
+      std::array<int, 512> next{};
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          ++next[ids[i]];
+      for (int &n : next) {
+        int start = cold;
+        cold += n;
+        n = start;
+      }
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          order[next[ids[i]]++] = i;
+    } else {
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          order[cold++] = i;
+      std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
+    }
     if (!cold)
       return;
-    std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
+    const int width = options.eight ? 8 : 4;
     Bin bins[kMaxRows * 10];
     int nb = 0;
     for (int i = 0; i < cold;) {
       int j = i + 1;
-      while (j < cold && j - i < 4 && ids[order[j]] == ids[order[i]])
+      while (j < cold && j - i < width && ids[order[j]] == ids[order[i]])
         ++j;
       bins[nb++] = {i, j - i};
       i = j;
     }
-#pragma omp parallel num_threads(8)
+    // Static partition for a two-stage prompt pipeline on eight cores.
+    // Each team still uses dynamic scheduling within its own queue.
+    const int threads = options.split_team ? 4 : 8;
+#pragma omp parallel num_threads(threads)
     {
-      project<true>(up, latent, mid, ids, order, bins, nb);
-      project<false>(down, mid, result, ids, order, bins, nb);
+      if (fused) {
+        fused_bins(up, down, latent, result, ids, order, bins, nb, options.panel);
+      } else {
+        project<true>(up, latent, mid, ids, order, bins, nb);
+        project<false>(down, mid, result, ids, order, bins, nb);
+      }
 #pragma omp for schedule(static)
       for (int j = 0; j < (resident ? 0 : rows * 768); ++j) {
         float v = 0;

@@ -103,6 +103,42 @@ void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const bf *h = static_cast<const bf *>(t.data);
   const bool half = t.bf16;
   if (rows >= router_min_rows && !half && key == "ffn_gate_inp.weight") {
+    if (prefill && router_tile && rows > 4 && k == 3072 && n == 512) {
+      // Reuse each FP32 input across four scores as well as each expert
+      // weight across eight tokens. Keep one 128-lane reduction per score.
+      constexpr int M = 8, N = 4, K = 3072, experts = 512;
+      const size_t groups = size_t(experts / N) * ((rows + M - 1) / M);
+      auto ev = q.parallel_for(sycl::nd_range<1>(groups * 128, 128), [=](sycl::nd_item<1> it) {
+        const int group = it.get_group(0), lane = it.get_local_id(0);
+        const int expert = group % (experts / N) * N;
+        const int base = group / (experts / N) * M;
+        float sum[M][N]{};
+        for (int j = lane; j < K; j += 128) {
+          float weights[N];
+#pragma unroll
+          for (int c = 0; c < N; ++c)
+            weights[c] = w[(expert + c) * K + j];
+#pragma unroll
+          for (int r = 0; r < M; ++r) {
+            const float value = base + r < rows ? x[(base + r) * K + j] : 0.f;
+#pragma unroll
+            for (int c = 0; c < N; ++c)
+              sum[r][c] = sycl::fma(value, weights[c], sum[r][c]);
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+#pragma unroll
+          for (int c = 0; c < N; ++c) {
+            float v = sycl::reduce_over_group(it.get_group(), sum[r][c], sycl::plus<float>());
+            if (lane == 0 && base + r < rows)
+              y[(base + r) * experts + expert + c] = v;
+          }
+        }
+      });
+      record(ev, key.c_str());
+      return;
+    }
     // Keep the scalar kernel's 128 lanes and FMA order for each score.
     // Only the weight load is shared across input rows. Zero padding
     // belongs in registers, never past the last input row.

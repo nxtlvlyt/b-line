@@ -1,6 +1,20 @@
-# Experimental NemoChonk Nano 95B A7B Preview
+# NemoChonk Nano 95B A7B Preview on two Intel Arc Pro GPUs
 
-This build serves one text sequence on two Arc Pro B60 GPUs and has an experimental dual-B70 option. It requires Linux, the Intel SYCL toolchain with OpenMP, OpenSSL development headers and a host with room for mapped weights. The mixed checkpoint is specific to Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The server uses the B-Line model interface, scheduler, sampler and HTTP implementation. GGUF is only a tensor container here.
+The experimental `nemochonk` backend serves one text sequence on two B60s. Dual B70 support is experimental.
+It uses B-Line’s scheduler, sampler and HTTP server. The build option `XENITHIUM_NEMOCHONK` defaults to `OFF`.
+
+For the [CPU preview](../../docs/nemo-cpu-preview.md), use the existing `nemo` path and its original checkpoint.
+The GPU backend requires a prepared model directory for Mistral revision
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`. The GGUF file is one part of the directory.
+The two loaders use different formats.
+
+1. [Build and check the host code](#build-and-run) on Linux with Intel SYCL, OpenMP and OpenSSL development headers.
+2. [Download the mixed checkpoint](#download-the-mixed-checkpoint) or [prepare local inputs](#optional-preparation-from-existing-inputs).
+   Allow enough host memory for mapped weights and CPU experts.
+3. Run the server command with `--plan` first. Check the estimate against free memory on **each** card.
+   For B70s, see [the B70 instructions](#testing-a-pair-of-b70s).
+4. Start with the single-slot example. [Native MTP](#optional-native-multi-token-prediction) requires a separate sidecar.
+   [Two-card experiments](#optional-two-card-experiments) describe optional layouts, kernels and profiling.
 
 ## Download the mixed checkpoint
 
@@ -98,23 +112,34 @@ python scripts/nemochonk/prepare.py --base "$BASE" --int4 "$OVERLAYS" \
 
 ## Build and run
 
-Run from the source root in an initialized Intel environment. Set MODEL to the directory installed above.
+Run from the source root in an initialized Intel environment. The host test can run without weights.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
   -DXENITHIUM_NEMOCHONK=ON -DXENITHIUM_BUILD_TESTS=ON
 cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test-nemochonk-host -j4
 ctest --test-dir build -R '^nemochonk-host$' --output-on-failure
+```
+
+Once the mixed checkpoint is installed, set `MODEL` to its directory. Select only the two discrete cards.
+Check the plan, then run the command again without `--plan` to start the server.
+
+```bash
 export ONEAPI_DEVICE_SELECTOR=level_zero:0,1 OMP_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=1
-build/xenithium-server --host 127.0.0.1 --port 19184 --served-model-name nemochonk-native \
+build/xenithium-server --plan --host 127.0.0.1 --port 19184 --served-model-name nemochonk-native \
   --model "$MODEL" --slots 1 --context 32768 --kv fp16 --drafter 0 --graphs 0 \
   --prefix-cache-gib 1 --prefill-chunk 128 --warmup 1 --threads 8 --temperature 0
 ```
 
-Add `--plan` for a host-only estimate. The device selector must expose exactly the two matching B60s or B70s. By default the two stages exchange residuals through the host in prompt chunks of up to 128 tokens. The larger scheduler windows below can use two alternating device buffers. By default each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert by default. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. The server supports a single text slot. See the optional two-card settings below for tensor parallelism.
+The planner runs on the host. It estimates memory use without loading weights onto the GPUs. By default the two stages exchange residuals through the host in prompt chunks of up to 128 tokens. The larger scheduler windows below can use two alternating device buffers. By default each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert by default. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. The server supports a single text slot. See the optional two-card settings below for tensor parallelism.
 
-* `--context` accepts up to 262,144. The example uses 32,768, the largest size run on a pair of B60s. A pair of B70s with all 28 expert blocks on the cards returned a three-key lookup at 65,024, 130,560 and 250,000 tokens (one prompt each, INT8 dense, `int8-v4`, native MTP). Check `--plan` against free memory on each GPU before raising it. Each attention block keeps one cache row per token.
+* `--context` accepts up to 262,144. The example uses 32,768. A pair of B70s with all 28 expert blocks on the cards returned a three-key lookup at 65,024, 130,560 and 250,000 tokens (one prompt each, INT8 dense, `int8-v4`, native MTP). Check `--plan` against free memory on each GPU before raising it. By default each attention block keeps the entire KV history on its GPU.
 * Use `--kv int8-v4` for the server or `XEN_NEMO_KV=int8-v4` for the offline runner to compress target and native MTP attention. The offline default is `fp16`. Each 256-dimensional MQA row uses signed INT8 keys with one FP32 scale and signed INT4 values with one BF16 scale per 32 dimensions. The separate 128-dimensional sparse index stays FP16. This uses 660 bytes per token per attention block including the index, down from 1280. The change is lossy and can change generation. No weight conversion is needed. Build `xenithium-test-nemochonk-kv` and run `ctest --test-dir build -R '^nemochonk-kv$' --output-on-failure` to compare device bytes and decoded rows against the QSA CPU reference.
+* To stream packed KV from RAM, set `XEN_NEMO_KV_SLOTS=32768` or `16384` with `int8-v4` for planning and execution. The default is `0` (off). The limit is per attention block including MTP. At or below this context size there is no host allocation. Above it, budget 404 bytes of pinned RAM per context token per block (eight target blocks plus one with MTP). The planner includes these bytes in `pinned_gib`. The full FP16 search index stays on the GPU.
+* The first batch that exceeds the working set copies the live prefix to RAM. After sparse selection the GPU fetches missing packed rows, preserving earlier positions and attention order. PCIe transfers can slow long prompts. Check physical memory on both cards. Prefix snapshots have a separate RAM budget. Set the same slot limit for `nemochonk-prefix` with the test model and MTP paths below to exercise restoration after eviction.
+* `XEN_NEMO_KV_STATS=1` counts streamed references per layer and phase. Each reference is a resident hit, a unique fetch or a duplicate merged into that fetch in the same tile. Divide hits by references for the resident hit rate. Direct GPU attention before overflow produces no streamed references. Fetch and prefix restore bytes move toward the GPU. Write bytes include the initial prefix spill and subsequent host appends. These are useful packed payloads (404 bytes per row), excluding bus overhead and other traffic. Leave counters off for throughput runs.
+* `XEN_NEMO_PROFILE_JOBS=1` separates enabled diagnostics by job in the offline runner. Compare `index_scores` and `index_select` with `kv_mark`, `kv_fetch` and `kv_remap` under `XEN_NEMO_EVENTS=1`. Divide each device total by verification steps for cost per window. Count recursive draft work separately. Disable `XEN_NEMO_OVERLAP_BATCHES` for event profiling.
+* `XEN_NEMO_INDEX_TILES=1` opts into two-pass sparse selection for batches of up to four queries starting at position 65536 or later. Each 32768-position tile returns up to 2048 candidates. The merge uses the same ranks and keeps earlier positions on ties. It reuses spare selection rows and falls back to one pass when there is insufficient space. For example, four queries at 256K need 36 scratch rows. Add `index_tiles` and `index_select` when comparing selector time. This option works independently of KV streaming.
 * `XEN_NEMO_BATCH=1` forces one-row projections. `XEN_NEMO_SERIAL=1` disables overlap. `XEN_NEMO_HOST_PICK=1` restores host greedy selection.
 * The server reuses the current slot’s common token prefix by default, including with native MTP. Use `--prefix-cache 0` for cold runs. K/V and index keys stay in place. Host snapshots save GDP state and convolution history. The smaller of 32 snapshots or the amount allowed by `--prefix-cache-gib` is used, at 30.19 MiB per snapshot for the target alone or 30.20 MiB with MTP. This cache is volatile.
 * `XEN_NEMO_PROFILE=1` prints aggregate host wall times and CPU route counts by layer on exit. Stage times include submission and blocking. Readback includes waiting on earlier queue work. The stages overlap and the second stage can leave queued work, so these times do not add up to end-to-end latency. Treat the rankings as workload-specific.
@@ -155,11 +180,12 @@ For the server, add `--mtp "$MTP" --mtp-depth 2 --lookup 0` to the command above
 
 With native MTP, a prefix of N committed target tokens contains N − 1 complete draft pairs. Each snapshot also saves the final target hidden row (3,072 FP32 values, 12 KiB). On reuse, the model rewinds the draft attention and index to N − 1 and pairs the saved row with the first new token. Speculative rows beyond the committed prefix are discarded. Measure reuse with `usage.prompt_tokens_details.cached_tokens` and check `vllm:spec_decode_num_accepted_tokens_total` in `/metrics`. A changed prompt can reuse the shared prefix up to a saved boundary.
 
-Check the server defaults and explicit cache opt-out with the host-only memory planner. The second test uses a prepared MTP sidecar.
+Run the Python tests from the source root. Setting the paths below enables the host-only planner checks,
+including the MTP sidecar, prefix cache settings and overlap constraints.
 
 ```bash
 XEN_NEMO_TEST_SERVER=build/xenithium-server XEN_NEMO_TEST_MODEL="$MODEL" XEN_NEMO_TEST_MTP="$MTP" \
-  python -m unittest discover -s scripts/nemochonk -p test_prefix_plan.py
+  python -m unittest discover -s scripts/nemochonk -p 'test_*.py'
 ```
 
 To test restoration with local weights, use the same device selector and inference environment as the server. Stop other workloads on the pair first. The test checks live reuse, divergent continuations, partial verification rollback, snapshot recycling and the sparse-attention boundary. It skips when both model paths are unset. Use absolute paths for any shortlist or hot map because CTest runs in the source tree.
@@ -302,8 +328,12 @@ The following independent arithmetic switches apply only to target prompt batche
 | Switch | Prompt operation |
 | --- | --- |
 | `XEN_NEMO_DENSE_A8=1` | With `XEN_NEMO_INT8=1`, use B-Line W8A8 GEMM for eligible packed INT8 projections. BF16 projections keep their original path. |
-| `XEN_NEMO_EXPERT_A8=1` | Group routes by expert, unpack INT4 codes into signed INT8 DPAS operands in registers and quantize activations per 128 values. No checkpoint conversion. |
+| `XEN_NEMO_EXPERT_A8=1` | Use guarded two-pass INT8 DPAS on eligible expert groups during prefill. Other groups retain BF16 activations. This experimental path has no checkpoint conversion or measured speed advantage. |
 | `XEN_NEMO_GDP_CHUNK=1` | Solve three ordered updates per token in four-token blocks with a shared causal Gram matrix. Carries FP32 state across partial blocks. |
+
+The grouped expert option keeps packed INT4 weights. For each group of 128 inputs, it checks whether the BF16 values can be reconstructed exactly using a power-of-two scale and two signed digits per input, `256 * high + low`. It also bounds the absolute integer dot product by 2²⁴ before conversion to FP32. When every routed row in the tile satisfies both checks, two signed INT8 products share the expanded weight operand. Otherwise the tile uses the BF16 group dot. The control and both branches share the K splits and scale accumulation order. Batches of four rows or fewer and decode keep the original operators.
+
+This replaces the old lossy single-byte activation experiment. Many groups can fall back to BF16. A matching output from this mode does not establish the quality or speed of single-pass W8A8. The planner allocates two bytes per activation plus one FP32 scale per group in the expert scratch budget.
 
 For a numerical smoke test use offline job mode 5 with a fresh output directory per setting. It saves just the final batched prompt logit vector as 262,144 native FP32 values in `NAME.logits`. For example, use `probe 5 1 5 1000 1001 1002 1003 1004` with the direct runner. Compare the same prompt IDs, physical batch and window against the control. Mode 3 remains a strict single-row parity check for scheduling changes. Use mode 4 with MTP for rollback checks. A matching top token alone does not establish coding quality.
 
@@ -348,3 +378,46 @@ With `--mtp "$MTP"`, insert a depth from 0 through 3 immediately after mode 5 in
 * `stages` counts physical batches, CPU expert jobs, host payload bytes and individual expert uploads. `join_ms` is the time the submitting thread waited for CPU results, which may include earlier GPU work. `stage_ms` includes waiting for route IDs, forming worklists and waiting for available staging buffers. The two stages overlap.
 * `peer_copies` counts explicit cross-card copy requests from dense projections, GDP, experts and the pipeline handoff. It excludes implicit migration and transfers via host buffers. Normal asynchronous timings are null. In a separate output directory, add `--sync-copies` to wait for dependencies and time each copy to completion. This also drains independent attention and shared FFN work before measuring the remaining CPU wait. Synchronization changes the schedule. Do not use that run for throughput.
 * `engine` estimates compute (`ccs`) and copy (`bcs`) activity from deltas of the process's Xe DRM client cycle counters. Sampling uses the first and last observations inside the prompt interval. Missing counters or short intervals can yield null. Busy cycles can include waits and do not measure EU occupancy or link bandwidth.
+
+### Isolate the host expert cost
+
+Use separate output directories for the following diagnostics with the mode-5 profiler above.
+Keep the model, token IDs, depth, window, batch and placement fixed.
+
+* `--host-replay` enables `XEN_NEMO_HOST_REPLAY=1` in the offline CLI only. Supply a capture job and one or more identical fresh prompts with distinct job names, up to 4,096 tokens. The CLI also accepts mode 1 for checking continuations. A layer-local in-memory record holds each original CPU result. Replay checks positions, sizes and every byte of the latent vectors, IDs and routing weights before using it. A mismatch aborts the run. This excludes the CPU projection and route reduction work but still pays for readback, comparisons, dispatch and upload. Verify capture and replay outputs against the ordinary run. Never quote replay as model throughput.
+* `--sync-copies` fences each stage and waits for independent work before measuring the CPU join. The per-card timeline includes a monotonic start time, elapsed stage time and gap since the preceding batch, including producer and handoff waits. Without fences the timeline measures host submission intervals. Neither is a GPU occupancy counter. Worker records separate dispatch delay, waiting for the readback event (including earlier queued work), CPU computation and the final join. Counts of active experts, maximum routes and predicted four- and eight-route bin counts show reuse potential. Joins overlap across cards.
+* `--kernel-events` collects separate, cumulative device kernel durations for grouped experts, dense projections, GDP recurrence, attention and other recorded operations. Projection keys stay under projections even when used by GDP or attention. This mode uses the existing synchronous host handoff to avoid profiling cross-device event dependencies on Xe. Kernel durations do not include every device operation and cannot be summed across cards to obtain wall time.
+
+For speed measurements use the ordinary CLI with all three diagnostics and tracing disabled.
+
+### Optional exact prompt kernels
+
+These switches default to off. They target wide prefill, with the same g128 INT4 device experts, MXFP4 host matrices, FP32 router and BF16 projection inputs. Keep the normal verifier and MTP path. The performance of a combination depends on routing, batch size and CPU cache capacity.
+
+| Switch | Effect when set to 1 |
+|---|---|
+| `XEN_NEMO_HOST_COUNT` | Build a stable route order using the 512 expert counts. |
+| `XEN_NEMO_HOST_EIGHT` | Reuse a packed matrix row across up to eight assignments per CPU bin. |
+| `XEN_NEMO_HOST_FUSED` | Execute both projections in one CPU bin with a worker-local FP32 intermediate. |
+| `XEN_NEMO_HOST_PANEL` | Includes fused execution. On AVX-512BW, share input loads across two or four output channels per dot-product loop. |
+| `XEN_NEMO_HOST_SPLIT_TEAM` | Split an eight-thread budget into two four-thread teams during a multibatch pipeline. Serial prefill keeps eight. |
+| `XEN_NEMO_EXPERT_REG` | For eight-route layer-owned GPU bins, convert the 768-wide latent once per token and accumulate K partials in registers. Disabled for expert A8 or distributed execution. |
+| `XEN_NEMO_ROUTER_TILE` | With `XEN_NEMO_ROUTER_ROWS=wide`, reuse FP32 inputs across four expert scores and eight prompt rows. |
+
+For the register path, the once-per-token BF16 conversion and adjacent 8×16 work items draw on [Xenithium PR #94](https://github.com/Niluthon/Xenithium/pull/94). Here the original K partitions, signed INT4 scale layout and FP32 activation order remain intact. The cast reuses hidden scratch on the same in-order queue before the up projection releases it for activation. Neither new GPU kernel allocates extra device buffers.
+
+### Overlap CPU experts with GPU work from another batch
+
+On a two-card model with two pure host expert layers per stage, add these settings to the layer-owned hybrid configuration. Use eager execution (`--graphs 0`) and a 4,096-token prefill chunk.
+
+```sh
+export XEN_NEMO_TP_BACKBONE=1 XEN_NEMO_SPLIT_PREFILL=1 XEN_NEMO_TP_EXPERTS=0
+export XEN_NEMO_HOST_WORKER=1 XEN_NEMO_BATCH=512 XEN_NEMO_CHUNK=4096
+export XEN_NEMO_OVERLAP_BATCHES=1
+```
+
+The option defaults to off. During each CPU expert job the stage submits part of the previous batch's remaining GPU layers. The first batch fills the pipeline and the last drains it. With host layers 3, 7, 20 and 22, the two intervals run layers 8–13 and 14–19 on GPU 0, and 23–30 and 31–39 on GPU 1. Each layer still sees prompt positions in order. The consumer primes NextN once per completed batch. Decode, verification and single-batch prompts keep their original paths.
+
+The producer reuses its two existing residual buffers. The consumer needs one extra buffer of `rows × 3 × 3072 × 4` bytes (18 MiB at 512 rows). Check free memory on **each** device with the intended context and snapshot limit. Keep the physical batch smaller than the prefill chunk. Disable serial mode, staging, hot experts and kernel event profiling. Each card must have at least two GPU-only layers after its second host layer.
+
+For a matched comparison, set only `XEN_NEMO_OVERLAP_BATCHES=0` in a second process. Keep the same prompt IDs, depth and physical batch size. Compare mode-5 logit bytes and mode-1 continuations before comparing throughput. With overlap enabled, each prefill trace step includes the current batch through the second host layer, the preceding batch's GPU suffix if present, and the drain on the final step.

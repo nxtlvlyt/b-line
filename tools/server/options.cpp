@@ -329,7 +329,11 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--context", "N", i64(o.context)},
       {"--max-output-tokens", "N", [&o](const std::string &v) { o.max_output_tokens = parse_nonnegative_int(v.c_str()); }},
       {"--kv-pool-tokens", "auto|N", str(kv_pool)},
+#ifdef XENITHIUM_NEMOCHONK
       {"--kv", "int8|bf16|int8-v4|int8-v4h|fp16", str(o.kv)},
+#else
+      {"--kv", "int8|bf16|int8-v4|int8-v4h", str(o.kv)},
+#endif
       {"--kv-split", "heads|tokens", str(o.kv_split)},
       {"--reserve", "GIB", f64(o.reserve_gib)},
       {"--tp", "1|2|4", i32(o.tp)},
@@ -494,6 +498,13 @@ bool one_of(const std::string &v, std::initializer_list<std::string_view> set) {
   return false;
 }
 
+bool valid_kv(const std::string &kv) {
+#ifdef XENITHIUM_NEMOCHONK
+  if (kv == "fp16") return true;  // restricted to the GPU preview by the backend registry
+#endif
+  return one_of(kv, {"int8", "bf16", "int8-v4", "int8-v4h"});
+}
+
 // Four parts of 0..255 separated by dots, or not ("127.0.0.1" yes; "1.2.3", "127.0.0.256", "1.2.3.4.5" no).
 bool valid_ipv4(const std::string &s) {
   int parts = 0;
@@ -558,7 +569,7 @@ int validate(const serve::Options &o) {
   if (o.max_output_tokens < 0)
     return bad("--max-output-tokens / XEN_MAX_OUTPUT_TOKENS takes a nonnegative integer (0 = off)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "fp16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !valid_kv(o.kv) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast", "w8a16"}) ||

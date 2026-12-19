@@ -65,6 +65,8 @@ public:
     } catch (const std::exception &e) {
       std::fprintf(stderr, "NemoChonk incomplete kernel profile card=%d phase=%s: %s\n", card, phase, e.what());
     }
+    pending.clear();
+    totals.clear();
   }
 };
 } // namespace xenithium::nemochonk

@@ -31,6 +31,7 @@ struct Layer {
   StageScratch *scratch;
   const int capacity;
   int router_min_rows = kMaxRows + 1;
+  bool router_tile = prefill_option("XEN_NEMO_ROUTER_TILE");
   // The owning layer retains GDP state, cache and unsharded parameters.
   // Metadata on the owner describes the full logical matrix.
   // Set by the scheduler, never inferred from the number of verifier rows.

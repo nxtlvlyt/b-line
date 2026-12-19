@@ -29,8 +29,11 @@ const std::vector<BackendEntry> &backend_registry() {
 
 namespace {
 
-// --lora on an arch whose runtime has no adapter path: refused here, once, for every runtime.
-void check_lora(const BackendEntry &e, const Options &opt, std::string_view arch_id) {
+// Shared option checks for planning and loading, including backend-specific KV and LoRA support.
+void check_options(const BackendEntry &e, const Options &opt, std::string_view arch_id) {
+#ifdef XENITHIUM_NEMOCHONK
+  if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
+#endif
   if (opt.lora.empty() || std::find(e.lora_archs.begin(), e.lora_archs.end(), arch_id) != e.lora_archs.end()) return;
   std::string have;
   for (const auto &entry : backend_registry())
@@ -44,8 +47,7 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
   for (const auto &e : backend_registry())
     for (const auto a : e.archs)
       if (a == arch_id) {
-        if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
-        check_lora(e, opt, arch_id);
+        check_options(e, opt, arch_id);
         return e.open(opt, cfg, arch_id);
       }
   throw OptionError("no serving adapter for arch " + std::string(arch_id));
@@ -55,9 +57,8 @@ std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std:
   for (const auto &e : backend_registry())
     for (const auto a : e.archs)
       if (a == arch_id) {
-        if (opt.kv == "fp16" && arch_id != "nemochonk") throw OptionError("--kv fp16 requires NemoChonk Preview");
         if (!e.plan) throw OptionError("--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
-        check_lora(e, opt, arch_id);
+        check_options(e, opt, arch_id);
         return e.plan(opt, cfg, arch_id);
       }
   throw OptionError("no serving adapter for arch " + std::string(arch_id));

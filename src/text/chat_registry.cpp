@@ -18,7 +18,9 @@ Flag flag_of(const json::Value *v) {
 }
 
 std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
+#ifdef XENITHIUM_NEMOCHONK
   if (arch_id == "nemochonk") return make_nemochonk_chat_format();
+#endif
   if (arch_id == "qwen38") return make_chat_format();
   // the dense Qwen3.8-27B ships the same chat_template.jinja byte for byte and the same special tokens:
   // the same format
