@@ -47,7 +47,10 @@ import http.client
 import importlib.util
 import json
 import os
+import re
+import shlex
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -151,8 +154,193 @@ def load_agent_web_lib():
     return module
 
 
+_COPY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+class LifecycleController:
+    """Process-level idle unload (sleep) and on-demand reload (wake) controller.
+
+    When disabled (idle_unload_s <= 0 and not lazy_start), the router behaves identically to
+    prior versions with zero extra threads, commands, or response-schema changes.
+    """
+
+    def __init__(self, idle_unload_s=0.0, lazy_start=False, wake_timeout=300.0,
+                 ctl_script=None, bline_home=None, wake_cmd=None, unload_cmd=None,
+                 served_model=None, health_poll_s=0.25, api_key=None):
+        self.idle_unload_s = max(0.0, float(idle_unload_s or 0.0))
+        self.lazy_start = bool(lazy_start)
+        self.wake_timeout = max(1.0, float(wake_timeout or 300.0))
+        self.ctl_script = ctl_script
+        self.bline_home = bline_home
+        self.wake_cmd = wake_cmd
+        self.unload_cmd = unload_cmd
+        self.served_model = served_model
+        self.health_poll_s = max(0.05, float(health_poll_s))
+        self.api_key = api_key
+        self._models_lock = threading.Lock()
+        self._models_body = None
+        self._models_ctype = "application/json"
+
+    @property
+    def enabled(self):
+        return self.idle_unload_s > 0.0 or self.lazy_start
+
+    def _build_argv(self, action, b):
+        if not _COPY_NAME_RE.match(b.name or ""):
+            return None, "invalid copy name"
+        tmpl = self.wake_cmd if action == "wake" else self.unload_cmd
+        if tmpl:
+            subs = {"name": b.name, "port": str(b.port), "host": b.host, "url": b.url}
+            argv = []
+            for tok in shlex.split(tmpl):
+                for k, v in subs.items():
+                    tok = tok.replace("{" + k + "}", v)
+                argv.append(tok)
+            if not argv:
+                return None, "empty %s command" % action
+            return argv, None
+        if self.ctl_script:
+            return ["bash", self.ctl_script, "wake" if action == "wake" else "sleep", b.name], None
+        return None, "no --ctl-script or --%s-cmd configured" % ("wake" if action == "wake" else "unload")
+
+    def _cmd_env(self):
+        env = dict(os.environ)
+        if self.bline_home:
+            env["BLINE_HOME"] = self.bline_home
+        return env
+
+    def run_unload(self, b):
+        argv, err = self._build_argv("sleep", b)
+        if err:
+            return False, err
+        try:
+            stop_wait = float(os.environ.get("BLINE_STOP_WAIT", "30"))
+        except ValueError:
+            stop_wait = 30.0
+        timeout_s = max(45.0, stop_wait + 15.0)
+        try:
+            res = subprocess.run(argv, env=self._cmd_env(), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, timeout=timeout_s, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "unload command timed out"
+        except OSError as e:
+            return False, "unload command failed: %s" % type(e).__name__
+        if res.returncode != 0:
+            msg = res.stderr.decode("utf-8", "replace").strip().splitlines()
+            tail = msg[-1][:160] if msg else ("exit %d" % res.returncode)
+            return False, tail
+        return True, ""
+
+    def run_wake(self, b, stop_event=None):
+        argv, err = self._build_argv("wake", b)
+        if err:
+            return False, err
+        deadline = time.monotonic() + self.wake_timeout
+        cmd_timeout = min(60.0, self.wake_timeout)
+        try:
+            res = subprocess.run(argv, env=self._cmd_env(), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, timeout=cmd_timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "wake command timed out"
+        except OSError as e:
+            return False, "wake command failed: %s" % type(e).__name__
+        if res.returncode != 0:
+            msg = res.stderr.decode("utf-8", "replace").strip().splitlines()
+            tail = msg[-1][:160] if msg else ("exit %d" % res.returncode)
+            return False, tail
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return False, "router shutting down"
+            c = None
+            try:
+                c = http.client.HTTPConnection(b.host, b.port, timeout=2.0)
+                c.request("GET", "/health")
+                r = c.getresponse()
+                r.read()
+                if r.status == 200:
+                    return True, ""
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            wait_s = min(self.health_poll_s, left)
+            if stop_event is not None:
+                stop_event.wait(wait_s)
+            else:
+                time.sleep(wait_s)
+        return False, "timed out after %.0fs waiting for %s /health" % (self.wake_timeout, b.name)
+
+    def has_models_cache(self):
+        with self._models_lock:
+            return self._models_body is not None
+
+    def update_models_cache(self, raw_bytes, ctype="application/json"):
+        if not raw_bytes:
+            return
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), list):
+            return
+        with self._models_lock:
+            self._models_body = raw_bytes
+            self._models_ctype = ctype or "application/json"
+
+    def prime_models_cache(self, b, api_key=None):
+        if self.has_models_cache():
+            return
+        key = api_key if api_key is not None else self.api_key
+        c = None
+        try:
+            c = http.client.HTTPConnection(b.host, b.port, timeout=2.0)
+            hdrs = {"Authorization": "Bearer " + key} if key else {}
+            c.request("GET", "/v1/models", headers=hdrs)
+            r = c.getresponse()
+            body = r.read()
+            if r.status == 200:
+                self.update_models_cache(body, r.getheader("Content-Type") or "application/json")
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def cached_models_response(self):
+        with self._models_lock:
+            if self._models_body is not None:
+                return self._models_body, self._models_ctype
+        data = []
+        if self.served_model:
+            data.append({"id": self.served_model, "object": "model", "owned_by": "b-line"})
+        return json.dumps({"object": "list", "data": data}).encode("utf-8"), "application/json"
+
+    def cached_model_by_id(self, model_id):
+        raw, ctype = self.cached_models_response()
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            for item in obj.get("data") or []:
+                if isinstance(item, dict) and item.get("id") == model_id:
+                    return 200, json.dumps(item).encode("utf-8"), ctype
+        except (ValueError, UnicodeDecodeError):
+            pass
+        err = json.dumps({"error": {"message": "model %r not found" % model_id,
+                                    "type": "NotFoundError", "code": 404}}).encode("utf-8")
+        return 404, err, "application/json"
+
+
 class Backend:
-    def __init__(self, url, name=None):
+    def __init__(self, url, name=None, initial_sleeping=False):
         u = urllib.parse.urlparse(url)
         if u.scheme != "http" or not u.hostname:
             raise SystemExit("bline-router: backend must be http://host:port, got %r" % url)
@@ -160,23 +348,33 @@ class Backend:
         self.host, self.port = u.hostname, u.port or 80
         self.inflight = 0
         self.served = 0
-        self.up = True          # optimistic until the first check
+        self.up = not initial_sleeping   # optimistic until the first check (unless lazy-start)
+        self.state = "sleeping" if initial_sleeping else "ready"
         self.fails = 0
-        self.last_error = ""
+        self.last_error = "sleeping (lazy-start)" if initial_sleeping else ""
+        self.wake_error = ""
+        self.wake_gen = 0
+        self.last_active = time.monotonic()
         self.name = name or url
         self.metrics = None     # last /metrics scrape (dict); None when it failed or never ran
 
-    def public(self):
-        return {"url": self.url, "up": self.up, "inflight": self.inflight, "served": self.served,
-                "last_error": self.last_error}
+    def public(self, include_lifecycle=False):
+        d = {"url": self.url, "up": self.up, "inflight": self.inflight, "served": self.served,
+             "last_error": self.last_error}
+        if include_lifecycle:
+            d["state"] = self.state
+            d["idle_s"] = 0.0 if self.inflight > 0 else round(max(0.0, time.monotonic() - self.last_active), 1)
+        return d
 
 
 class Pool:
-    def __init__(self, backends, max_inflight, max_queue, sticky_max, health_fails):
+    def __init__(self, backends, max_inflight, max_queue, sticky_max, health_fails, lifecycle=None, stop_event=None):
         self.backends = backends
         self.max_inflight = max_inflight
         self.max_queue = max_queue
         self.health_fails = health_fails
+        self.lifecycle = lifecycle
+        self.stop_event = stop_event
         self.cv = threading.Condition()
         self.waiting = 0
         self.sticky = OrderedDict()
@@ -199,18 +397,143 @@ class Pool:
         self.rr += 1
         return ties[self.rr % len(ties)]
 
-    def acquire(self, skey, timeout, exclude=(), capped=True):
-        """Returns (backend, None) with inflight already counted, or (None, reason): 'down' or 'busy'."""
-        end = time.monotonic() + timeout
+    def _start_wake_locked(self, b):
+        # caller holds self.cv. Single-flight: only transitions sleeping -> waking once.
+        b.state = "waking"
+        b.up = False
+        b.fails = 0
+        b.wake_error = ""
+        b.last_error = "waking"
+        sys.stderr.write("bline-router: waking %s on demand\n" % b.name)
+        sys.stderr.flush()
+        threading.Thread(target=self._wake_worker, args=(b,), daemon=True).start()
+
+    def _wake_worker(self, b):
+        t0 = time.monotonic()
+        ok, detail = self.lifecycle.run_wake(b, stop_event=self.stop_event)
+        if ok:
+            self.lifecycle.prime_models_cache(b)
+        with self.cv:
+            b.wake_gen += 1
+            if ok:
+                b.state = "ready"
+                b.up = True
+                b.fails = 0
+                b.last_error = ""
+                b.wake_error = ""
+                b.last_active = time.monotonic()
+                sys.stderr.write("bline-router: %s ready after %.1fs\n" % (b.name, time.monotonic() - t0))
+            else:
+                b.state = "sleeping"
+                b.up = False
+                b.fails = 0
+                b.wake_error = detail or "wake failed"
+                b.last_error = "wake failed: %s" % b.wake_error
+                sys.stderr.write("bline-router: failed to wake %s: %s\n" % (b.name, b.wake_error))
+            sys.stderr.flush()
+            self.cv.notify_all()
+
+    def sleep_backend(self, b, reason="idle", min_idle_s=None):
+        """Unload a single ready, idle backend copy. Returns True if unloaded."""
+        if self.lifecycle is None or not self.lifecycle.enabled:
+            return False
+        now = time.monotonic()
+        with self.cv:
+            if b.state != "ready" or b.inflight > 0:
+                return False
+            if min_idle_s is not None and (now - b.last_active) < min_idle_s:
+                return False
+            idle_for = now - b.last_active
+            b.state = "unloading"
+            b.up = False
+            b.metrics = None
+            b.last_error = "unloading"
+            self.cv.notify_all()
+        ok, detail = self.lifecycle.run_unload(b)
+        with self.cv:
+            if ok:
+                b.state = "sleeping"
+                b.up = False
+                b.fails = 0
+                b.wake_error = ""
+                b.last_error = "sleeping (%s)" % reason
+                sys.stderr.write("bline-router: unloaded %s (%s, idle %.0fs)\n" % (b.name, reason, idle_for))
+            else:
+                b.state = "down"
+                b.up = False
+                b.fails = self.health_fails
+                b.last_error = "unload failed: %s" % (detail or "unknown error")
+                sys.stderr.write("bline-router: failed to unload %s: %s\n" % (b.name, detail))
+            sys.stderr.flush()
+            self.cv.notify_all()
+        return ok
+
+    def sweep_idle(self):
+        if self.lifecycle is None or self.lifecycle.idle_unload_s <= 0.0:
+            return 0
+        now = time.monotonic()
+        idle_s = self.lifecycle.idle_unload_s
+        candidates = []
+        with self.cv:
+            for b in self.backends:
+                if b.state == "ready" and b.inflight == 0 and (now - b.last_active) >= idle_s:
+                    candidates.append(b)
+        unloaded = 0
+        for b in candidates:
+            if self.sleep_backend(b, reason="idle", min_idle_s=idle_s):
+                unloaded += 1
+        return unloaded
+
+    def sleep_all(self, reason="manual"):
+        results = {}
+        for b in self.backends:
+            results[b.name] = self.sleep_backend(b, reason=reason, min_idle_s=None)
+        return results
+
+    def wake_any(self, timeout=None):
+        """Ensure at least one copy is awake (for POST /router/wake). Returns (ok, detail)."""
+        if self.lifecycle is None or not self.lifecycle.enabled:
+            return False, "lifecycle management is disabled"
+        wait_s = self.lifecycle.wake_timeout if timeout is None else float(timeout)
+        end = time.monotonic() + wait_s
+        tried_wake = set()
+        with self.cv:
+            while True:
+                if any(b.up for b in self.backends):
+                    return True, ""
+                waking = [b for b in self.backends if b.state == "waking"]
+                unloading = [b for b in self.backends if b.state == "unloading"]
+                sleeping = [b for b in self.backends if b.state == "sleeping" and b not in tried_wake]
+                if not waking and not unloading and sleeping:
+                    target = sleeping[0]
+                    tried_wake.add(target)
+                    self._start_wake_locked(target)
+                    waking = [target]
+                if not waking and not unloading:
+                    errs = [b.wake_error for b in self.backends if b.wake_error]
+                    return False, errs[0] if errs else "no sleeping copy available"
+                for w in waking:
+                    tried_wake.add(w)
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False, "timed out waiting for copy to wake"
+                self.cv.wait(min(left, 1.0))
+
+    def acquire(self, skey, timeout, exclude=(), capped=True, allow_wake=False):
+        """Returns (backend, None) with inflight already counted, or (None, reason): 'down', 'busy', 'wake_failed', 'wake_timeout'."""
+        now = time.monotonic()
+        life_on = allow_wake and self.lifecycle is not None and self.lifecycle.enabled
+        queue_end = now + timeout
+        wake_end = now + (self.lifecycle.wake_timeout if life_on else timeout)
+        tried_wake = set()
         with self.cv:
             queued = False
             try:
                 while True:
-                    if not any(b.up and b not in exclude for b in self.backends):
-                        return None, "down"
                     b = self._pick(skey, exclude, capped)
                     if b is not None:
                         b.inflight += 1
+                        b.last_active = time.monotonic()
                         pinned = self.sticky.get(skey) if skey is not None else None
                         if skey is not None and (pinned is None or not pinned.up):
                             self.sticky[skey] = b
@@ -218,12 +541,54 @@ class Pool:
                             while len(self.sticky) > self.sticky_max:
                                 self.sticky.popitem(last=False)
                         return b, None
+                    eligible = [x for x in self.backends if x not in exclude]
+                    has_up = any(x.up for x in eligible)
+                    if not has_up:
+                        if life_on:
+                            waking = [x for x in eligible if x.state == "waking"]
+                            unloading = [x for x in eligible if x.state == "unloading"]
+                            sleeping = [x for x in eligible if x.state == "sleeping" and x not in tried_wake]
+                            if not waking and not unloading and sleeping:
+                                # prefer the sticky copy if it is sleeping, else the first sleeping copy
+                                target = None
+                                if skey is not None:
+                                    pinned = self.sticky.get(skey)
+                                    if pinned in sleeping:
+                                        target = pinned
+                                target = target or sleeping[0]
+                                tried_wake.add(target)
+                                self._start_wake_locked(target)
+                                waking = [target]
+                            for w in waking:
+                                tried_wake.add(w)
+                            if waking or unloading:
+                                if not queued:
+                                    if self.waiting >= self.max_queue:
+                                        return None, "busy"
+                                    self.waiting += 1
+                                    queued = True
+                                left = wake_end - time.monotonic()
+                                if left <= 0:
+                                    return None, "wake_timeout"
+                                self.cv.wait(min(left, 1.0))
+                                continue
+                            if tried_wake:
+                                return None, "wake_failed"
+                        return None, "down"
+                    # At least one copy is up, but all up copies are full. If lifecycle is on and another
+                    # copy is sleeping (and none is already waking), wake one extra copy to absorb overflow.
+                    if life_on and capped:
+                        waking = [x for x in eligible if x.state == "waking"]
+                        sleeping = [x for x in eligible if x.state == "sleeping" and x not in tried_wake]
+                        if not waking and sleeping:
+                            tried_wake.add(sleeping[0])
+                            self._start_wake_locked(sleeping[0])
                     if not queued:
                         if self.waiting >= self.max_queue:
                             return None, "busy"
                         self.waiting += 1
                         queued = True
-                    left = end - time.monotonic()
+                    left = queue_end - time.monotonic()
                     if left <= 0:
                         return None, "busy"
                     self.cv.wait(min(left, 1.0))
@@ -234,26 +599,33 @@ class Pool:
     def release(self, b, served=True):
         with self.cv:
             b.inflight -= 1
+            b.last_active = time.monotonic()
             if served:
                 b.served += 1
             self.cv.notify_all()
 
     def mark_down(self, b, why):
         with self.cv:
+            if b.state in ("sleeping", "unloading"):
+                return
             b.up = False
+            b.state = "down"
             b.fails = self.health_fails
             b.last_error = why
             self.cv.notify_all()
 
     def health_result(self, b, ok, why=""):
         with self.cv:
+            if b.state in ("sleeping", "unloading", "waking"):
+                return
             if ok:
-                b.up, b.fails, b.last_error = True, 0, ""
+                b.up, b.state, b.fails, b.last_error = True, "ready", 0, ""
             else:
                 b.fails += 1
                 b.last_error = why
                 if b.fails >= self.health_fails:
                     b.up = False
+                    b.state = "down"
             self.cv.notify_all()
 
 
@@ -918,8 +1290,19 @@ def make_handler(pool, key, args, tracker=None):
                 self.close_connection = True
             if path in ("/health", "/ping"):
                 up = any(b.up for b in pool.backends)
-                self._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"})
-                return self._log(200 if up else 503, None, t0)
+                if up:
+                    self._send(200, {"status": "ok"})
+                    return self._log(200, None, t0)
+                life = getattr(pool, "lifecycle", None)
+                if life is not None and life.enabled:
+                    if any(b.state == "waking" for b in pool.backends):
+                        self._send(200, {"status": "waking"})
+                        return self._log(200, None, t0)
+                    if any(b.state in ("sleeping", "unloading") for b in pool.backends):
+                        self._send(200, {"status": "sleeping"})
+                        return self._log(200, None, t0)
+                self._send(503, {"status": "no healthy copy"})
+                return self._log(503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
                 allow = ("GET, POST, PUT, DELETE, HEAD, OPTIONS"
                          if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/") or path == "/ui/api/presets")
@@ -960,7 +1343,7 @@ def make_handler(pool, key, args, tracker=None):
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
                     return self._log(401, None, t0)
                 return self._serve_metrics(t0)
-            if not path.startswith("/v1/") and path != "/router/status":
+            if not path.startswith("/v1/") and path not in ("/router/status", "/router/sleep", "/router/wake"):
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
             # OPTIONS (a CORS preflight) carries no key; the copy answers it before its own key check
@@ -968,20 +1351,67 @@ def make_handler(pool, key, args, tracker=None):
                 self._err(401, "invalid or missing API key", "authentication_error",
                           {"WWW-Authenticate": "Bearer"})
                 return self._log(401, None, t0)
+            life = getattr(pool, "lifecycle", None)
+            life_on = life is not None and life.enabled
             if path == "/router/status":
-                self._send(200, {"copies": [b.public() for b in pool.backends], "waiting": pool.waiting})
+                self._send(200, {"copies": [b.public(include_lifecycle=life_on) for b in pool.backends], "waiting": pool.waiting})
                 return self._log(200, None, t0)
+            if path in ("/router/sleep", "/router/wake"):
+                if not life_on:
+                    self._err(404, "not found", "NotFoundError")
+                    return self._log(404, None, t0)
+                if self.command != "POST":
+                    self._err(405, "use POST", "invalid_request_error", {"Allow": "POST"})
+                    return self._log(405, None, t0)
+                if path == "/router/sleep":
+                    res = pool.sleep_all(reason="manual")
+                    self._send(200, {"unloaded": res, "copies": [b.public(include_lifecycle=True) for b in pool.backends]})
+                    return self._log(200, None, t0)
+                ok, detail = pool.wake_any()
+                if ok:
+                    self._send(200, {"status": "ready", "copies": [b.public(include_lifecycle=True) for b in pool.backends]})
+                    return self._log(200, None, t0)
+                self._err(503, "failed to wake sleeping copy: %s" % detail, "server_error", {"Retry-After": "5"})
+                return self._log(503, None, t0)
             body = self.rfile.read(n) if n else b""
             if len(body) != n:   # the client went away while sending
                 self.close_connection = True
                 return self._log("client-gone", None, t0)
             self.close_connection = keep_close
+            # While all copies are sleeping/unloading/waking, answer cheap metadata / CORS preflight without
+            # waking GPU copies (clients like Open WebUI, Codex, and /ui poll /v1/models frequently).
+            if life_on and not any(b.up for b in pool.backends):
+                state_hdr = "waking" if any(b.state == "waking" for b in pool.backends) else "sleeping"
+                if self.command == "OPTIONS":
+                    self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS",
+                                                    "Access-Control-Allow-Origin": "*",
+                                                    "Access-Control-Allow-Headers": "Authorization, Content-Type, x-api-key",
+                                                    "X-BLine-State": state_hdr})
+                    return self._log(204, None, t0)
+                if self.command in ("GET", "HEAD") and path == "/v1/models":
+                    raw, ctype = life.cached_models_response()
+                    self._send(200, raw=raw, ctype=ctype, extra={"X-BLine-State": state_hdr})
+                    return self._log(200, "cache", t0)
+                if self.command in ("GET", "HEAD") and path.startswith("/v1/models/"):
+                    mid = urllib.parse.unquote(path[len("/v1/models/"):])
+                    st_m, raw, ctype = life.cached_model_by_id(mid)
+                    self._send(st_m, raw=raw, ctype=ctype, extra={"X-BLine-State": state_hdr})
+                    return self._log(st_m, "cache", t0)
             skey = sticky_key(path, body) if self.command == "POST" and body else None
             capped = self.command == "POST"
+            allow_wake = life_on and self.command == "POST"
             tried = set()
             while True:
-                b, why = pool.acquire(skey, args.queue_timeout, tried, capped)
+                b, why = pool.acquire(skey, args.queue_timeout, tried, capped, allow_wake=allow_wake)
                 if b is None:
+                    if why == "wake_timeout":
+                        self._err(503, "timed out waiting for sleeping model to reload", "server_error",
+                                  {"Retry-After": "5"})
+                        return self._log(503, None, t0)
+                    if why == "wake_failed":
+                        self._err(503, "failed to wake sleeping model copy", "server_error",
+                                  {"Retry-After": "5"})
+                        return self._log(503, None, t0)
                     if why == "down" and not tried:
                         self._err(503, "no healthy copy; the supervisor is restarting them", "server_error",
                                   {"Retry-After": "5"})
@@ -1034,10 +1464,16 @@ def make_handler(pool, key, args, tracker=None):
                 writing = False
                 started = True
                 if self.command != "HEAD":
+                    life = getattr(pool, "lifecycle", None)
+                    cache_models = (life is not None and life.enabled and self.command == "GET"
+                                    and self.path.split("?")[0] == "/v1/models" and resp.status == 200)
+                    cached_chunks = [] if cache_models else None
                     while True:
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
+                        if cached_chunks is not None:
+                            cached_chunks.append(chunk)
                         if resp.isclosed() and not released:
                             # the copy has sent its whole answer: its slot is free now, before the last bytes reach the client.
                             # Released after the write, a client that already holds the full answer could still see the
@@ -1050,6 +1486,9 @@ def make_handler(pool, key, args, tracker=None):
                         writing = False
                     if not stream_close and resp.length:   # the copy closed before the length it announced
                         raise http.client.IncompleteRead(b"", resp.length)
+                    if cached_chunks:
+                        life.update_models_cache(b"".join(cached_chunks),
+                                                 resp.getheader("Content-Type") or "application/json")
                 if stream_close:
                     self.close_connection = True
                 self._log(resp.status, port, t0)
@@ -1136,9 +1575,12 @@ def make_handler(pool, key, args, tracker=None):
     return H
 
 
-def health_loop(pool, interval, stop, tracker=None):
+def health_loop(pool, interval, stop, tracker=None, api_key=None):
+    life = getattr(pool, "lifecycle", None)
     while not stop.is_set():
         for b in pool.backends:
+            if b.state in ("sleeping", "unloading", "waking"):
+                continue
             try:
                 c = http.client.HTTPConnection(b.host, b.port, timeout=3)
                 c.request("GET", "/health")
@@ -1149,17 +1591,93 @@ def health_loop(pool, interval, stop, tracker=None):
                 pool.health_result(b, healthy, "health %d" % r.status)
                 if not healthy:
                     b.metrics = None
-                elif tracker is not None:
-                    # a copy answering /health without /metrics (a 404) is still healthy: the scrape just
-                    # reports failure, its metric fields go null, nothing here changes its health
-                    ok, metrics = UI.scrape_copy_metrics(b.host, b.port)
-                    b.metrics = metrics if ok else None
-                    if ok:
-                        tracker.update(b.name, metrics, time.monotonic())
+                else:
+                    if life is not None and life.enabled and not life.has_models_cache():
+                        life.prime_models_cache(b, api_key=api_key)
+                    if tracker is not None:
+                        # a copy answering /health without /metrics (a 404) is still healthy: the scrape just
+                        # reports failure, its metric fields go null, nothing here changes its health
+                        ok, metrics = UI.scrape_copy_metrics(b.host, b.port)
+                        b.metrics = metrics if ok else None
+                        if ok:
+                            tracker.update(b.name, metrics, time.monotonic())
             except (OSError, http.client.HTTPException) as e:
                 b.metrics = None
                 pool.health_result(b, False, type(e).__name__)
         stop.wait(interval)
+
+
+def idle_unload_loop(pool, stop):
+    life = getattr(pool, "lifecycle", None)
+    if life is None or life.idle_unload_s <= 0.0:
+        return
+    tick = min(1.0, max(0.05, life.idle_unload_s / 4.0))
+    while not stop.wait(tick):
+        pool.sweep_idle()
+
+
+def add_lifecycle_args(ap):
+    """Shared CLI flags for bline-router.py and bline-ui.py (default OFF)."""
+    ap.add_argument("--idle-unload-s", type=float, default=None,
+                    help="seconds of zero active requests before unloading a backend copy (0 = off; env BLINE_IDLE_UNLOAD_S)")
+    ap.add_argument("--lazy-start", action="store_true", default=False,
+                    help="start with backend copies sleeping until the first inference request arrives (env BLINE_LAZY_START=1)")
+    ap.add_argument("--wake-timeout", type=float, default=None,
+                    help="seconds an incoming request waits for a sleeping backend copy to reload (default 300; env BLINE_WAKE_TIMEOUT)")
+    ap.add_argument("--served-model", default=None,
+                    help="model id served in /v1/models before any copy has loaded (lazy-start fallback)")
+    ap.add_argument("--ctl-script", default=None,
+                    help="path to scripts/bline-ctl.sh used for sleep/wake (default <repo>/scripts/bline-ctl.sh when lifecycle is on)")
+    ap.add_argument("--wake-cmd", default=None,
+                    help="custom argv template to wake a copy (shlex-split, no shell; placeholders {name} {port} {host} {url})")
+    ap.add_argument("--unload-cmd", default=None,
+                    help="custom argv template to unload a copy (shlex-split, no shell; placeholders {name} {port} {host} {url})")
+
+
+def build_lifecycle(args, ap, api_key=None):
+    idle_s = args.idle_unload_s
+    if idle_s is None:
+        env_idle = (os.environ.get("BLINE_IDLE_UNLOAD_S") or "").strip()
+        if env_idle and env_idle.lower() != "off":
+            try:
+                idle_s = float(env_idle)
+            except ValueError:
+                ap.error("BLINE_IDLE_UNLOAD_S must be a non-negative number of seconds")
+        else:
+            idle_s = 0.0
+    if idle_s < 0:
+        ap.error("--idle-unload-s must be >= 0")
+    lazy = bool(args.lazy_start or os.environ.get("BLINE_LAZY_START") == "1")
+    wake_t = args.wake_timeout
+    if wake_t is None:
+        env_wt = (os.environ.get("BLINE_WAKE_TIMEOUT") or "").strip()
+        if env_wt:
+            try:
+                wake_t = float(env_wt)
+            except ValueError:
+                ap.error("BLINE_WAKE_TIMEOUT must be a positive number of seconds")
+        else:
+            wake_t = 300.0
+    if wake_t <= 0:
+        ap.error("--wake-timeout must be > 0")
+    ctl = args.ctl_script
+    if (idle_s > 0 or lazy) and not ctl and not (args.wake_cmd and args.unload_cmd):
+        default_ctl = os.path.join(HERE, "bline-ctl.sh")
+        if os.path.isfile(default_ctl):
+            ctl = default_ctl
+    served = args.served_model or os.environ.get("BLINE_SERVED_NAME") or None
+    bline_home = getattr(args, "bline_home", None) or os.environ.get("BLINE_HOME")
+    return LifecycleController(
+        idle_unload_s=idle_s,
+        lazy_start=lazy,
+        wake_timeout=wake_t,
+        ctl_script=ctl,
+        bline_home=bline_home,
+        wake_cmd=args.wake_cmd,
+        unload_cmd=args.unload_cmd,
+        served_model=served,
+        api_key=api_key,
+    )
 
 
 def main():
@@ -1200,6 +1718,7 @@ def main():
                     help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
     ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
     ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
+    add_lifecycle_args(ap)
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file
@@ -1222,12 +1741,17 @@ def main():
         ap.error("--listen HOST:PORT with an IPv4 address or name, e.g. 127.0.0.1:8000")
     if key is None and host not in ("127.0.0.1", "localhost"):
         ap.error("--no-auth only on 127.0.0.1 (anything else would be open to the network without a key)")
-    pool = Pool([Backend(u, "copy%d" % (i + 1)) for i, u in enumerate(args.backend)],
-                args.max_inflight, args.max_queue, args.sticky_max, args.health_fails)
+    lifecycle = build_lifecycle(args, ap, api_key=key)
+    stop = threading.Event()
+    pool = Pool([Backend(u, "copy%d" % (i + 1), initial_sleeping=lifecycle.lazy_start)
+                 for i, u in enumerate(args.backend)],
+                args.max_inflight, args.max_queue, args.sticky_max, args.health_fails,
+                lifecycle=lifecycle if lifecycle.enabled else None, stop_event=stop)
     # the same id ("copy1"...) keys the tracker samples and the /ui/api/status copies, so decode_tps lines up
     tracker = UI.MetricsTracker() if UI is not None else None
-    stop = threading.Event()
-    threading.Thread(target=health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
+    threading.Thread(target=health_loop, args=(pool, args.health_interval, stop, tracker, key), daemon=True).start()
+    if lifecycle.idle_unload_s > 0.0:
+        threading.Thread(target=idle_unload_loop, args=(pool, stop), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
     handler_cls = make_handler(pool, key, args, tracker)
@@ -1239,6 +1763,10 @@ def main():
                          "backend caps the body.\n")
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
+    if lifecycle.enabled:
+        sys.stderr.write("bline-router: idle unload %s, lazy-start %s, wake-timeout %.0fs\n"
+                         % (("%.0fs" % lifecycle.idle_unload_s) if lifecycle.idle_unload_s > 0 else "off",
+                            "on" if lifecycle.lazy_start else "off", lifecycle.wake_timeout))
     sys.stderr.flush()
     # SIGTERM (bline-ctl.sh stop) and SIGINT end serve_forever() cleanly and tear the children down. shutdown()
     # must not run on the thread inside serve_forever() (it waits for that very loop), so one daemon thread does

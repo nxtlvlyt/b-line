@@ -11,6 +11,8 @@
 #                                         the values install.sh saved (clocks.saved, aspm.saved); needs root (sudo), once
 #   scripts/bline-ctl.sh restore-clocks   only that last part, without stopping anything
 #   scripts/bline-ctl.sh restart
+#   scripts/bline-ctl.sh sleep [NAME]     unload a copy (or all copies) to free GPU VRAM; supervisor keeps it asleep
+#   scripts/bline-ctl.sh wake [NAME]      reload a sleeping copy (or all copies) on demand
 #   scripts/bline-ctl.sh status [--watch] what runs, and whether each answers /health; --watch redraws it every
 #                                         ${BLINE_WATCH_INTERVAL:-2} s (BLINE_WATCH_COUNT=N stops after N refreshes)
 #   scripts/bline-ctl.sh ui               print the web dashboard URL and key file path (never prints the key)
@@ -54,22 +56,23 @@ if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl
 cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models, agent, doctor and the update/settings
 # commands work without a layout too (the repo is then this script's folder); connect does as well; everything else needs the layout
-USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|connect [TOOL] [--dry-run|--write|--check]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
+USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|sleep [NAME]|wake [NAME]|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|connect [TOOL] [--dry-run|--write|--check]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
 case $cmd in
   -h|--help|help) echo "$USAGE"; exit 0 ;;
-  start|restart|status|ui|logs|launch|unit|supervise)
+  start|restart|sleep|wake|status|ui|logs|launch|unit|supervise)
     [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
   stop|restore-clocks|models|agent|doctor|connect|update|check-settings|reset-settings) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
 
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
-# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards, ui_port, no_ui)
+# xen_oneapi, xen_dnnl_root, host, copy_host, port, spill_gib, share_host, p2p_mode, slots, ple_resident, smallcard: 12 or 16 for --small-cards, ui_port, no_ui, idle_unload_s, wake_timeout, lazy_start)
 # and "copy NAME CARDS PORT [RENDER_NODES]" / "router PORT" lines
 # The values below are only fallbacks: the layout's lines win, so to change the listen address edit host= (and, with one
 # copy, copy_host=) in the layout, not this script (docs/install.md "Reach the API from another computer").
 REPO= SCRIPTS= MODEL_KIND_L=qwen4 MODEL= DRAFTER= SERVED_NAME_L= KEYFILE= NEO_DIR_L= ZE_LOADER_L= ONEAPI_L= DNNL_L=
 HOST_L=127.0.0.1 COPY_HOST= PORT_L= UI_PORT= NO_UI_L=0 SPILL_GIB= SHARE_L=0 P2P_MODE_L= SLOTS_L= PLE_RES_L= SMALL_L=
+IDLE_UNLOAD_L= WAKE_TIMEOUT_L= LAZY_START_L=0
 COPIES=()
 ROUTER_PORT=
 while IFS= read -r line; do
@@ -82,10 +85,15 @@ while IFS= read -r line; do
     port=*) PORT_L=${line#port=} ;; spill_gib=*) SPILL_GIB=${line#spill_gib=} ;; share_host=*) SHARE_L=${line#share_host=} ;;
     p2p_mode=*) P2P_MODE_L=${line#p2p_mode=} ;; slots=*) SLOTS_L=${line#slots=} ;; ple_resident=*) PLE_RES_L=${line#ple_resident=} ;; smallcard=*) SMALL_L=${line#smallcard=} ;;
     ui_port=*) UI_PORT=${line#ui_port=} ;; no_ui=*) NO_UI_L=${line#no_ui=} ;;
+    idle_unload_s=*) IDLE_UNLOAD_L=${line#idle_unload_s=} ;; wake_timeout=*) WAKE_TIMEOUT_L=${line#wake_timeout=} ;;
+    lazy_start=*) LAZY_START_L=${line#lazy_start=} ;;
     "copy "*) COPIES+=("${line#copy }") ;;
     "router "*) ROUTER_PORT=${line#router } ;;
   esac
 done < <(cat "$LAYOUT" 2>/dev/null)
+IDLE_UNLOAD_EFF=${BLINE_IDLE_UNLOAD_S:-$IDLE_UNLOAD_L}
+WAKE_TIMEOUT_EFF=${BLINE_WAKE_TIMEOUT:-$WAKE_TIMEOUT_L}
+LAZY_START_EFF=${BLINE_LAZY_START:-$LAZY_START_L}
 [ -n "$SCRIPTS" ] || SCRIPTS=$REPO/scripts
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
@@ -162,6 +170,7 @@ tagged() {  # tagged PIDFILE NAME : the pid in the file is alive and is ours
   [ "$(env_tag "$p")" = "$BLINE_HOME:$2" ]
 }
 alive() { tagged "$RUN/$1.pid" "$1"; }
+sleeping() { [ -f "$RUN/$1.sleep" ]; }
 health() { curl -fsS -m 3 -o /dev/null "http://$2:$1/health" 2>/dev/null; }
 others_ours() {  # 0 when every running xenithium-server was started from this BLINE_HOME
   local p
@@ -239,15 +248,34 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
   log "started $name (cards $cards, port $port)"
 }
 
+lifecycle_args() {  # populates caller's `largs` array when idle-unload or lazy-start is enabled
+  largs=()
+  local on=0
+  if [ -n "$IDLE_UNLOAD_EFF" ] && [ "$IDLE_UNLOAD_EFF" != 0 ] && [ "$IDLE_UNLOAD_EFF" != off ]; then
+    largs+=(--idle-unload-s "$IDLE_UNLOAD_EFF")
+    on=1
+  fi
+  if [ "$LAZY_START_EFF" = 1 ]; then
+    largs+=(--lazy-start)
+    on=1
+  fi
+  if [ "$on" = 1 ]; then
+    [ -z "$WAKE_TIMEOUT_EFF" ] || largs+=(--wake-timeout "$WAKE_TIMEOUT_EFF")
+    [ -z "$SERVED_NAME_L" ] || largs+=(--served-model "$SERVED_NAME_L")
+    largs+=(--ctl-script "$REPO/scripts/bline-ctl.sh")
+  fi
+}
+
 start_router() {
-  local backends=() c rargs=() extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1" --bline-home "$BLINE_HOME")
+  local backends=() c rargs=() largs=() extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1" --bline-home "$BLINE_HOME")
   for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
   [ -z "$SLOTS_L" ] || rargs+=(--max-inflight "$SLOTS_L")
   if [ "$NO_UI_L" = 1 ]; then extra+=(--no-ui); fi
+  lifecycle_args
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:router"
     setsid python3 -I "$REPO/scripts/bline-router.py" --listen "$HOST_L:$ROUTER_PORT" --key-file "$KEYFILE" "${extra[@]}" \
-      "${rargs[@]}" "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
+      "${rargs[@]}" "${largs[@]}" "${backends[@]}" >> "$LOGS/router.log" 2>&1 < /dev/null &
     echo $! > "$RUN/router.pid" )
   log "started router (port $ROUTER_PORT)"
 }
@@ -256,20 +284,52 @@ start_router() {
 # When ui_port == port (single-port default), it listens on host:ui_port and fronts copy1 for both /v1 and /ui.
 # When ui_port != port (explicit --ui-port or an older layout), it listens on 127.0.0.1:ui_port beside copy1.
 start_ui() {
-  local c1_port=$PORT_L ui_listen="127.0.0.1:$UI_PORT" ui_api="http://$(reach "$HOST_L"):$PORT_L/v1" uargs=()
+  local c1_port=$PORT_L ui_listen="127.0.0.1:$UI_PORT" ui_api="http://$(reach "$HOST_L"):$PORT_L/v1" uargs=() largs=()
   if [ "${#COPIES[@]}" -gt 0 ]; then read -r _ _ c1_port _ <<<"${COPIES[0]}"; fi
   if [ "$UI_PORT" = "$PORT_L" ]; then
     ui_listen="$HOST_L:$UI_PORT"
     ui_api="http://$(reach "$HOST_L"):$UI_PORT/v1"
   fi
   [ -z "$SLOTS_L" ] || uargs+=(--max-inflight "$SLOTS_L")
+  lifecycle_args
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:ui"
     setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "$ui_listen" \
       --backend "http://$(reach "$COPY_HOST"):$c1_port" --key-file "$KEYFILE" \
-      --api-base "$ui_api" --bline-home "$BLINE_HOME" "${uargs[@]}" >> "$LOGS/ui.log" 2>&1 < /dev/null &
+      --api-base "$ui_api" --bline-home "$BLINE_HOME" "${uargs[@]}" "${largs[@]}" >> "$LOGS/ui.log" 2>&1 < /dev/null &
     echo $! > "$RUN/ui.pid" )
   log "started ui (port $UI_PORT)"
+}
+
+sleep_copy() {  # NAME : mark sleeping first (so supervisor does not restart), then stop the copy cleanly
+  local target=$1 c name found=0
+  for c in "${COPIES[@]}"; do
+    read -r name _ <<<"$c"
+    if [ "$name" = "$target" ]; then found=1; break; fi
+  done
+  if [ "$found" = 0 ]; then echo "bline-ctl: unknown copy '$target'" >&2; return 2; fi
+  ( exec 8>"$RUN/$target.life.lock"; flock 8
+    : > "$RUN/$target.sleep"
+    stop_pid "$RUN/$target.pid" "$target" || return 1
+    log "slept $target" )
+}
+
+wake_copy() {  # NAME : clear sleep marker and start the copy if not already running
+  local target=$1 c name cards port nodes found=0
+  for c in "${COPIES[@]}"; do
+    read -r name cards port nodes <<<"$c"
+    if [ "$name" = "$target" ]; then found=1; break; fi
+  done
+  if [ "$found" = 0 ]; then echo "bline-ctl: unknown copy '$target'" >&2; return 2; fi
+  ( exec 8>"$RUN/$target.life.lock"; flock 8
+    rm -f "$RUN/$target.sleep"
+    if alive "$target"; then return 0; fi
+    start_copy "$target" "$cards" "$port" "$nodes" 8>&-
+    if ! alive "$target"; then
+      echo "bline-ctl: failed to wake $target (see $LOGS/supervisor.log)" >&2
+      return 1
+    fi
+    log "woke $target" )
 }
 
 supervise() {
@@ -280,10 +340,25 @@ supervise() {
   local stagger=${BLINE_STAGGER:-8} tick=${BLINE_TICK:-5} quick=${BLINE_QUICK_DEATH:-120} retry_min=${BLINE_RETRY_MIN:-0} c name cards port nodes now d f why last=0 w
   [[ $retry_min =~ ^[0-9]+$ ]] || retry_min=0
   declare -A started=() fails=() next=()
+  # With lazy_start=1 and a front door (router or ui) that wakes copies on demand, mark not-yet-running copies
+  # sleeping before the first loop pass so they do not preload VRAM at boot.
+  if [ "$LAZY_START_EFF" = 1 ] && { [ -n "$ROUTER_PORT" ] || [ -n "$UI_PORT" ]; }; then
+    for c in "${COPIES[@]}"; do
+      read -r name _ <<<"$c"
+      alive "$name" || : > "$RUN/$name.sleep"
+    done
+    log "lazy-start enabled: copies begin sleeping until the first inference request"
+  fi
   log "supervisor up (pid $$)"
   while :; do
     for c in "${COPIES[@]}"; do
       read -r name cards port nodes <<<"$c"
+      if sleeping "$name"; then
+        started[$name]=
+        next[$name]=
+        fails[$name]=0
+        continue
+      fi
       alive "$name" && continue
       now=$(date +%s)
       if [ -n "${started[$name]:-}" ] && [ -z "${next[$name]:-}" ]; then
@@ -301,6 +376,7 @@ supervise() {
       # BLINE_STAGGER seconds between two starts (the serve scripts all write models/<id>.env at their start).
       # Only before the next start, not after the last one: the router below is not held back by it.
       w=$(( last + stagger - $(date +%s) )); [ "$w" -le 0 ] || sleep "$w"
+      sleeping "$name" && continue
       now=$(date +%s)
       next[$name]=
       started[$name]=$now
@@ -342,10 +418,14 @@ status_once() {
   if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
   for c in "${COPIES[@]}"; do
     read -r name cards port _ <<<"$c"
-    st=down; alive "$name" && st=process-up
-    health "$port" "$(reach "$COPY_HOST")" && st=healthy
+    if sleeping "$name"; then
+      if alive "$name"; then st=unloading; else st=sleeping; fi
+    else
+      st=down; alive "$name" && st=process-up
+      health "$port" "$(reach "$COPY_HOST")" && st=healthy
+    fi
     printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
-    [ "$st" = healthy ] || rc=1
+    [ "$st" = healthy ] || [ "$st" = sleeping ] || rc=1
   done
   if [ -n "$ROUTER_PORT" ]; then
     st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
@@ -398,11 +478,31 @@ case $cmd in
     stop_pid "$RUN/supervisor.pid" supervisor || { echo "bline-ctl: the supervisor still runs: not stopping the copies (it would restart them)" >&2; exit 1; }   # first, so nothing is restarted
     # every pid file, also of copies an older layout had
     for f in "$RUN"/*.pid; do [ -e "$f" ] || continue; n=$(basename "$f" .pid); stop_pid "$f" "$n" || rc=1; done
+    rm -f "$RUN"/*.sleep "$RUN"/*.life.lock
     [ $rc = 0 ] && echo "bline-ctl: stopped" || echo "bline-ctl: not everything stopped (see above)" >&2
     if [ "${2:-}" = --restore-clocks ]; then
       if [ $rc = 0 ]; then restore_clocks || rc=1; else echo "bline-ctl: clocks not restored: something still runs" >&2; fi
     elif [ $rc = 0 ] && [ -z "${BLINE_NO_CLOCK_NOTE:-}" ] && clocks_pending; then
       echo "bline-ctl: the card minimum clocks are still raised (saved values in $BLINE_HOME/clocks.saved): scripts/bline-ctl.sh restore-clocks puts them back (sudo)"
+    fi
+    exit $rc
+    ;;
+  sleep)
+    rc=0
+    if [ -n "${2:-}" ]; then
+      sleep_copy "$2" || rc=$?
+    else
+      for c in "${COPIES[@]}"; do read -r name _ <<<"$c"; sleep_copy "$name" || rc=1; done
+    fi
+    exit $rc
+    ;;
+  wake)
+    need_key
+    rc=0
+    if [ -n "${2:-}" ]; then
+      wake_copy "$2" || rc=$?
+    else
+      for c in "${COPIES[@]}"; do read -r name _ <<<"$c"; wake_copy "$name" || rc=1; done
     fi
     exit $rc
     ;;

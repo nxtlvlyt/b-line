@@ -98,6 +98,7 @@ def main():
                     help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
     ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
     ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
+    ROUTER.add_lifecycle_args(ap)
     args = ap.parse_args()
     host, _, port = args.listen.rpartition(":")
     if not port.isdigit() or not host or ":" in host:
@@ -122,17 +123,26 @@ def main():
         args.api_base = "http://%s/v1" % args.listen
     # one copy, keyed "copy1" like the router's, so the tracker samples and the status copies line up.
     # sticky_max=1: with a single backend the sticky map only ever needs to hold its pin to it.
-    pool = ROUTER.Pool([ROUTER.Backend(args.backend, "copy1")], args.max_inflight, args.max_queue, 1, args.health_fails)
+    lifecycle = ROUTER.build_lifecycle(args, ap, api_key=key)
+    stop = threading.Event()
+    pool = ROUTER.Pool([ROUTER.Backend(args.backend, "copy1", initial_sleeping=lifecycle.lazy_start)],
+                       args.max_inflight, args.max_queue, 1, args.health_fails,
+                       lifecycle=lifecycle if lifecycle.enabled else None, stop_event=stop)
     ROUTER.UI = _SingleMode(ROUTER.UI if ROUTER.UI is not None else UI)   # /ui/api/status reports "single"
     tracker = UI.MetricsTracker()
-    stop = threading.Event()
-    threading.Thread(target=ROUTER.health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
+    threading.Thread(target=ROUTER.health_loop, args=(pool, args.health_interval, stop, tracker, key), daemon=True).start()
+    if lifecycle.idle_unload_s > 0.0:
+        threading.Thread(target=ROUTER.idle_unload_loop, args=(pool, stop), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
     handler_cls = ROUTER.make_handler(pool, key, args, tracker)
     srv = ThreadingHTTPServer((host, int(port)), handler_cls)
     sys.stderr.write("bline-ui: listening on http://%s:%s -> %s (ui %s)\n"
                      % (host, port, pool.backends[0].url, "off" if args.no_ui else "/ui"))
+    if lifecycle.enabled:
+        sys.stderr.write("bline-ui: idle unload %s, lazy-start %s, wake-timeout %.0fs\n"
+                         % (("%.0fs" % lifecycle.idle_unload_s) if lifecycle.idle_unload_s > 0 else "off",
+                            "on" if lifecycle.lazy_start else "off", lifecycle.wake_timeout))
     sys.stderr.flush()
     # SIGTERM (bline-ctl.sh stop / compose down) and SIGINT end serve_forever() cleanly and tear the shared
     # handler's children down (MCP stdio servers, a running benchmark and its process group, the metrics

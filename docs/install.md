@@ -680,6 +680,27 @@ files, sha256 checked), GitHub (the Level Zero loader source, tag v1.34.0), Hugg
 sha256 checked), the pinned prebuilt engine release (https, only when one is published and fits), and PyPI through pipx (the `hf` command); `install-deps.sh`, if you let it run, from Intel's apt
 repository and the PPA.
 
+## Idle auto-unload & on-demand reload (optional)
+
+By default, every copy stays loaded in VRAM once started (`idle_unload_s=0`). To automatically unload idle model copies
+and free GPU VRAM (allowing the cards to drop to D3 or be used by other programs), enable process-level idle unload on
+the router / single-copy UI front door:
+
+- **At install time:** pass `--idle-unload-s 600` (unload after 10 minutes with zero active requests), optionally with
+  `--lazy-start` (do not preload copies at boot; load on the first inference request) and `--wake-timeout 300`:
+  ```bash
+  scripts/install.sh --idle-unload-s 600 --lazy-start
+  ```
+- **On an existing install:** add `idle_unload_s=600` (and optionally `lazy_start=1`, `wake_timeout=300`) to
+  `~/.local/share/bline/layout` (or pass `BLINE_IDLE_UNLOAD_S=600 BLINE_LAZY_START=1` in the environment) and run
+  `scripts/bline-ctl.sh restart`.
+- **Manual control:** `scripts/bline-ctl.sh sleep [copy1]` unloads a copy (or all copies) and keeps the supervisor from
+  restarting it; `scripts/bline-ctl.sh wake [copy1]` reloads it. When enabled, the front door also exposes keyed
+  `POST /router/sleep` and `POST /router/wake` endpoints.
+- **Zero-wake metadata:** while copies are sleeping, `GET /health` answers `200 {"status": "sleeping"}`, `GET /v1/models`
+  serves the cached model list (`X-BLine-State: sleeping`), and `/ui` stays available without waking the GPU. The first
+  inference `POST /v1/*` request triggers a single-flight reload and forwards seamlessly once the copy passes `/health`.
+
 ## Uninstall
 
 `scripts/install.sh --uninstall` stops the servers and removes only what `added.list` says the installer created (driver
