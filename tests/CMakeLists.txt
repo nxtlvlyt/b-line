@@ -199,6 +199,9 @@ target_include_directories(xenithium-test-ds41-pf-skip PRIVATE ${PROJECT_SOURCE_
 # c829: the bridge's PF_SKIP cone x prefix cache: a snapshot of a prompt of length N continues only prompts at least N long (host only).
 xenithium_test(ds41-bridge-snap SOURCE host/ds41_bridge_snap.cpp)
 target_include_directories(xenithium-test-ds41-bridge-snap PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+# c842 XEN_DS41_WOA_FP8: the wo_a exchange in act_quant form (fp8 codes + e8m0 scales) decodes to the exact fq_fp8_rows_bf16 values (host only).
+xenithium_test(ds41-woa-fp8 SOURCE host/ds41_woa_fp8.cpp)
+target_include_directories(xenithium-test-ds41-woa-fp8 PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
 xenithium_test(ds41-launch-sizes SOURCE host/ds41_launch_sizes.cpp LIBS xenithium_model)
 target_include_directories(xenithium-test-ds41-launch-sizes PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
 target_compile_definitions(xenithium-test-ds41-launch-sizes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

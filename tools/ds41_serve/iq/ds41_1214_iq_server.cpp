@@ -2244,6 +2244,7 @@ int main(int argc, char **argv) {
         harvest_block_times(S);
         const StageStats st0 = sum_stats(S);
         const auto tp0 = Clock::now();
+        const uint64_t launch_pf0 = ld::launch_stats_enabled() ? ld::launch_count() : 0;  // c842-attn-fp4: kernel launches of the whole prompt read (all cards)
         std::vector<float> logits;
         int off = cached;
         for (size_t ci = 0; ci < chunk_rows.size(); ++ci) {
@@ -2268,6 +2269,16 @@ int main(int argc, char **argv) {
           logits.erase(logits.begin(), logits.begin() + static_cast<long>((lastK - 1) * V));
         }
         out.prefill_s = since(tp0);
+        // c842-attn-fp4: prompt-chunk device stamps (XEN_DS41_TP4_STAMP=1 + XEN_DS41_TP4_STAMP_ROWS=512) and the launch count of the read,
+        // for the ~0.32 ms/tok "unaccounted" study: per-phase device ms / launches per chunk (per stage) + launches per token (all 4 cards).
+        for (auto &s2 : S) s2->fwd->stamp_report(s2->index);
+        if (ld::launch_stats_enabled() && !chunk_rows.empty()) {
+          const uint64_t dl = ld::launch_count() - launch_pf0;
+          std::fprintf(stderr, "c842 launch stats (tp4 prefill read): chunks=%zu k_launched=%llu per_chunk_all_cards=%.1f per_chunk_per_card=%.1f per_token_all_cards=%.2f\n", chunk_rows.size(),
+                       static_cast<unsigned long long>(dl), static_cast<double>(dl) / static_cast<double>(chunk_rows.size()), static_cast<double>(dl) / static_cast<double>(chunk_rows.size()) / static_cast<double>(S.size()),
+                       static_cast<double>(dl) / static_cast<double>(n));
+          std::fflush(stderr);
+        }
         if (tp4_ex) tp4_ex->check_peer();  // c721: a spin timeout ends the request loudly
         if (req.profile) {
           for (auto &s : S) s->fwd->set_profile(nullptr);

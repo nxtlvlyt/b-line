@@ -328,6 +328,7 @@ Forward::Forward(sycl::queue &q, DeviceAllocator &a, const d::Config &c, const s
     fail("XEN_DS41_PF_XCHG=1 (bf16 wire) is only built for 4 TP ranks and top-6 routing (ranks " + std::to_string(o.tp_ranks) + ", topk " + std::to_string(c.topk) + "): unset it");
   if (const char *e = std::getenv("XEN_DS41_PF_TRUNK")) pf_trunk_ = std::string(e) == "1";  // c763 (default off)
   if (const char *e = std::getenv("XEN_DS41_PF_MOE_MIN")) pf_trunk_min_ = std::max(9, std::atoi(e));
+  if (const char *e = std::getenv("XEN_DS41_WOA_FP8")) woa_fp8_ = std::string(e) != "0";  // c842: fp8 wo_a gather (default on; 0 = the bf16 gather + full-row fq)
   hc_cnt_ = s_.as<int>("hc_counter");
   q_.memset(hc_cnt_, 0, static_cast<size_t>(o.max_rows) * 4).wait();
   if (const char *e = std::getenv("XEN_DS41_TP4_SHARED_SIDEQ"); e && e[0] == '1') {
@@ -335,7 +336,8 @@ Forward::Forward(sycl::queue &q, DeviceAllocator &a, const d::Config &c, const s
     side_q_on_ = true;
   }
   if (const char *e = std::getenv("XEN_DS41_HOSTPROF"); e && e[0] == '1') hp_on_ = true;  // c757
-  if (const char *e = std::getenv("XEN_DS41_TP4_STAMP_ROWS"); e && std::atoi(e) >= 1 && std::atoi(e) <= 16) stamp_rows_ = std::atoi(e);  // c757
+  // c842-attn-fp4: c757 capped STAMP_ROWS at 16 (decode verify windows); a 512-row PROMPT chunk can be stamped too (read overhead study)
+  if (const char *e = std::getenv("XEN_DS41_TP4_STAMP_ROWS"); e && std::atoi(e) >= 1 && std::atoi(e) <= 65536) stamp_rows_ = std::atoi(e);  // c757
   if (const char *e = std::getenv("XEN_DS41_TP4_STAMP"); e && e[0] == '1') {  // c721: device-clock stamps at the phase marks (TP4 decode)
     stamp_dev_ = sycl::malloc_device<uint64_t>(kStampMax, q_);
     if (stamp_dev_) {
@@ -678,7 +680,7 @@ void Forward::engram_layer(const LayerWeights &lw, int n, int64_t pos0) {
       if (tp4_->ranks() != lw.eng_wkv_ranks || g.kv() % lw.eng_wkv_ranks) fail("layer " + std::to_string(lw.layer) + ": Engram wkv slice does not match the TP4 exchange");
       const int sl = g.kv() / lw.eng_wkv_ranks;
       ops::gemm_bf16<uint16_t, uint16_t>(q_, slot->dev, lw.eng_wkv, n, sl, g.emb(), kv);
-      tp4_->gather_rows(tp4_rank_, kv, kv, n, sl, g.kv(), 2);
+      tp4_->gather_rows(tp4_rank_, kv, kv, n, sl, g.kv(), 2, 0xffffffffu, false, tp4_->xchg_all() >= 1);  // c842: batched message kernels (same words)
     } else
     ops::gemm_bf16<uint16_t, uint16_t>(q_, slot->dev, lw.eng_wkv, n, g.kv(), g.emb(), kv);
     ops::engram_gate(q_, stream, kv, lw.eng_q, lw.eng_k, n, g.dim, g.hc, static_cast<float>(g.eps), static_cast<float>(g.clamp));
@@ -702,7 +704,7 @@ void Forward::engram_layer(const LayerWeights &lw, int n, int64_t pos0) {
         if (!tp4_ || tp4_->ranks() != lw.eng_wkv_ranks || g.kv() % lw.eng_wkv_ranks) fail("layer " + std::to_string(lw.layer) + ": Engram wkv slice does not match the TP4 exchange");
         const int sl = g.kv() / lw.eng_wkv_ranks;
         ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, n, sl, g.emb(), kv);
-        tp4_->gather_rows(tp4_rank_, kv, kv, n, sl, g.kv(), 2);
+        tp4_->gather_rows(tp4_rank_, kv, kv, n, sl, g.kv(), 2, 0xffffffffu, false, tp4_->xchg_all() >= 1);  // c842: batched message kernels (same words)
       } else
         ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, n, g.kv(), g.emb(), kv);
       if (o_.fine_taps) tap("layers." + std::to_string(lw.layer) + ".engram/wkv_out", kv, "bf16", n, g.kv());
@@ -717,7 +719,7 @@ void Forward::engram_layer(const LayerWeights &lw, int n, int64_t pos0) {
     const int sl = g.kv() / lw.eng_wkv_ranks;
     ops.wkv = [&, sl](int m) {
       ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, m, sl, g.emb(), kv);
-      tp4_->gather_rows(tp4_rank_, kv, kv, m, sl, g.kv(), 2);
+      tp4_->gather_rows(tp4_rank_, kv, kv, m, sl, g.kv(), 2, 0xffffffffu, false, tp4_->xchg_all() >= 1);  // c842: batched message kernels (same words)
     };
   } else
   ops.wkv = [&](int m) { ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, m, g.kv(), g.emb(), kv); };
@@ -754,7 +756,7 @@ void Forward::engram_layer_multi(const LayerWeights &lw, int R) {
     if (!tp4_ || tp4_->ranks() != lw.eng_wkv_ranks || g.kv() % lw.eng_wkv_ranks) fail("layer " + std::to_string(lw.layer) + ": Engram wkv slice does not match the TP4 exchange");
     const int sl = g.kv() / lw.eng_wkv_ranks;
     ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, R, sl, g.emb(), kv);
-    tp4_->gather_rows(tp4_rank_, kv, kv, R, sl, g.kv(), 2);
+    tp4_->gather_rows(tp4_rank_, kv, kv, R, sl, g.kv(), 2, 0xffffffffu, false, tp4_->xchg_all() >= 1);  // c842: batched message kernels (same words)
   } else
     ops::gemm_bf16<uint16_t, uint16_t>(q_, emb, lw.eng_wkv, R, g.kv(), g.emb(), kv);
   ops::engram_gate(q_, stream, kv, lw.eng_q, lw.eng_k, R, g.dim, g.hc, static_cast<float>(g.eps), static_cast<float>(g.clamp));
@@ -1170,6 +1172,8 @@ void Forward::layer(const ModelWeights &w, const LayerWeights &lw, const ExpertS
         sa.visible = visp;
         sa.score = score;
         sa.stride = idx_stride_;
+        sa.topk = c.index_topk;              // c842: XEN_DS41_IDX_XMX exact-rescore band (rows near the topk-th key)
+        sa.blocks = c.candidate_blocks;      // c842: ... and candidate-source blocks near the blocks-th block key (when bm / bk are passed)
         A::SelectArgs se;
         se.tokens = R;
         se.score = score;
@@ -1300,7 +1304,7 @@ void Forward::layer(const ModelWeights &w, const LayerWeights &lw, const ExpertS
     ca.win = verify ? s_.as<uint16_t>("ring_rows") : (prefill ? kv_lin : st.ring(L));
     ca.win_tok_stride = verify ? static_cast<int64_t>(A::kWindow) * A::kD : 0;  // c555: row t reads its own window copy
     ca.lin0 = lin0;
-    ca.pool_host = st.host();  // c840: a host-tier compressed pool (XEN_DS41_KV_HOST) keeps the scalar core (XMX reads host rows too slowly)
+    ca.pool_host = st.host();  // c842-attn-mlp: the nvfp4 host-tier pool (XEN_DS41_KV_HOST) is read by the XMX core's batched K load; a bf16 host pool keeps the scalar core
     if (role.ratio) {
       ca.pool = st.pool(role.kv_from);
       if (st.fp4()) ca.poolq = st.pool_q(role.kv_from), ca.pools = st.pool_s(role.kv_from);
@@ -1753,7 +1757,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     } else {
       kd::hc_mix_partial_rows<Bf>(q_, hs, R, bf(stream), fn_local, mcount, partial);
       kd::hc_mix_rows_finish(q_, hs, R, partial, mcount, coef_out, ss_buf);
-      ex.gather_rows(rank, coef_out, rscore, R, mcount, g.hc_mix, 4);
+      ex.gather_rows(rank, coef_out, rscore, R, mcount, g.hc_mix, 4, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
     }
     kd::hc_finish_mixes(q_, hs, R, rscore, ss_buf, base, hc_params(scale), coef_out);
   };
@@ -1824,13 +1828,13 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
       const bool rb = comp_proj_round_bf16(role.ratio);
       if (proj_here) {
         ops::gemm_bf16<uint16_t, float>(q_, xn, a.comp_wkv, R, g.comp_slice(), D, ckv, rb);
-        ex.gather_rows(rank, ckv, ckv, R, g.comp_slice(), A::kD, 4);
+        ex.gather_rows(rank, ckv, ckv, R, g.comp_slice(), A::kD, 4, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
       }
       if (fine) tap(pre + ".attn.compressor.wkv/out", ckv, "f32", R, A::kD);
       if (role.has_gate) {
         if (proj_here) {
           ops::gemm_bf16<uint16_t, float>(q_, xn, a.comp_wgate, R, g.comp_slice(), D, csc, false);
-          ex.gather_rows(rank, csc, csc, R, g.comp_slice(), A::kD, 4);
+          ex.gather_rows(rank, csc, csc, R, g.comp_slice(), A::kD, 4, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
         }
         if (fine) tap(pre + ".attn.compressor.wgate/out", csc, "f32", R, A::kD);
       }
@@ -2116,7 +2120,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
         // the unchanged per-token kernels (same bits), and the ids / nvalid of every part are broadcast by their owner. Decode / verify / multi-user calls keep the rank-0 path.
         const bool shard = idx_shard_ && prefill && !mu && !verify && ranks > 1 && R >= 64;
         const int rs = shard ? static_cast<int>(static_cast<int64_t>(R) * rank / ranks) : 0, re = shard ? static_cast<int>(static_cast<int64_t>(R) * (rank + 1) / ranks) : R;
-        ex.gather_rows(rank, iq, (rank == 0 || shard) ? static_cast<void *>(iq) : nullptr, R, g.idx_wq_b_slice(), c.index_heads * c.index_dim, 2, shard ? 0xffffffffu : 1u);
+        ex.gather_rows(rank, iq, (rank == 0 || shard) ? static_cast<void *>(iq) : nullptr, R, g.idx_wq_b_slice(), c.index_heads * c.index_dim, 2, shard ? 0xffffffffu : 1u, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
         if (rank == 0 || shard) {
           ops::gemm_bf16<uint16_t, uint16_t>(q_, xn + static_cast<int64_t>(rs) * D, a.idx_weights_proj, re - rs, c.index_heads, D, iw + static_cast<int64_t>(rs) * c.index_heads);
           A::IdxQArgs qa;
@@ -2164,6 +2168,8 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
           sa.visible = visp + row0 + t0;
           sa.score = score;
           sa.stride = idx_stride_;
+          sa.topk = c.index_topk;              // c842: XEN_DS41_IDX_XMX exact-rescore band (rows near the topk-th key)
+          sa.blocks = c.candidate_blocks;      // c842: ... and candidate-source blocks near the blocks-th block key (when bm / bk are passed)
           A::SelectArgs se;
           se.tokens = tn;
           se.score = score;
@@ -2318,7 +2324,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     ca.win = verify ? s_.as<uint16_t>("ring_rows") : (prefill ? kv_lin : st.ring(L));
     ca.win_tok_stride = verify ? static_cast<int64_t>(A::kWindow) * A::kD : 0;  // c742: row t reads its own window copy
     ca.lin0 = lin0;
-    ca.pool_host = st.host();  // c840: a host-tier compressed pool (XEN_DS41_KV_HOST) keeps the scalar core (XMX reads host rows too slowly)
+    ca.pool_host = st.host();  // c842-attn-mlp: the nvfp4 host-tier pool (XEN_DS41_KV_HOST) is read by the XMX core's batched K load; a bf16 host pool keeps the scalar core
     if (role.ratio) {
       ca.pool = st.pool(role.kv_from);
       if (st.fp4()) ca.poolq = st.pool_q(role.kv_from), ca.pools = st.pool_s(role.kv_from);
@@ -2405,9 +2411,24 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     reduce_rows(ex, rank, part, y, R, D);
     ops::round_bf16_f32(q_, y, static_cast<int64_t>(R) * D);
   } else {
-    ex.gather_rows(rank, woa, woa, R, g.wo_a_slice(), c.o_groups * c.o_lora, 2, 0xffffffffu, false, ex.xchg_all() >= 1);
-    if (fine) tap(pre + ".attn/einsum_wo_a", woa, "bf16", R, c.o_groups * c.o_lora);
-    ops::fq_fp8_rows_bf16(q_, woa, R, c.o_groups * c.o_lora);
+    // c842 XEN_DS41_WOA_FP8 (default on; prompt chunks): wo_b is an fp8 Linear, so the layer needs fq_fp8_rows_bf16 on the gathered wo_a rows.
+    // That round trip is block-local (blocks of 32 lie inside a slice), so it runs on the card's own slice first, the fq values travel as
+    // e4m3 codes + e8m0 scales (one segment, [R][slice + slice/32] bytes a sender: 4.3 MB assembled instead of 8.4 MB) and the receiver decodes
+    // the exact fq bf16 rows. Bit identical to the bf16 gather + fq on the full rows; 0 = the old path, for A/B.
+    const int64_t os = g.wo_a_slice(), of = c.o_groups * c.o_lora;
+    const int64_t lrow = os + os / 32, frow = of + of / 32;
+    const bool woa_fp8 = woa_fp8_ && !fine && R >= 64 && os % 32 == 0 && of % 32 == 0 && static_cast<int64_t>(g.ranks) * os == of && s_.size_of("q") >= static_cast<int64_t>(R) * (frow + lrow);
+    if (woa_fp8) {  // packed full rows in the idle q scratch (attention core has finished), this card's packed slice after them
+      uint8_t *qp = reinterpret_cast<uint8_t *>(s_.as<uint16_t>("q"));
+      uint8_t *loc = qp + static_cast<int64_t>(R) * frow;
+      ops::fq_pack_fp8_rows(q_, woa, loc, R, static_cast<int>(os));
+      ex.gather_rows(rank, loc, qp, R, lrow, frow, 1, 0xffffffffu, false, ex.xchg_all() >= 1);
+      ops::unpack_fp8_rows(q_, qp, woa, R, static_cast<int>(of), g.ranks);
+    } else {
+      ex.gather_rows(rank, woa, woa, R, g.wo_a_slice(), c.o_groups * c.o_lora, 2, 0xffffffffu, false, ex.xchg_all() >= 1);
+      if (fine) tap(pre + ".attn/einsum_wo_a", woa, "bf16", R, c.o_groups * c.o_lora);
+      ops::fq_fp8_rows_bf16(q_, woa, R, c.o_groups * c.o_lora);
+    }
   const int kob = c.o_groups * c.o_lora;
   if (pft && fp8_wob && fp8_wob->block == 32 && txl::plain_shape_ok(R, g.wo_b_slice(), kob) && (wo_tiled_ != 1 || kob % 512 == 0)) {  // c763: round_out as the GEMV path
     if (wo_tiled_ == 1) kd::fp8_gemm_xmx_f32_tiled(q_, woa, fp8_wob->w, fp8_wob->s, R, g.wo_b_slice(), kob, y, true);
@@ -2424,7 +2445,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
   if (wire) {
     uint16_t *ys = s_.as<uint16_t>("moe_y"), *yf = ys + static_cast<int64_t>(R) * g.wo_b_slice();
     wire_to_bf16(q_, y, ys, static_cast<int64_t>(R) * g.wo_b_slice());
-    ex.gather_rows(rank, ys, yf, R, g.wo_b_slice(), D, 2);
+    ex.gather_rows(rank, ys, yf, R, g.wo_b_slice(), D, 2, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
     wire_from_bf16(q_, yf, y, static_cast<int64_t>(R) * D);
   } else  // c814: y is rounded to bf16 on the card (round_out in every branch above): exact on the bf16 wire (XEN_DS41_XCHG_ALL=2)
     ex.gather_rows(rank, y, y, R, g.wo_b_slice(), D, 4, 0xffffffffu, false, ex.xchg_all() >= 1, true);
@@ -2512,8 +2533,10 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
              *s16f = reinterpret_cast<uint16_t *>(ab + 12 * u);
     wire_to_bf16(q_, act_dev, a16s, u);
     wire_to_bf16(q_, sact, s16s, static_cast<int64_t>(R) * nc);
-    ex.gather_rows(rank, a16s, a16f, np, nc, c.moe_inter, 2);
-    ex.gather_rows(rank, s16s, s16f, R, nc, c.moe_inter, 2);
+    // c842: the routed act and the shared act in ONE collective (the c726 bit-16 merge the non-wire path already used) and on the batched
+    // message kernels of XCHG_ALL>=1 (same segments, same words, same parity: bit identical to the two per-chunk gathers it replaces)
+    tp4::Exchange::GatherSeg act_segs[2] = {{a16s, a16f, nc, 2, np}, {s16s, s16f, nc, 2, R}};
+    ex.gather_multi(rank, act_segs, 2, false, ex.xchg_all() >= 1);
     wire_from_bf16(q_, s16f, sact, static_cast<int64_t>(R) * c.moe_inter);
     pmark(PhaseProfile::kSubFq);
     tp4_down16_(R, a16f, my);
@@ -2548,7 +2571,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     ops::round_bf16_f32(q_, my, static_cast<int64_t>(R) * g.sh_hidden_slice());
     uint16_t *ms16 = s_.as<uint16_t>("y"), *mf16 = ms16 + static_cast<int64_t>(R) * g.sh_hidden_slice();
     wire_to_bf16(q_, my, ms16, static_cast<int64_t>(R) * g.sh_hidden_slice());
-    ex.gather_rows(rank, ms16, mf16, R, g.sh_hidden_slice(), D, 2);
+    ex.gather_rows(rank, ms16, mf16, R, g.sh_hidden_slice(), D, 2, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
     wire_from_bf16(q_, mf16, my, static_cast<int64_t>(R) * D);
   } else
     ex.gather_rows(rank, my, my, R, g.sh_hidden_slice(), D, 4, 0xffffffffu, true);
@@ -4081,7 +4104,7 @@ void Forward::mtp_block_tp4(const LayerWeights &lw, int bi, int R) {
   auto hc_mix_slice = [&](const float *fn_local, const float *base, const float *scale, float *coef_out) {
     kd::hc_mix_partial_rows<Bf>(q_, hs, R, bf(stream), fn_local, mcount, partial);
     kd::hc_mix_rows_finish(q_, hs, R, partial, mcount, coef_out, ss_buf);
-    ex.gather_rows(rank, coef_out, rscore, R, mcount, g.hc_mix, 4);
+    ex.gather_rows(rank, coef_out, rscore, R, mcount, g.hc_mix, 4, 0xffffffffu, false, ex.xchg_all() >= 1);  // c842: batched message kernels (same words)
     kd::hc_finish_mixes(q_, hs, R, rscore, ss_buf, base, hc_params(scale), coef_out);
   };
   hc_mix_slice(lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, coef_attn_);

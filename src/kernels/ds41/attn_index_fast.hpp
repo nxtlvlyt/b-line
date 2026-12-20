@@ -29,5 +29,11 @@ sycl::event attn_idx_score_fast(sycl::queue &q, const A::IdxScoreArgs &a, uint32
 sycl::event attn_idx_select_fast(sycl::queue &q, const A::SelectArgs &a, const uint32_t *tm, int *fallbacks);
 // exactly attn_idx_block_select over the bm / bk the score kernel wrote; cblk / ncblk identical to the old kernel.
 sycl::event attn_idx_block_select_fast(sycl::queue &q, const A::BlockSelectArgs &a, const uint32_t *bm, const uint32_t *bk, int *fallbacks);
+// c842 (XEN_DS41_IDX_XMX=1): exact rescore of the XMX score's borderline tiles, so the select / block select that follow give the SCALAR
+// selection. Call it on the in-order queue after attn_idx_score_xmx wrote score + tm (+ bm / bk for the candidate-source layer): it
+// rewrites score and the tile / block maxima of the 16-row tiles near the top-k / top-blocks boundary with the exact scalar arithmetic.
+// tm is required (the band is built from it); stats (optional) gets [0] = tiles rescored, [1] = rows rescored, summed over all tokens.
+sycl::event attn_idx_rescore_fast(sycl::queue &q, const A::IdxScoreArgs &a, uint32_t *tm, uint32_t *bm, uint32_t *bk, uint32_t *stats = nullptr);
+uint64_t attn_idx_rescore_launch_count();
 
 }  // namespace xenithium::kernels::ds41

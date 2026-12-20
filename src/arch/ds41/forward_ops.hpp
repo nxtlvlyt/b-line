@@ -65,6 +65,11 @@ sycl::event fq_fp8_rows_f32(sycl::queue &q, float *x, int64_t rows, int n);
 sycl::event fq_fp8_rows_f32_2(sycl::queue &q, float *a, int64_t rows_a, float *b, int64_t rows_b, int n);
 // c542: dst = fq_fp8_rows_bf16(copy of src), in one kernel (src and dst must not overlap).
 sycl::event fq_fp8_rows_bf16_to(sycl::queue &q, const uint16_t *src, uint16_t *dst, int64_t rows, int n);
+// c842 (XEN_DS41_WOA_FP8): the wo_a exchange in act_quant form (woa_fp8.hpp). pack: [rows][n] bf16 -> [rows][n + n/32] bytes (n e4m3 codes then
+// n/32 e8m0 scales per row, n % 32 == 0); unpack: the gathered [rows][ranks * (slice_n + slice_n/32)] layout (slice_n = full_n / ranks) ->
+// [rows][full_n] bf16. unpack(pack(x)) == fq_fp8_rows_bf16(x) bit for bit; row layout and arithmetic shared with tests/host/ds41_woa_fp8.cpp.
+sycl::event fq_pack_fp8_rows(sycl::queue &q, const uint16_t *x, uint8_t *packed, int64_t rows, int n);
+sycl::event unpack_fp8_rows(sycl::queue &q, const uint8_t *packed, uint16_t *out, int64_t rows, int full_n, int ranks);
 // x = bf16(x), in place on fp32 storage.
 sycl::event round_bf16_f32(sycl::queue &q, float *x, int64_t n);
 

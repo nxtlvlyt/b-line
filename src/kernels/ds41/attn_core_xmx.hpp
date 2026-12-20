@@ -10,7 +10,8 @@
 
 namespace xenithium::kernels::ds41 {
 bool core_xmx_enabled();  // XEN_DS41_CORE_XMX == "1" (parsed once)
-// prefill only (linear window), bf16 or nvfp4 pool rows (XEN_DS41_KV_FP4), round_p, not part of a token split; anything else keeps the scalar fast core
+// prefill only (linear window), bf16 or nvfp4 pool rows (XEN_DS41_KV_FP4), round_p, not part of a token split; the nvfp4 pinned-host pool is allowed
+// (batched K-row loads, c842-attn-mlp) and a bf16 host pool keeps the scalar fast core; anything else keeps the scalar fast core
 bool core_xmx_supported(const xenithium::ds41::attn::CoreArgs &a);
 uint64_t core_xmx_launch_count();  // launches of the XMX part kernel so far in this process (dispatch proof)
 // the part kernel only (partials), the caller runs the merge

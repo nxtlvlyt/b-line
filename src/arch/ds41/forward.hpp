@@ -581,6 +581,7 @@ class Forward {
   int64_t pf_skip_done_ = 0;  // c793
   bool pf_trunk_ = false;    // c763 XEN_DS41_PF_TRUNK=1
   int pf_trunk_min_ = 64;
+  bool woa_fp8_ = true;      // c842 XEN_DS41_WOA_FP8 (default on): the wo_a gather in act_quant form (fp8 codes + scales, woa_fp8.hpp)
   bool experts_elsewhere() const { return static_cast<bool>(provider_) || static_cast<bool>(remote_plan_); }  // c554: no ModelWeights::experts
 };
 

@@ -12,6 +12,7 @@
 #include "gemv_fast.hpp"
 #include "ds41/gemv.hpp"
 #include "ds41/trunk_dpas.hpp"
+#include "woa_fp8.hpp"
 
 namespace xenithium::arch::ds41::ops {
 
@@ -62,6 +63,8 @@ class FqBf16K;
 class FqF32K;
 class FqBf16ToK;
 class FqF32K2;
+class FqPackFp8K;
+class UnpackFp8K;
 class RoundK;
 class RingK;
 class EngramGateK;
@@ -225,6 +228,32 @@ sycl::event fq_fp8_rows_bf16_to(sycl::queue &q, const uint16_t *src, uint16_t *d
     for (int i = 0; i < 32; ++i) t[i] = A::bf16f(src[off + i]);
     A::fq_fp8_block(t, 32, 32);
     for (int i = 0; i < 32; ++i) dst[off + i] = A::f2bf(t[i]);
+  });
+}
+
+// c842 XEN_DS41_WOA_FP8: pack / unpack the wo_a exchange in act_quant form (woa_fp8.hpp). One work-item per 32-element block; the arithmetic
+// is fq_fp8_block's step for step, so unpack(pack(x)) == fq_fp8_rows_bf16(x) bit for bit (host gate tests/host/ds41_woa_fp8.cpp).
+sycl::event fq_pack_fp8_rows(sycl::queue &q, const uint16_t *x, uint8_t *packed, int64_t rows, int n) {
+  ::xenithium::arch::ds41::note_launch();
+  if (n % 32) throw std::invalid_argument("fq_pack_fp8_rows: n % 32 != 0");
+  const int nb = n / 32;
+  const int64_t rb = A::fq_fp8_slice_bytes(n);
+  return q.parallel_for<FqPackFp8K>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(nb)), [=](sycl::id<2> id) {
+    const int64_t r = static_cast<int64_t>(id[0]);
+    A::fq_fp8_pack_block(x + r * n, packed + r * rb, n, static_cast<int>(id[1]));
+  });
+}
+
+sycl::event unpack_fp8_rows(sycl::queue &q, const uint8_t *packed, uint16_t *out, int64_t rows, int full_n, int ranks) {
+  ::xenithium::arch::ds41::note_launch();
+  if (ranks < 1 || full_n % ranks) throw std::invalid_argument("unpack_fp8_rows: full_n must be a multiple of ranks");
+  const int slice_n = full_n / ranks;
+  if (slice_n % 32) throw std::invalid_argument("unpack_fp8_rows: the slice is not a multiple of 32");
+  const int nb = full_n / 32;
+  const int64_t row_full = A::fq_fp8_slice_bytes(slice_n) * ranks;
+  return q.parallel_for<UnpackFp8K>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(nb)), [=](sycl::id<2> id) {
+    const int64_t r = static_cast<int64_t>(id[0]);
+    A::fq_fp8_unpack_block(packed + r * row_full, slice_n, static_cast<int>(id[1]), out + r * full_n);
   });
 }
 

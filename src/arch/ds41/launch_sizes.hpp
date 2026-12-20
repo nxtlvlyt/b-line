@@ -55,6 +55,10 @@ inline Range gemm_bf16(uint64_t rows, uint64_t n) { return r2("GemmK", rows, n *
 inline Range gemm_bf16_grouped(uint64_t rows, uint64_t groups, uint64_t ng) { return r2("GemmGK", rows, groups * ng * kWg, 1, kWg); }
 inline Range fq_fp8_rows_bf16(uint64_t rows, uint64_t n) { return r2("FqBf16K", rows, n / 32); }
 inline Range fq_fp8_rows_f32(uint64_t rows, uint64_t n) { return r2("FqF32K", rows, n / 32); }
+// c842 XEN_DS41_WOA_FP8 (woa_fp8.hpp): the wo_a exchange in act_quant form; one work-item per 32-element block, n = the card's slice for the
+// pack and the gathered full row for the unpack
+inline Range fq_pack_fp8_rows(uint64_t rows, uint64_t n) { return r2("FqPackFp8K", rows, n / 32); }
+inline Range unpack_fp8_rows(uint64_t rows, uint64_t n) { return r2("UnpackFp8K", rows, n / 32); }
 inline Range round_bf16_f32(uint64_t n) { return r1("RoundK", n); }
 inline Range ring_seed(uint64_t n) { return r2("RingK", n < kWindow ? n : kWindow, kD); }
 
@@ -80,6 +84,9 @@ inline Range attn_idx_select(uint64_t tokens) { return r1("AttnIdxSelK", tokens 
 inline Range attn_idx_score_fast(uint64_t tokens, uint64_t rows) { return r1("AttnIdxScoreFastK", tokens * ((rows + kWg - 1) / kWg) * kWg, kWg); }
 inline Range attn_idx_block_select_fast(uint64_t tokens) { return r1("AttnIdxBlkFastK", tokens * kSelItems, kSelItems); }
 inline Range attn_idx_select_fast(uint64_t tokens) { return r1("AttnIdxSelFastK", tokens * kSelItems, kSelItems); }
+// c842: src/kernels/ds41/attn_index_fast.cpp (XEN_DS41_IDX_XMX=1): exact rescore of the XMX indexer's borderline 16-row tiles; one
+// work-group of 1024 (the select's shape) per token.
+inline Range attn_idx_rescore_fast(uint64_t tokens) { return r1("AttnIdxRescoreK", tokens * kSelItems, kSelItems); }
 
 // ---- src/kernels/ds41/attn_core.cpp ----------------------------------------------------------------------------------------------
 inline Range attn_core_part(uint64_t tokens, uint64_t hgroups, uint64_t nsplit) { return r1("AttnCorePartK", tokens * hgroups * nsplit * kWg, kWg); }
@@ -278,6 +285,7 @@ inline std::vector<Range> layer_launches(const Shape &s, uint64_t rows, uint64_t
     v.push_back(attn_idx_score_fast(rows, idx_rows));    // XEN_DS41_IDX_FAST (default ON) replaces the three above; same ranges
     v.push_back(attn_idx_block_select_fast(rows));
     v.push_back(attn_idx_select_fast(rows));
+    v.push_back(attn_idx_rescore_fast(rows));            // c842: XEN_DS41_IDX_XMX exact rescore of the borderline tiles (after idx_score_xmx)
   }
   v.push_back(attn_core_part(rows, hg, s.core_nsplit));
   v.push_back(attn_core_merge(rows, hg));
@@ -290,6 +298,8 @@ inline std::vector<Range> layer_launches(const Shape &s, uint64_t rows, uint64_t
   v.push_back(attn_mla_merge(rows));
   v.push_back(gemm_bf16_grouped(rows, s.o_groups, s.o_lora));  // wo_a
   v.push_back(fq_fp8_rows_bf16(rows, s.o_groups * s.o_lora));
+  v.push_back(fq_pack_fp8_rows(rows, s.o_groups * s.o_lora / 4));  // c842 XEN_DS41_WOA_FP8: this card's slice (TP4 = 4 ranks)
+  v.push_back(unpack_fp8_rows(rows, s.o_groups * s.o_lora));       // c842: the gathered full rows
   v.push_back(gemm_bf16(rows, s.hidden));                    // wo_b
   v.push_back(hc_partial(rows, s.hc_nsplit));
   v.push_back(hc_partial_rows(rows, s.hc_nsplit));  // c693 TP4 row-sliced mixer (replaces hc_partial on the TP4 path)

@@ -118,6 +118,11 @@ struct IdxScoreArgs {
   // visible[t] on device (full row) or ncblk[t] on device (candidate blocks).
   bool dyn_width = false;
   int grid_rows = 0;
+  // c842: top-k and candidate-block counts of the selection that follows this score (the XEN_DS41_IDX_XMX exact-rescore band uses them:
+  // rows near the `topk`-th key and, for the candidate source layer, blocks near the `blocks`-th block key). Defaults are the model's
+  // index_topk / candidate_blocks; forward.cpp sets them from the config.
+  int topk = 512;
+  int blocks = 2048;
 };
 struct SelectArgs {  // exact top-k per token by score (ties: lowest index), ids ascending, ids >= visible -> -1
   int tokens = 0;
@@ -159,9 +164,9 @@ struct CoreArgs {
   const uint16_t *pool = nullptr;    // compressed rows of the source layer; token t's at pool + t * pool_tok_stride
   int64_t pool_tok_stride = 0;
   const uint8_t *poolq = nullptr, *pools = nullptr;  // c715: nvfp4 pool of the source layer (codes [n][256], e4m3 scales [n][32]) INSTEAD of pool; one sequence for every token
-  bool pool_host = false;            // c840: the compressed pool is pinned HOST memory (XEN_DS41_KV_HOST, the 8x1M preset's nvfp4 + host rows): the XMX
-                                     // part kernel's 8-thread K load reads host rows too slowly (bench: VRAM 1.32x -> host 1.00x; in-engine 1.42x slower),
-                                     // so core_xmx_supported refuses it and the scalar fast core runs instead
+  bool pool_host = false;            // c840: the compressed pool is pinned HOST memory (XEN_DS41_KV_HOST, the 8x1M preset's nvfp4 + host rows). c842-attn-mlp:
+                                     // the nvfp4 K load batches every row's code/scale load before decode, so the XMX part kernel is allowed on the nvfp4
+                                     // host pool; a bf16 host pool is still refused by core_xmx_supported (scalar fast core runs instead)
   const int32_t *cid = nullptr;      // [tok][cid_w] selected rows (nullptr: window only)
   int cid_w = 0;
   const int32_t *ncid = nullptr;     // [tok] valid ids

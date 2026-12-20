@@ -77,10 +77,17 @@ bool core_xmx_enabled() {
 bool core_xmx_supported(const A::CoreArgs &a) {
   // c840: prefill chunks only (linear window, no per-token window copy / win_n drafter block, no token split), bf16 or nvfp4 pool rows
   // (XEN_DS41_KV_FP4 decodes the selected rows to bf16 in the K load, the window rows stay bf16), P rounded to bf16 once.
-  // NOT a pool in pinned host memory (XEN_DS41_KV_HOST / the 8x1M preset's nvfp4 + host rows): the 8-thread XMX K load has too little
-  // memory-level parallelism for PCIe host reads (bench: nvfp4 in VRAM 1.32x, host-pinned 1.00x; in-engine 1.42x slower), so the scalar
-  // fast core (256 items x 5 splits) runs there. Decode / verify / drafter rows and the c715 token-split path keep the scalar core / MLA.
-  return !a.win_ring && !a.skip_window && a.win_n == nullptr && a.win_tok_stride == 0 && !a.pool_host && (a.poolq == nullptr || a.pools != nullptr) && a.round_p && a.q && a.win && a.pos &&
+  // c842-attn-mlp: an nvfp4 pool in pinned HOST memory (XEN_DS41_KV_HOST / the 8x1M preset's nvfp4 + host rows) is now ALLOWED: its K load
+  // batches all kRows rows' 256 B code + 32 B scale loads before any decode/store (see the nvfp4 branch below), which lifts the PCIe
+  // memory-level parallelism past the 256-item scalar core. A bf16 host pool (not produced by the engine: XEN_DS41_KV_HOST requires nvfp4)
+  // is still refused — its K load keeps the 2-row batch and was not re-measured on host rows. Decode / verify / drafter rows and the c715
+  // token-split path keep the scalar core / MLA.
+  // c842-attn-fp4: a WINDOW-ONLY layer (compress ratio 0 = layers 0 and 1 of the model: no compressed pool at all) also ran the scalar core on
+  // the host-tier sequence, because `pool_host` is set for the whole sequence while `poolq` is null for those layers. It reads only the bf16
+  // window rows from the card, so the host-pool clause must let it through: a layer with no pool/poolq/cid never touches the host pool.
+  // (The 1M host read's launch log proved it: 145,168 launches = layers 2..39 only vs 161,216 for all 40 -> layers 0/1 were scalar.)
+  const bool no_pool = a.pool == nullptr && a.poolq == nullptr && a.cid == nullptr;
+  return !a.win_ring && !a.skip_window && a.win_n == nullptr && a.win_tok_stride == 0 && (!a.pool_host || a.poolq != nullptr || no_pool) && (a.poolq == nullptr || a.pools != nullptr) && a.round_p && a.q && a.win && a.pos &&
          a.tokens >= 1 && a.hgroups >= 1 && a.nsplit >= 1 && a.nsplit <= A::kMaxSplit;
 }
 
@@ -169,25 +176,40 @@ sycl::event attn_core_xmx_part(sycl::queue &q, const A::CoreArgs &args) {
           if (!is_win && d.poolq) {
             // c840: nvfp4 compressed rows (XEN_DS41_KV_FP4): 256 code bytes + 32 e4m3 scales per 512-dim row; decode to bf16 into the Kt tile with
             // the same arithmetic as core_fp4_chunk (e2m1 nibble, low = even dim; e4m3 block-16 scale; bf16 rounded), the window rows stay bf16.
+            // c842-attn-mlp: the 8x1M preset's pool is pinned HOST memory (XEN_DS41_KV_HOST). The c840 loop did 8 x 32 B code loads + 32 scalar
+            // scale-byte loads per row, load->decode->store row by row, so the 8 threads of a work-group exposed the PCIe latency (bench: nvfp4 in
+            // VRAM 1.32x, small host pool 1.00x, in-engine 1.42x SLOWER than the 256-item x 5-split scalar core). Now all kRows rows issue their
+            // whole 256 B code load and 32 B scale load FIRST (kRows x 288 B in flight per thread, 8 threads per work-group), then decode + store.
+            esimd::simd<uint32_t, 64> cod[kRows];  // 256 code bytes = 512 e2m1 nibbles
+            esimd::simd<uint32_t, 8> scl[kRows];   // 32 e4m3 block-16 scales
+            int ri[kRows];
 #pragma unroll
             for (int rr = 0; rr < kRows; ++rr) {
               const int row = w * kRows + rr;
-              const int ri = ridx[row];
+              ri[rr] = ridx[row];
+              if (ri[rr] >= 0) {
+                cod[rr] = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t *>(d.poolq + static_cast<int64_t>(ri[rr]) * A::kKvQBytes));
+                scl[rr] = esimd::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t *>(d.pools + static_cast<int64_t>(ri[rr]) * A::kKvSBytes));
+              }
+            }
+#pragma unroll
+            for (int rr = 0; rr < kRows; ++rr) {
+              const int row = w * kRows + rr;
               const uint32_t dbase = kOffK + row * kKStride;
-              if (ri < 0) {
+              if (ri[rr] < 0) {
 #pragma unroll
                 for (int c = 0; c < 8; ++c) esimd::slm_block_store<uint32_t, 32>(dbase + c * 128, esimd::simd<uint32_t, 32>(0u));
               } else {
-                const uint8_t *cq = d.poolq + static_cast<int64_t>(ri) * A::kKvQBytes;
-                const uint8_t *cs = d.pools + static_cast<int64_t>(ri) * A::kKvSBytes;
+                esimd::simd<uint8_t, 256> cb = cod[rr].template bit_cast_view<uint8_t>();
 #pragma unroll
                 for (int c = 0; c < 8; ++c) {  // 64 dims: 32 code bytes, 4 scales
-                  const esimd::simd<uint8_t, 32> cb = esimd::block_load<uint8_t, 32>(cq + c * 32);
-                  const esimd::simd<uint32_t, 32> olo = cb & 0x0fu, ohi = cb >> 4;
-                  esimd::simd<float, 32> sv(e4m3_f(cs[c * 4 + 0]));
-                  sv.template select<8, 1>(8) = esimd::simd<float, 8>(e4m3_f(cs[c * 4 + 1]));
-                  sv.template select<8, 1>(16) = esimd::simd<float, 8>(e4m3_f(cs[c * 4 + 2]));
-                  sv.template select<8, 1>(24) = esimd::simd<float, 8>(e4m3_f(cs[c * 4 + 3]));
+                  const esimd::simd<uint8_t, 32> c32 = cb.template select<32, 1>(c * 32);
+                  const esimd::simd<uint32_t, 32> olo = c32 & 0x0fu, ohi = c32 >> 4;
+                  const uint32_t sw = scl[rr][c];  // 4 e4m3 scale bytes of this 64-dim chunk
+                  esimd::simd<float, 32> sv(e4m3_f(static_cast<uint8_t>(sw)));
+                  sv.template select<8, 1>(8) = esimd::simd<float, 8>(e4m3_f(static_cast<uint8_t>(sw >> 8)));
+                  sv.template select<8, 1>(16) = esimd::simd<float, 8>(e4m3_f(static_cast<uint8_t>(sw >> 16)));
+                  sv.template select<8, 1>(24) = esimd::simd<float, 8>(e4m3_f(static_cast<uint8_t>(sw >> 24)));
                   esimd::simd<bf16, 32> blo = e2m1_f32(olo) * sv, bhi = e2m1_f32(ohi) * sv;
                   const esimd::simd<uint32_t, 32> ulo = blo.template bit_cast_view<uint16_t>(), uhi = bhi.template bit_cast_view<uint16_t>();
                   esimd::slm_block_store<uint32_t, 32>(dbase + c * 128, ulo | (uhi << 16));

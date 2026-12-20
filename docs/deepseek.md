@@ -104,8 +104,9 @@ On a box with more cards, the launcher picks 4 that share a root complex. If no 
 * Thinking: `reasoning_effort` and `enable_thinking` work as for the other models; the reasoning comes back in `reasoning_content`.
 * **8 users at once.** B-Line's own scheduler drives the engine (`XEN_DS41_ENGINE_STEP=1`, set by the preset): 8 slots of 1,048,576 tokens each. The KV cache is
   nvfp4 with the older rows in pinned host RAM (the engine's AUTO policy; a bf16 KV would hold only about 590K tokens in total, and the engine would refuse to start).
-  That costs about 5.6 GiB of pinned host RAM per card on top of the Engram tables. Prompts are read one at a time (about 205-540 tok/s), so with 8 long prompts the
-  last user waits for the others' prompts: reading 8 x 1M tokens takes hours, a single 1M prompt tens of minutes.
+  That costs about 5.6 GiB of pinned host RAM per card on top of the Engram tables. Prompts are read one at a time (about 300-680 tok/s: 2K 317, 8K 505, 32K 553, 1M 621
+  tok/s on the default peer layout; a single 1M prompt about 27 minutes), so with 8 long prompts the last user waits for the
+  others' prompts: reading 8 x 1M tokens takes hours, a single 1M prompt tens of minutes.
 * **Drafting is on by default** for every request (DeepSeek's DSpark / MTP layers, a draft tree and prompt lookup; sampled requests too, the cards draw the token and verify
   exactly). Greedy output is token for token the same as plain decoding (checked through `/v1/chat/completions` on cards). `"mtp": 0` in a request makes it truly plain.
   `top_p < 1` and `top_k > 0` sampling use the slower host path (chains and lookup, no trees).
@@ -119,17 +120,17 @@ On a box with more cards, the launcher picks 4 that share a root complex. If no 
 
 ## Speed
 
-**What a user gets** (through B-Line `/v1/chat/completions`, streaming, 400-token replies, greedy, 1 user alone, the 8 x 1M preset, 4 x Arc Pro B70, Linux; decode-only = tokens after the first token, end to end = the whole request including the prompt read; our harness, 17 Dec 2026):
+**What a user gets** (through B-Line `/v1/chat/completions`, streaming, 400-token replies, greedy, 1 user alone, the 8 x 1M preset, 4 x Arc Pro B70, Linux; decode-only = tokens after the first token, end to end = the whole request including the prompt read; our harness, 19 Dec 2026, v1.1.4 release build):
 
 | prompt | decode-only tok/s | end to end tok/s | first text |
 | :--- | :--- | :--- | :--- |
-| file edit (1K-token file, one rename) | 139 | 44 | 6.3 s (prompt read) |
-| code | 66 | 53 | 1.5 s |
-| agent | 63 | 51 | 1.5 s |
-| math | 57 | 46 | 1.6 s |
-| chat | 43 | 37 | 1.5 s |
+| chat (bicycle history) | 53 | 46 | 1.3 s |
+| code (LRUCache module) | 86 | 67 | 1.3 s |
+| agent (rate-limit plan) | 74 | 60 | 1.3 s |
+| math (tank fill) | 85 | 66 | 1.4 s |
+| edit (paragraph rewrite) | 146 | 62 | 3.8 s |
 
-Plain decoding on the same preset is 43 tok/s for every class; the figures above include drafting, which is on by default. At T=1.0 (sampled on the cards): chat 41, code 66, agent 62 decode-only. Reading a prompt: 178 / 279 / 331 tok/s at 2K / 8K / 32K tokens (a lone 32K prompt: first word after 72 s); a fresh 1M-token prompt takes about an hour. Several users at once: 2 users 37 tok/s in total, 4 users 50. A second user waits for a running drafted reply (7.7-10.7 s measured).
+Plain decoding on the same preset: chat 91, code 86 tok/s (the speed pass measures plain rows for those two classes); the figures above include drafting, which is on by default. At T=1.0 (sampled on the cards): chat 48, code 69, agent 56, math 72, edit 96 decode-only. Reading a prompt: 317 / 505 / 553 tok/s at 2K / 8K / 32K tokens (a lone 32K prompt: first word after 43 s); a fresh 1M-token prompt takes about 27 minutes (621 tok/s on the default peer layout). Several users at once: 2 users 42 tok/s in total, 4 users 60. A second user waits for a running drafted reply (the second of two concurrent requests got its first text after 10.0 s).
 
 **Engine-direct numbers** (older builds, the engine's own API; NOT what a chat client gets) are in the next table.
 
@@ -146,6 +147,23 @@ Collected 2026-12-16 from our own test logs by `scripts/ds41-release-doc.py coll
 
 Speeds are from our own machine and harness; yours will differ.
 
+### The 1M read preset (single-request ceiling)
+
+The 8 x 1M preset is the product layout: 8 users, prompt chunks on the nvfp4 + host-rows KV. A single long prompt can be read faster with a read-optimised
+switch set that keeps the whole KV in VRAM (1 slot) and gives up the other 7 slots: `XEN_DS41_SLOTS=1 XEN_SLOTS=1 XEN_DS41_KV_FP4=1 XEN_DS41_KV_HOST=0
+XEN_DS41_CORE_XMX=1 XEN_DS41_P2P=host XEN_DS41_TP4_SHARED_SIDEQ=1`; add `XEN_DS41_IDX_XMX=1` for the XMX indexer + exact rescore. It is a set of environment
+switches, not the default preset (`scripts/start-server.sh` lets the caller's environment win over the preset). Measured on the same 4 x B70: a 1M prompt is
+read in **1,275 s = 803.0 tok/s** (64K 887.2 tok/s); with the indexer on, **~825 tok/s** at 1M (the indexer phase 585 -> 445 s; 64K 865.2 tok/s; the clean 1M
+estimate - the measured total's last 10 minutes ran under another job's CPU load, so the total is not quoted). The read preset passed its own gates: 1M random
+needle PASS 1/1 at 776.2 tok/s (before the side-queue switch, which is bit-identical overlap), KL-2K vs the host-row config 97.50 % / 0.0104, and the XMX
+indexer + rescore cleared on the same evidence as the 8 x 1M preset (KL 100 % / 0.000; needles ON == scalar). It is a one-user layout: 8 slots x 1M with the
+KV in VRAM does not fit.
+
+Known limit: the read preset's numerics carry a rare temperature-1.0 degenerate-output risk. At T=1.0, request id 104 ("Add 417 and 586 with the tool.")
+generated 41,069 tokens of repetitive text and never called the tool; T=0 calls it 3/3 and the default 8-slot env passes at the same id. Run the tools bar
+(and `integer-args` in particular) at temperature 0 - e.g. `XEN_TEMPERATURE=0` in the environment (the server default for requests that send no temperature) -
+or with a fixed seed and a retry.
+
 ### Still open
 
 <!-- ds41:open:begin (generated by scripts/ds41-release-doc.py from docs/ds41/measured.json; do not edit by hand) -->
@@ -155,7 +173,7 @@ Speeds are from our own machine and harness; yours will differ.
 | long prompts on this build: identity with idx-tile 64 vs untiled at 8K and 32K tokens | identical tokens (and top-5 values) with idx-tile 64 and untiled, after 8K- and 32K-token prompts (our test log, 2026-12-16) |
 <!-- ds41:open:end -->
 
-Checks run on the final build (our harness, 17 Dec 2026): tools 21/22, 20/22 and 21/22 in three runs at the server default T=1.0 (a different case failing each run; the call-inside-thinking case fails the grader's keyword check while the call itself is right), uncensored prompts 6/6 (no refusal), loops 0/10, thinking replies close and stop 5/5, install smoke test 14/14, greedy default equals plain decoding, needles with 8 users x about 64K tokens 8/8. 8 users x about 1M tokens needles: 8/8 on the earlier release-candidate build; the retest on the final build is running and this page will be updated. No 2 h soak and no KL-2K run on this build.
+Checks run on the final build (our harness, 19-20 Dec 2026; shipped 8 x 1M preset, peer layout, 4 x Arc Pro B70): **tools 20/22 at temperature 0** - the `integer-args` case passes; the two misses are grader-keyword checks on correct outputs: `out-of-order-results` (the answer pairs Tokyo 24 with Oslo 5 correctly, but the grader does not split on ":") and `call-inside-thinking` (the `add` call with 123 and 456 is right; at T=0 the reasoning is terse and does not mention add/123/456). At the default T=1.0 the same bar gave 22/22 (as in v1.1.3). uncensored 6/6, loops 0/10, thinking replies close and stop 5/5, install smoke test 14/14, greedy default equals plain decoding (engine-direct 3/3 + chat default-vs-mtp0 5/5), 8 users x about 64K tokens needles 8/8, 1M random-prompt needle PASS 1/1 (3/3 codes). KL-2K: the prompt-read exchange and the XMX indexer + exact rescore are bit-identical to the scalar path (100.0 % top-1, KL 0.000, 680/680); the XMX attention core is 97.65 % top-1 / KL 0.00997 against the scalar core (bar: >= 94 % / <= 0.05). No 2 h soak run.
 
 ## Settings
 
@@ -186,6 +204,8 @@ Checks run on the final build (our harness, 17 Dec 2026): tools 21/22, 20/22 and
 | `XEN_DS41_PF_MOE` | 1 | grouped MoE for prompt chunks (prompt reading) |
 | `XEN_DS41_PF_XCHG` | 1 | bf16 exchange wire and parallel host interleave for prompt chunks |
 | `XEN_DS41_PF_TRUNK` | 1 | trunk GEMMs of prompt chunks on XMX |
+| `XEN_DS41_CORE_XMX` | 1 | XMX prompt attention core, with the batched nvfp4 K-row loads for the host-row pool; window-only layers (compression ratio 0, no pool) take it on host-tier pools too. Host-exchange 1M read 666.7 -> 681.4 tok/s (engine-direct, +2.2 %); peer 1M read ~597 (v1.1.3 470.2); 8 x 64K needles 8/8; KL-2K vs the scalar core 97.65 % top-1 / KL 0.00997 (bar: top-1 >= 94 %, KL <= 0.05) |
+| `XEN_DS41_IDX_XMX` | 1 | XMX indexer score for prompt chunks, plus an exact rescore of the borderline top-512 rows and top-2048 blocks with the scalar kernel: the selection is identical to the scalar path (bench identity: 0 differing ids/rows; KL-2K 100 % / 0.000; random 1M needles ON == scalar on every prompt tested). Indexer 588 -> 415 s on the 1M read (-29.5 %); peer 32K +3.2 %; matched 1M host read +6.8 % (+2.6-2.9 % from this patch) |
 | `XEN_DS41_PF_MOE_Q8` | 1 | int8 XMX grouped MoE for prompt chunks of 256+ rows (two int8 planes, rnde) |
 | `XEN_DS41_PF_MOE_Q8_DEFAULT` | 1 | requests without a pf field (the step bridge) take the int8 XMX grouped MoE |
 | `XEN_DS41_IQ_FAST` | 0 | multi-row expert kernel fast layout: off with the int8 XMX grouped MoE (the Q8 kernels read the c676 slice layout; decode then uses the c701 multi-row kernels; c797: IQ_FAST on = +0.5 % plain, +5-6 % drafted decode, prompt read unchanged) |
@@ -194,7 +214,7 @@ Checks run on the final build (our harness, 17 Dec 2026): tools 21/22, 20/22 and
 | `XEN_DS41_XCHG_ALL` | 2 | batched-message exchange kernels on the attention-side gathers and the bf16 wire on the exact segments (wo_b y, rounded compressor kv) |
 
 Engine flags (passed by `scripts/start-ds41.sh` when set): `XEN_DS41_SLOTS=8` (`--slots`), `XEN_CONTEXT=1048576` (`--ctx`), `XEN_DS41_MAX_ROWS=512` (`--max-rows`), `XEN_DS41_CARD_GIB=31.2` (`--card-gib`), `XEN_DS41_IDX_TILE=64` (`--idx-tile`), `XEN_DS41_PLAN_CTX=1048576` (`--plan-ctx`), `XEN_DS41_MTP_K=8` (`--mtp-k`), `XEN_DS41_FILL_THREADS=12` (`--fill-threads`), `XEN_DS41_LOOKUP_SPAN=14` (`--lookup-span`).
-Not in the release: `XEN_DS41_TP4_PEER_PROBE` (timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0); `XEN_DS41_TP4_STATS` (per-exchange counters in the log (the measured windows had it on; diagnostics only)); `XEN_DS41_IDX_XMX` (XMX indexer score for prompt chunks: +1.9 % on the peer 1M read, but on the random-prompt 1M needle the deep code was lost in 3 of 4 runs (near-miss; v1.1.2: 2/2 pass, v1.1.3 IDX=0: 1/1 pass). The attention-core counterpart (XEN_DS41_CORE_XMX) is also off: 41.7 % slower in-engine on the nvfp4 + host-rows KV, and the pool_host guard falls back to scalar on a host-pinned pool (bf16-KV/VRAM pools keep it)).
+Not in the release: `XEN_DS41_TP4_PEER_PROBE` (timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0); `XEN_DS41_TP4_STATS` (per-exchange counters in the log (the measured windows had it on; diagnostics only)).
 <!-- ds41:settings:end -->
 
 Launcher keys: `XEN_DS41_PCI` (comma list of PCI addresses; default 4 Arc Pro B70 / B65 on one root complex), `XEN_DS41_ZE_MASK` (default their positions among
