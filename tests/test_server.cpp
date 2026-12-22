@@ -3734,6 +3734,73 @@ std::vector<int> statuses(const std::string &s) {
   return v;
 }
 
+// A chat format whose render blocks until the test opens the gate: a request held in preparation for as long as a check
+// needs, with no clock involved. The wait is bounded, so a broken server fails the check instead of hanging the test.
+struct GatedFormat final : text::ChatFormat {
+  std::unique_ptr<text::ChatFormat> inner = text::open_chat_format("qwen38");
+  mutable std::mutex mu;
+  mutable std::condition_variable cv;
+  mutable bool entered = false;
+  bool opened = false;
+  bool render(const json::Value &messages, const json::Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait_for(lk, std::chrono::seconds(30), [&] { return opened; });
+    }
+    return inner->render(messages, tools, opt, out, err);
+  }
+  bool thinking(const json::Value *enable_thinking) const override { return inner->thinking(enable_thinking); }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return inner->parser(thinking, tools); }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, const json::Value *tools) const override { return inner->parser(thinking, tools); }
+  bool wait_entered() const {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::seconds(30), [&] { return entered; });
+  }
+  void open() {
+    std::lock_guard<std::mutex> lk(mu);
+    opened = true;
+    cv.notify_all();
+  }
+};
+
+// /health while a request is held in preparation: answered with prepare threads, waiting behind it with
+// prepare_threads 0. Ordering only, so neither a fast nor a loaded machine changes the result.
+void test_prepare_health(const text::Tokenizer &tok) {
+  for (const int threads : {0, 2}) {
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.script = tok.encode("Let me think.</think>The answer is 4.");
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    core::StubEngine stub(sc);
+    GatedFormat gate;
+    Running r;
+    start_server(r, stub, tok, &gate, 0, {}, threads);
+    int chat_status = 0, health_status = 0;
+    std::atomic<bool> chat_done{false}, health_done{false};
+    std::thread chat_th([&] {
+      chat_status = xenithium::http::request("POST", r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":8}", 60).status;
+      chat_done = true;
+    });
+    const bool held = gate.wait_entered();
+    std::thread health_th([&] {
+      health_status = xenithium::http::request("GET", r.base + "/health", "", 60).status;
+      health_done = true;
+    });
+    // with prepare threads: until /health is answered (at most 10 s, reached only when it is stalled); without: long enough for an answer that must not come
+    for (int i = 0; i < (threads ? 10000 : 100) && !health_done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool answered = health_done, still_held = !chat_done;
+    gate.open();
+    health_th.join();
+    chat_th.join();
+    expect(held && still_held && answered == (threads > 0) && health_status == 200 && chat_status == 200,
+           threads ? "server: /health is answered while a request is held in preparation on a prepare thread"
+                   : "server: with prepare_threads 0 /health waits behind the request being prepared, then answers");
+  }
+}
+
 // Generation requests are parsed, rendered and tokenized on prepare threads.
 // A request whose preparation is slow (a multi-MB prompt) must not stall the loop: /health answers
 // while it is prepared (with prepare_threads 0 it waits behind it); pipelined requests on one
@@ -3742,6 +3809,7 @@ void test_prepare(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(tokdir, err)) return;
+  test_prepare_health(tok);
   const auto chat = text::open_chat_format("qwen38");
   // ~3 MB of varied words: a slow tokenize on the test vocabulary; over max_model_len, so the answer
   // is a 400 after the full preparation (no engine time)
@@ -3759,11 +3827,7 @@ void test_prepare(const std::string &tokdir) {
   const double tok_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::string big_body = "{\"prompt\":\"" + big + "\",\"max_tokens\":4}";
   const std::string small_body = "{\"prompt\":\"hi\",\"max_tokens\":5,\"temperature\":0}";
-  double health_ms[2] = {}, big_ms[2] = {};
   int big_status[2] = {};
-  // (the /health latency is a wall-clock measurement beside a 3 MB tokenize: under a loaded machine a single measurement can miss the bounds, so the
-  // two measurements are repeated up to 3 times, each printed; the pipelining and client-leaves checks run once, on the first)
-  const auto measure = [&](const bool extras) {
   for (const int threads : {0, 2}) {
     core::StubConfig sc;
     sc.model.name = "test-model";
@@ -3775,19 +3839,8 @@ void test_prepare(const std::string &tokdir) {
     core::StubEngine stub(sc);
     Running r;
     start_server(r, stub, tok, chat.get(), 0, {}, threads);
-    const int k = threads ? 1 : 0;
-    std::thread th([&] {
-      const auto a = std::chrono::steady_clock::now();
-      big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
-      big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
-    const auto a = std::chrono::steady_clock::now();
-    const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
-    health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-    th.join();
-    if (hs != 200) health_ms[k] = 1e9;
-    if (threads && extras) {
+    big_status[threads ? 1 : 0] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
+    if (threads) {
       // pipelined: a slow request, then a fast one, then one with Connection: close, in one write
       const int fd = raw_connect(r.srv->port());
       raw_send(fd, raw_post("/v1/completions", big_body, false) + raw_post("/v1/completions", small_body, false) +
@@ -3809,18 +3862,8 @@ void test_prepare(const std::string &tokdir) {
       expect(st2 == 200 && r.srv->live_generations() == 0, "server: clients gone mid-preparation are dropped; the next request answers 200");
     }
   }
-  };
-  measure(true);
-  for (int attempt = 2; attempt <= 3 && !(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3); ++attempt) {
-    std::printf("server: /health bounds missed (%.1f ms with prepare threads, %.1f ms on the loop thread; tokenize %.0f ms): attempt %d\n", health_ms[1], health_ms[0], tok_ms, attempt);
-    measure(false);
-  }
-  std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
-              ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
+  std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms\n", ntok, big.size() / 1048576.0, tok_ms);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
-         "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
-             " ms on the loop thread)");
 }
 
 // An engine over the stub whose prefill takes `delay_ms`: submit reaches the stub only after it.
