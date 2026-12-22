@@ -714,18 +714,18 @@ void check_home_mask(const std::string &home, const char *which) {
   CHECK(masked.find(home + "/models/qwen") == std::string::npos && masked.find("$HOME/models/qwen") != std::string::npos,
         "html (%s): a path under the home directory is masked to $HOME", which);
   CHECK(masked.find("/mnt$HOME") == std::string::npos, "html (%s): the home path inside another path is not $HOME", which);
-  std::string kept;  // `inside` with every word (a run of letters, digits and _) that is the login name made $USER
-  for (size_t i = 0; i < inside.size();) {
-    const auto wordy = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
-    size_t j = i;
-    while (j < inside.size() && wordy(inside[j])) ++j;
-    if (j == i) {
-      kept += inside[i++];
+  // `inside` with the login name made $USER where it stands on its own (no letter, digit or _ on either side). The name is
+  // looked up whole: it can itself hold a '-' or a '.', so splitting the path into words would never match it.
+  std::string kept = inside;
+  const auto wordy = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+  for (size_t at = 0; user.size() > 3 && (at = kept.find(user, at)) != std::string::npos;) {
+    const size_t end = at + user.size();
+    if ((at > 0 && wordy(kept[at - 1])) || (end < kept.size() && wordy(kept[end]))) {
+      ++at;
       continue;
     }
-    const std::string word = inside.substr(i, j - i);
-    kept += user.size() > 3 && word == user ? std::string("$USER") : word;
-    i = j;
+    kept.replace(at, user.size(), "$USER");
+    at += 5;
   }
   CHECK(masked.find(kept) != std::string::npos, "html (%s): the home path inside another path stays as written, the login name masked (%s)", which,
         kept.c_str());
