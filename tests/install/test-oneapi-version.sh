@@ -117,6 +117,33 @@ for shbin in bash sh; do
     test "$out" = "$COMP/compiler/2026.3.0/bin/icpx|$COMP/dnnl/2026.1"
 done
 
+# 2e. XEN_ONEAPI pinned at a nonexistent umbrella dir (docker/Dockerfile sets XEN_ONEAPI=/opt/intel/oneapi/2026.2, which
+# the apt packages may not create) over a component layout with no setvars.sh: the last-resort compiler fallback must
+# still find icpx.
+for shbin in bash sh; do
+  out=$(env -i PATH="/usr/bin:/bin" XEN_ONEAPI="$COMP/2026.3" ONEAPI_ROOT="$COMP" "$shbin" -c '
+    . "$1/scripts/oneapi-env.sh"
+    printf "%s|%s\n" "$(command -v icpx || true)" "${DNNLROOT:-}"
+  ' _ "$REPO")
+  chk "oneapi-env.sh ($shbin) nonexistent XEN_ONEAPI umbrella falls back to component compiler" \
+    test "$out" = "$COMP/compiler/2026.3.0/bin/icpx|$COMP/dnnl/2026.1"
+done
+
+# 2f. Same pin, but with a setvars.sh present: the setvars branch must run, not be skipped for XEN_ONEAPI being set.
+COMP_SV=$TMP/comp-setvars
+mkdir -p "$COMP_SV/compiler/2026.2/bin"
+printf '#!/bin/sh\necho "Intel(R) oneAPI DPC++/C++ Compiler 2026.2"\n' > "$COMP_SV/compiler/2026.2/bin/icpx"
+chmod +x "$COMP_SV/compiler/2026.2/bin/icpx"
+printf 'export PATH="%s/compiler/2026.2/bin:$PATH"\nexport TEST_PICKED=setvars\n' "$COMP_SV" > "$COMP_SV/setvars.sh"
+for shbin in bash sh; do
+  out=$(env -i PATH="/usr/bin:/bin" XEN_ONEAPI="$COMP_SV/2026.2" ONEAPI_ROOT="$COMP_SV" "$shbin" -c '
+    . "$1/scripts/oneapi-env.sh"
+    printf "%s|%s\n" "${TEST_PICKED:-}" "$(command -v icpx || true)"
+  ' _ "$REPO")
+  chk "oneapi-env.sh ($shbin) nonexistent XEN_ONEAPI umbrella falls back to setvars.sh" \
+    test "$out" = "setvars|$COMP_SV/compiler/2026.2/bin/icpx"
+done
+
 echo "== 3. scripts/b70/env-neo.sh discovery (bash and sh)"
 NEO=$TMP/neo
 mkdir -p "$NEO/root/usr/lib/x86_64-linux-gnu" "$NEO/root/usr/local/lib" "$NEO/ocd"

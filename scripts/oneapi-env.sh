@@ -42,9 +42,10 @@ if [ -n "$_xen_oneapi" ] && [ -f "$_xen_oneapi/oneapi-vars.sh" ]; then
 elif [ -n "${XEN_ONEAPI:-}" ] && [ -x "$XEN_ONEAPI/bin/icpx" ] && [ -d "$XEN_ONEAPI/lib" ]; then
   export PATH=$XEN_ONEAPI/bin${PATH:+:$PATH}
   export LD_LIBRARY_PATH=$XEN_ONEAPI/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-elif [ -z "${XEN_ONEAPI:-}" ] && [ -f "$_xen_root/setvars.sh" ]; then
+elif [ -f "$_xen_root/setvars.sh" ]; then
   # component layout without the versioned umbrella dir (apt packages alone, e.g. the Docker image): each component's
-  # newest version
+  # newest version. No XEN_ONEAPI guard: an explicit XEN_ONEAPI that resolves to nothing (docker/Dockerfile pins
+  # /opt/intel/oneapi/2026.2, which apt may not create) must fall through here, not dead-end.
   . "$_xen_root/setvars.sh" --force >/dev/null 2>&1
 fi
 if ! command -v icpx >/dev/null 2>&1; then
