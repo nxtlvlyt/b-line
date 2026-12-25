@@ -1269,6 +1269,15 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Higher: + VRAM headroom for everything else. Takes: - fewer step graphs kept on tight cards.\n"
        "Output: the same."},
+      {"XEN_ADAPTIVE_PREFILL",
+       "Opt-in: while other streams generate, the prefill call's row budget follows the measured decode step time, instead of the static XEN_PREFILL_STALL_MS target. Each call is sized to add about one decode step (median of the last 16 measured steps, at least 8 ms) on top of the call's fixed cost (the cheapest measured call since warm-up); the budget moves one 64-row quantum per completed call outside a dead band of 15-25% of the target, and a call more than twice the target cuts the budget proportionally at once. With XEN_PREFILL_STALL_MS above 0 the call is capped at that many ms on top of the fixed cost; 0 leaves the chunk as the only limit. The budget never goes below 256 rows on two-card TP2, where the BCS AllReduce path starts, and never above prefill_chunk.\n"
+       "\n"
+       "`empty` / `0`  off: the static stall budget (the default)\n"
+       "`1`  on\n"
+       "\n"
+       "Gives (1): + steadier generation for the streams already answering while a long prompt is read: the added gap is about one decode step (at least 8 ms, plus the call's fixed cost) at any stream count and any context.\n"
+       "Takes (1): - a long prompt's first token comes later while others generate (smaller calls, so the prompt takes longer to read); with the default XEN_PREFILL_STALL_MS=0 the calls on a two-card TP2 run are 256-384 rows in practice.\n"
+       "Note: every model. Output: the same (scheduling only; the model's call-alignment rules still apply)."},
       {"XEN_PREFILL_SHARE",
        "How the loop divides its time between reading new prompts and generating for the requests that are already answering. By default every loop turn runs one prompt call (or one part of a split call) next to the generation step, so a long prompt arriving slows down every stream that is generating while it is read. With a share `s` between 0 and 1, while any request generates, prompt reading gets about `s` of the loop's wall time and generation the rest; with nothing generating, prompts run at full speed again.\n"
        "\n"
@@ -2591,6 +2600,11 @@ std::vector<Spec> schema() {
     s.lo = 0;
     s.allow_empty = true;
     s.unit = "MiB";
+  }
+  {
+    auto &s = add("XEN_ADAPTIVE_PREFILL", "Adaptive prefill budget", pf, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
   }
   {
     auto &s = add("XEN_PREFILL_SHARE", "Prompt time share while decoding", pf, Kind::Float);

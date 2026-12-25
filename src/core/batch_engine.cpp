@@ -38,6 +38,21 @@ void merge(H &to, const H &from) {
 constexpr double kPfFixedMs = 29.0, kPfRowMs = 0.32;
 constexpr int kPfSamples = 32;
 constexpr int kPfQuantum = 64;  // budget rows are a multiple of this
+
+// XEN_ADAPTIVE_PREFILL constants (see BatchConfig::adaptive_prefill).
+// While others decode, the prefill call's target duration is the fixed part of a call (the cheapest measured call
+// since warm-up) plus a share of one measured decode step: T* = a + max(kApfFloorMs, kApfStepShare * step). The
+// budget (rows) moves one quantum per measured call: it shrinks proportionally at once when a call overshoots T* by
+// more than 2x (the decoders are waiting on it), otherwise one quantum down or up outside a dead band, and holds
+// inside it.
+constexpr double kApfStepShare = 1.0;   // the call may add one decode step on top of its fixed part
+constexpr double kApfFloorMs = 8.0;      // ... but never less than this
+constexpr int kApfColdRows = 256;        // first budget before any call has been measured (<= prefill_chunk)
+// The smallest budget: a call below this many rows misses the TP2 BCS AllReduce path (the model turns it on at 256
+// rows), which is both slower (192 rows measured slower than 256) and uses another reduction order. On models whose
+// chunk is smaller the chunk is the floor.
+constexpr int kApfMinRows = 256;
+constexpr int kApfCallRing = 8;          // ring of recent budget-limited call times (feedback median)
 }  // namespace
 
 // Sampling workers: run fn(i) for i < n on the engine thread plus the workers; returns when all ran.
@@ -326,6 +341,15 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   kv_stats();
   pf_samples_.clear();
   pf_skipped_ = false;
+  apf_samples_.clear();
+  apf_skipped_ = false;
+  apf_budget_ = 0;
+  apf_floor_ms_ = 0.0;
+  adaptive_last_ms_ = 0.0;
+  apf_call_n_ = 0;
+  apf_call_i_ = 0;
+  step_ring_n_ = 0;
+  step_ring_i_ = 0;
   step_ms_.clear();
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
@@ -395,6 +419,214 @@ std::pair<double, double> BatchEngine::pf_fit() const {
     }
   }
   return {a, b};
+}
+
+// ---- XEN_ADAPTIVE_PREFILL (BatchConfig::adaptive_prefill) ---------------------------------------------
+// While any request decodes, the prefill call's row budget is closed-loop: its target duration follows the
+// measured decode step time (a call may add one decode step to the decoding streams' gap, at least 8 ms), and
+// the budget follows the measured time of the calls it made. A context-aware cost fit over the completed calls
+// (rows, start position, ms) only supplies the per-row slope for the dead band and the diagnostic log; the
+// decision itself is a local feedback on the call's own measurement, so kernel thresholds and the context cost
+// need no invertible model. The one managed quantity is the effective prefill row budget; all other scheduling
+// inputs stay authoritative.
+
+void BatchEngine::record_step_ms(double ms) {
+  if (!(ms > 0.0) || !std::isfinite(ms)) return;
+  step_ring_[static_cast<size_t>(step_ring_i_)] = ms;
+  step_ring_i_ = (step_ring_i_ + 1) % kStepRing;
+  if (step_ring_n_ < kStepRing) ++step_ring_n_;
+}
+
+double BatchEngine::decode_step_median_ms() const {
+  if (step_ring_n_ <= 0) return 0.0;
+  const int n = std::min(step_ring_n_, kStepRing);
+  std::array<double, kStepRing> tmp{};
+  // the newest n entries of the ring, in time order ending at step_ring_i_
+  for (int k = 0; k < n; ++k) {
+    const int idx = (step_ring_i_ - n + k + kStepRing) % kStepRing;
+    tmp[static_cast<size_t>(k)] = step_ring_[static_cast<size_t>(idx)];
+  }
+  std::array<double, kStepRing> v{};
+  std::copy(tmp.begin(), tmp.begin() + n, v.begin());
+  std::sort(v.begin(), v.begin() + n);
+  return n % 2 ? v[static_cast<size_t>(n / 2)] : 0.5 * (v[static_cast<size_t>(n / 2 - 1)] + v[static_cast<size_t>(n / 2)]);
+}
+
+void BatchEngine::record_prefill_adaptive(int rows, double ms, int64_t start_pos) {
+  if (!cfg_.adaptive_prefill || rows <= 0 || !(ms > 0.0) || !std::isfinite(ms)) return;
+  // Only a call that used the budget is a sample of the cost at that size: a prompt's last partial call, or one cut
+  // at a snapshot mark, is smaller because the prompt ended there, not because the budget is that size. Recording it
+  // as feedback would read "cheap call" and grow the budget on a prompt tail.
+  if (rows >= kPfQuantum && (apf_floor_ms_ <= 0.0 || ms < apf_floor_ms_)) apf_floor_ms_ = ms;
+  const bool budget_limited = apf_budget_ > 0 ? rows >= apf_budget_ : true;
+  if (budget_limited) {
+    adaptive_last_ms_ = ms;
+    apf_call_ms_[apf_call_i_] = ms;
+    apf_call_i_ = (apf_call_i_ + 1) % kApfCallRing;
+    if (apf_call_n_ < kApfCallRing) ++apf_call_n_;
+  }
+  // The same first-use rule as record_prefill, on the adaptive samples: one call far over its prediction stays
+  // out of the fit; the next one is taken whatever it is, so a cost that did change is learnt from its second call.
+  if (!apf_samples_.empty() && !apf_skipped_) {
+    const auto [a, b] = adaptive_fit(start_pos);
+    if (ms > 3.0 * (a + b * rows)) {
+      apf_skipped_ = true;
+      return;
+    }
+  }
+  apf_skipped_ = false;
+  apf_samples_.push_back(PfSamplePos{rows, ms, start_pos});
+  if (apf_samples_.size() > static_cast<size_t>(kPfSamples)) apf_samples_.pop_front();
+}
+
+std::pair<double, double> BatchEngine::adaptive_fit(int64_t start_pos) const {
+  // ms = a + rows * (b + c * start_pos), least squares over the adaptive samples; falls back to a row-only fit
+  // when the context term is not determined (too few samples or positions, or a degenerate normal matrix), and
+  // with no adaptive samples at all to the row-only pf_fit().
+  if (apf_samples_.empty()) {
+    auto [a, b] = pf_fit();
+    return {a, b};
+  }
+  // Row-only fallback over the adaptive samples: least squares when two sizes were seen; otherwise the default
+  // fixed/per-row ratio scaled to the observed mean call (unlike pf_fit's, the scale applies at any call size:
+  // an adaptive budget can stay at small calls for a long time and still has to learn their cost).
+  const auto row_fallback = [&] {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    int lo = std::numeric_limits<int>::max(), hi = 0;
+    for (const PfSamplePos &sp : apf_samples_) {
+      sx += sp.rows, sy += sp.ms, sxx += static_cast<double>(sp.rows) * sp.rows, sxy += sp.rows * sp.ms;
+      lo = std::min(lo, sp.rows), hi = std::max(hi, sp.rows);
+    }
+    const double n = static_cast<double>(apf_samples_.size());
+    const double var = sxx - sx * sx / n;
+    if (hi - lo >= kPfQuantum && var > 0) {
+      double b = (sxy - sx * sy / n) / var, a = (sy - b * sx) / n;
+      if (b > 0.01 && a >= 0.0 && std::isfinite(a) && std::isfinite(b)) return std::pair<double, double>{a, b};
+    }
+    // One call size so far (or a degenerate fit): the per-row cost is the default's scaled to the mean call when
+    // the calls are large enough to say something about it (as pf_fit does); small calls alone do not determine a
+    // slope, so the default per-row cost stays and the fixed part comes from the observations.
+    const double mr = sx / n, mt = sy / n;
+    if (!(mr > 0.0) || !(mt > 0.0)) {
+      auto [a, b] = pf_fit();
+      return std::pair<double, double>{a, b};
+    }
+    const double b = kPfRowMs * (mr >= 2 * kPfQuantum ? mt / (kPfFixedMs + kPfRowMs * mr) : 1.0);
+    return std::pair<double, double>{std::max(0.0, mt - b * mr), b};
+  };
+  if (apf_samples_.size() < 4) return row_fallback();
+  double m[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+  for (const PfSamplePos &sp : apf_samples_) {
+    const double r = static_cast<double>(sp.rows), x2 = r * static_cast<double>(sp.pos);
+    const double f[3] = {1.0, r, x2};
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) m[i][j] += f[i] * f[j];
+      m[i][3] += f[i] * sp.ms;
+    }
+  }
+  // Gaussian elimination with partial pivoting on the 3x3 normal equations.
+  for (int c = 0; c < 3; ++c) {
+    int p = c;
+    for (int i = c + 1; i < 3; ++i)
+      if (std::fabs(m[i][c]) > std::fabs(m[p][c])) p = i;
+    if (std::fabs(m[p][c]) < 1e-12) return row_fallback();
+    if (p != c)
+      for (int j = c; j < 4; ++j) std::swap(m[c][j], m[p][j]);
+    for (int i = c + 1; i < 3; ++i) {
+      const double k = m[i][c] / m[c][c];
+      for (int j = c; j < 4; ++j) m[i][j] -= k * m[c][j];
+    }
+  }
+  double sol[3] = {0, 0, 0};
+  for (int i = 2; i >= 0; --i) {
+    double v = m[i][3];
+    for (int j = i + 1; j < 3; ++j) v -= m[i][j] * sol[j];
+    sol[i] = v / m[i][i];
+  }
+  const double a = sol[0], b = sol[1], c = sol[2];
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || a < 0.0 || b <= 0.01 || c < 0.0) return row_fallback();
+  const double bb = b + c * static_cast<double>(std::max<int64_t>(0, start_pos));
+  if (!std::isfinite(bb) || bb <= 0.01) return row_fallback();
+  return {a, bb};
+}
+
+double BatchEngine::adaptive_call_median_ms() const {
+  // The observations are reset by adaptive_rows() whenever the budget changes, so every entry is a call at the budget
+  // in force: the median is apples-to-apples and one call that hit a graph record or another one-off stall cannot
+  // walk the budget down.
+  if (apf_call_n_ <= 0) return 0.0;
+  std::array<double, kApfCallRing> v{};
+  const int n = std::min(apf_call_n_, 3);
+  for (int k = 0; k < n; ++k)
+    v[static_cast<size_t>(k)] = apf_call_ms_[static_cast<size_t>((apf_call_i_ - 1 - k + kApfCallRing) % kApfCallRing)];
+  std::sort(v.begin(), v.begin() + n);
+  return n % 2 ? v[static_cast<size_t>(n / 2)] : 0.5 * (v[static_cast<size_t>(n / 2 - 1)] + v[static_cast<size_t>(n / 2)]);
+}
+
+double BatchEngine::adaptive_fixed_ms() const {
+  // The fixed part of a call: the cheapest adaptive call measured since warm-up, a quantity that does not move
+  // with the budget. It has to persist: with the (fixed-size) sample window, a run of large calls ages the small
+  // ones out, and a floor taken from the window would then rise to a large call's time and let the budget grow
+  // without bound. Only calls of at least one quantum are recorded (a prompt's tail call of a few rows can run
+  // another kernel path and would understate it). Before any sample, the upstream default.
+  return apf_floor_ms_ > 0.0 ? apf_floor_ms_ : kPfFixedMs;
+}
+
+int BatchEngine::adaptive_rows_at(int64_t start_pos) const {
+  const int chunk = m_.prefill_chunk();
+  if (!cfg_.adaptive_prefill) return budget_rows();
+  const int q = std::min(kPfQuantum, chunk);
+  const int lo = std::min(kApfMinRows, chunk);  // never below the model's fast two-card sum path (or the chunk)
+  // XEN_ADAPTIVE_PREFILL: with the switch on the controller owns the budget while others decode.
+  // prefill_stall_ms > 0 caps the call's duration; <= 0 means no explicit cap (the chunk is the only limit).
+  const double cap = cfg_.prefill_stall_ms > 0.0 ? cfg_.prefill_stall_ms : 0.0;
+  const double t_step = decode_step_median_ms();
+  // Cold start: no decode step measured yet. The static stall budget when the caller set one, else a moderate
+  // first budget (a whole-chunk first call while others decode is the tail this controller exists to avoid).
+  if (t_step <= 0.0) return std::clamp(cap > 0.0 ? std::max(budget_rows(), lo) : std::min(chunk, kApfColdRows), lo, chunk);
+  const double a_est = adaptive_fixed_ms();
+  const double share = std::max(kApfFloorMs, kApfStepShare * t_step);
+  double target = a_est + share;
+  if (cap > 0.0) target = std::min(target, a_est + cap);  // the explicit cap bounds the call above its fixed part
+  // Feedback on the median of recent budget-limited calls taken at the budget in force:
+  //   a call far over target (> 2x): cut proportionally at once (the decoders are waiting on this call);
+  //   over target + band: step down one quantum;
+  //   under target - band: step up one quantum;
+  //   inside: hold.
+  // A measured call is a local observation of the real cost curve, so hardware kernel thresholds (a cheaper path
+  // above some row count, a jump at a lanes threshold) and the context-dependent attention cost need no invertible
+  // model. The band is at least the cost of one quantum (from the fitted slope at this position) and at least
+  // +-15% of target: a one-step move must not by itself carry the call across the band and back, and a median
+  // keeps a one-off stall (a graph record, a page fault) from walking the budget down.
+  double budget = apf_budget_ > 0 ? apf_budget_ : static_cast<double>(std::min(chunk, kApfColdRows));
+  if (adaptive_last_ms_ > 0.0 && budget > 0.0) {
+    const double obs = adaptive_call_median_ms();
+    if (obs > 0.0) {
+      const double q_ms = adaptive_fit(start_pos).second * static_cast<double>(q);
+      const double band = std::clamp(q_ms, 0.15 * target, 0.25 * target);
+      if (obs > 2.0 * target) budget *= std::clamp(target / obs, 0.25, 0.75);
+      else if (obs > target + band) budget -= q;
+      else if (obs < target - band) budget += q;
+    }
+  }
+  const int r = static_cast<int>(budget) / q * q;
+  return std::clamp(r, lo, chunk);
+}
+
+int BatchEngine::adaptive_rows(int64_t start_pos) {
+  const int chunk = m_.prefill_chunk();
+  const int r = adaptive_rows_at(start_pos);
+  if (!cfg_.adaptive_prefill) return r;
+  const int lo = std::min(kApfMinRows, chunk);
+  // A change of budget starts a fresh observation window: the feedback median must only mix calls of one size.
+  const int prev = apf_budget_;
+  apf_budget_ = r <= 0 ? apf_budget_ : r;
+  apf_budget_ = std::clamp(apf_budget_, lo, chunk);
+  if (apf_budget_ != prev) {
+    apf_call_n_ = 0;
+    apf_call_i_ = 0;
+  }
+  return apf_budget_;
 }
 
 bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
@@ -3116,11 +3348,22 @@ void BatchEngine::loop() {
         // XEN_PF_LOG=1 (diagnostic): every prefill call, its prediction, the decode gap and the call's tail (the
         // snapshots, the first token and the first drafts)
         static const bool pf_log = util::env_flag("XEN_PF_LOG");
-        if (pf_log)
+        if (pf_log) {
           std::fprintf(stderr, "pf-call at %.1f rows %d depth %zu decoding %d predicted %.1f took %.1f ms in %d parts; since the last decode step %.1f ms; tail %.1f ms\n",
                        std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), n, depth, decoding ? 1 : 0, fit.first + fit.second * n, ms, parts,
                        dsec(clock::now() - last_step_end_).count() * 1e3, dsec(clock::now() - t_tail).count() * 1e3);
-        if (!rows_lp && !pre) record_prefill(n, ms);
+          if (cfg_.adaptive_prefill) {
+            const auto [aa, ab] = adaptive_fit(static_cast<int64_t>(depth));
+            std::fprintf(stderr, "  apf rows %d step %.1f fit a %.2f b %.4f budget %d\n",
+                         n, decode_step_median_ms(), aa, ab, apf_budget_);
+          }
+        }
+        if (!rows_lp && !pre) {
+          record_prefill(n, ms);
+          // The adaptive controller's samples are its own budgeted calls (while others decode): a solo or warm-up
+          // whole-chunk call or a merged group's time is not a sample of the controller's call size.
+          if (cfg_.adaptive_prefill && decoding) record_prefill_adaptive(n, ms, static_cast<int64_t>(depth));
+        }
         log_prefill_tokens_ += static_cast<uint64_t>(n);
         log_prefill_s_ += ms * 1e-3;
         ++log_prefill_calls_;
@@ -3189,10 +3432,17 @@ void BatchEngine::loop() {
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
         const bool long_parts = decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
         // the next call of a request: its rows (the call it runs alone: who else waits changes nothing)
+        // The adaptive budget is decided once per loop for the request being scheduled (`r`, below); the other
+        // members of a merged call use the same decision's pure value at their own position without moving the state.
+        int ad_budget = 0;
         auto call_rows = [&](const Req &q, bool lp_rows) {
         const bool lp_long = decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
-        if (decoding && !lp_long) n = std::min(n, budget_rows());
+        if (decoding && !lp_long) {
+          if (!cfg_.adaptive_prefill) n = std::min(n, budget_rows());
+          else if (&q == &r) n = std::min(n, ad_budget > 0 ? ad_budget : (ad_budget = adaptive_rows(static_cast<int64_t>(q.prefilled))));
+          else n = std::min(n, adaptive_rows_at(static_cast<int64_t>(q.prefilled)));
+        }
         if (decoding && !lp_long) {
           // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
@@ -3498,6 +3748,7 @@ void BatchEngine::loop() {
         const uint64_t gen0 = gen_add;
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        if (cfg_.adaptive_prefill) record_step_ms(step_ms_.back());
         last_step_end_ = clock::now();
         // XEN_PF_LOG: every speculative step (rows = sequences in it, tokens = what it produced) beside the pf-call lines
         static const bool spec_log = util::env_flag("XEN_PF_LOG");
@@ -3626,6 +3877,7 @@ void BatchEngine::loop() {
           }
         }
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        if (cfg_.adaptive_prefill) record_step_ms(step_ms_.back());
         last_step_end_ = clock::now();
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
         for (int k = 0; k < rows; ++k) {
