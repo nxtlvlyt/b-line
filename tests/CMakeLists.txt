@@ -348,3 +348,5 @@ target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DI
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS Threads::Threads)
