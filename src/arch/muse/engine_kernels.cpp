@@ -539,7 +539,8 @@ void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *
              const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages,
              bf16 *kcache_peer, bf16 *vcache_peer, const int32_t *pos_word, const int32_t *tree_depths,
              int ld_q, int ld_k, int ld_v,
-             int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) {
+             int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+             const int32_t *page_table) {
   const int half = head_dim / 2;
   const int groups = heads + kv_heads;
   const int64_t stride_q = ld_q > 0 ? ld_q : static_cast<int64_t>(heads) * head_dim;
@@ -565,7 +566,9 @@ void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *
         pos_rope = tree_depths ? (p_base + static_cast<int64_t>(tree_depths[row])) : pos;
       }
       const int64_t page_in_slot = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
-      const int64_t page = static_cast<int64_t>(slot) * slot_pages + page_in_slot;
+      const int64_t page = (page_table && ring_pages == 0)
+                               ? static_cast<int64_t>(page_table[static_cast<size_t>(slot) * static_cast<size_t>(slot_pages) + static_cast<size_t>(page_in_slot)])
+                               : static_cast<int64_t>(slot) * slot_pages + page_in_slot;
       const int off = static_cast<int>(pos & 63);
       const size_t slot_base = ((static_cast<size_t>(page) * kv_heads + (hi < heads ? 0 : (hi - heads))) * 64 + static_cast<size_t>(off)) * head_dim;
       const float *src = hi < heads ? (q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * head_dim)
@@ -631,7 +634,8 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
                 int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) {
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) {
   const int half = head_dim / 2;
   const int groups = heads + kv_heads;
   const int64_t stride_q = ld_q > 0 ? ld_q : static_cast<int64_t>(heads) * head_dim;
@@ -657,7 +661,9 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
         pos_rope = tree_depths ? (p_base + static_cast<int64_t>(tree_depths[row])) : pos;
       }
       const int64_t page_in_slot = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
-      const int64_t page = static_cast<int64_t>(slot) * slot_pages + page_in_slot;
+      const int64_t page = (page_table && ring_pages == 0)
+                               ? static_cast<int64_t>(page_table[static_cast<size_t>(slot) * static_cast<size_t>(slot_pages) + static_cast<size_t>(page_in_slot)])
+                               : static_cast<int64_t>(slot) * slot_pages + page_in_slot;
       const int off = static_cast<int>(pos & 63);
       const size_t slot_base = ((static_cast<size_t>(page) * kv_heads + (hi < heads ? 0 : (hi - heads))) * 64 + static_cast<size_t>(off)) * head_dim;
       const size_t scale_idx = (static_cast<size_t>(page) * kv_heads + (hi < heads ? 0 : (hi - heads))) * 64 + static_cast<size_t>(off);
@@ -746,7 +752,8 @@ static void qk_prep_i4_t(sycl::queue &q, const T *q_in, const T *k_in, const T *
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
                 int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) {
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) {
   if (head_dim != 128) throw std::invalid_argument("qk_prep_i4: head_dim must be 128");
   constexpr int half = 64;
   const int groups = heads + kv_heads;
@@ -773,7 +780,9 @@ static void qk_prep_i4_t(sycl::queue &q, const T *q_in, const T *k_in, const T *
         pos_rope = tree_depths ? (p_base + static_cast<int64_t>(tree_depths[row])) : pos;
       }
       const int64_t page_in_slot = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
-      const int64_t page = static_cast<int64_t>(slot) * slot_pages + page_in_slot;
+      const int64_t page = (page_table && ring_pages == 0)
+                               ? static_cast<int64_t>(page_table[static_cast<size_t>(slot) * static_cast<size_t>(slot_pages) + static_cast<size_t>(page_in_slot)])
+                               : static_cast<int64_t>(slot) * slot_pages + page_in_slot;
       const int off = static_cast<int>(pos & 63);
       const T *src = hi < heads ? (q_in + static_cast<int64_t>(row) * stride_q + static_cast<int64_t>(hi) * 128)
                                     : (k_in + static_cast<int64_t>(row) * stride_k + static_cast<int64_t>(hi - heads) * 128);
@@ -884,12 +893,14 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
                 int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos); }
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table); }
 void qk_prep_i4(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages, const int32_t *pos_word, const int32_t *tree_depths,
                 int ld_q, int ld_k, int ld_v,
-                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos); }
+                int slot_id, int slot_pages, const int32_t *row_slots, const int32_t *row_pos, const int32_t *row_rope_pos,
+                const int32_t *page_table) { qk_prep_i4_t(q, q_in, k_in, v_in, q_out, kcache, vcache, kscale, vscale, rows, pos0, inv_freq, heads, kv_heads, head_dim, qk_scale, eps, rope, ring_pages, pos_word, tree_depths, ld_q, ld_k, ld_v, slot_id, slot_pages, row_slots, row_pos, row_rope_pos, page_table); }
 
 // ---- argmax rows (per-row pick of the head's fp32 logits) ----------------------------------------------------------
 namespace {
@@ -964,7 +975,8 @@ class KvCompactI8K;
 class KvCompactI4K;
 }
 void kv_compact_bf16(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, int head_dim, int ring_pages,
-                     int64_t pos0, const int32_t *path_d, int keep, int slot_id, int slot_pages) {
+                     int64_t pos0, const int32_t *path_d, int keep, int slot_id, int slot_pages,
+                     const int32_t *page_table) {
   if (keep <= 1) return;
   const int64_t page_base = static_cast<int64_t>(slot_id) * slot_pages;
   q.parallel_for<KvCompactBf16K>(sycl::nd_range<1>(static_cast<size_t>(kv_heads) * head_dim, head_dim), [=](sycl::nd_item<1> it) {
@@ -974,8 +986,8 @@ void kv_compact_bf16(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, i
       const int src_r = path_d[r];
       if (src_r != r) {
         const int64_t sp = pos0 + src_r, dp = pos0 + r;
-        const int64_t spg = page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
-        const int64_t dpg = page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
+        const int64_t spg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(sp >> 6)]) : page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
+        const int64_t dpg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
         const size_t sb = ((static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63)) * head_dim + tid;
         const size_t db = ((static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63)) * head_dim + tid;
         kcache[db] = kcache[sb];
@@ -987,7 +999,7 @@ void kv_compact_bf16(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, i
 }
 void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale, float *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
-                   int slot_id, int slot_pages) {
+                   int slot_id, int slot_pages, const int32_t *page_table) {
   if (keep <= 1) return;
   const int64_t page_base = static_cast<int64_t>(slot_id) * slot_pages;
   q.parallel_for<KvCompactI8K>(sycl::nd_range<1>(static_cast<size_t>(kv_heads) * head_dim, head_dim), [=](sycl::nd_item<1> it) {
@@ -997,8 +1009,8 @@ void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale
       const int src_r = path_d[r];
       if (src_r != r) {
         const int64_t sp = pos0 + src_r, dp = pos0 + r;
-        const int64_t spg = page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
-        const int64_t dpg = page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
+        const int64_t spg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(sp >> 6)]) : page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
+        const int64_t dpg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
         const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
         const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
         kcache[ds * head_dim + tid] = kcache[ss * head_dim + tid];
@@ -1011,7 +1023,7 @@ void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale
 }
 void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *kscale, uint32_t *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
-                   int slot_id, int slot_pages) {
+                   int slot_id, int slot_pages, const int32_t *page_table) {
   if (head_dim != 128) throw std::invalid_argument("kv_compact_i4: head_dim must be 128");
   if (keep <= 1) return;
   const int64_t page_base = static_cast<int64_t>(slot_id) * slot_pages;
@@ -1022,8 +1034,8 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
       const int src_r = path_d[r];
       if (src_r != r) {
         const int64_t sp = pos0 + src_r, dp = pos0 + r;
-        const int64_t spg = page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
-        const int64_t dpg = page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
+        const int64_t spg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(sp >> 6)]) : page_base + (ring_pages > 0 ? ((sp >> 6) % ring_pages) : (sp >> 6));
+        const int64_t dpg = page_table && ring_pages == 0 ? static_cast<int64_t>(page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (ring_pages > 0 ? ((dp >> 6) % ring_pages) : (dp >> 6));
         const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
         const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
         kcache[ds * 64 + tid] = kcache[ss * 64 + tid];
@@ -1050,8 +1062,8 @@ void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers,
       const int src_r = path_d[r];
       if (src_r != r) {
         const int64_t sp = pos0 + src_r, dp = pos0 + r;
-        const int64_t spg = page_base + (t.ring_pages > 0 ? ((sp >> 6) % t.ring_pages) : (sp >> 6));
-        const int64_t dpg = page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
+        const int64_t spg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(sp >> 6)]) : page_base + (t.ring_pages > 0 ? ((sp >> 6) % t.ring_pages) : (sp >> 6));
+        const int64_t dpg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
         const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
         const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
         t.k[ds * 64 + tid] = t.k[ss * 64 + tid];

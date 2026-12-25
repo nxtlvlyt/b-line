@@ -74,6 +74,16 @@ void check(const serve::Options &o) {
     }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
+  if (o.kv_pool_tokens > 0) {  // the shared KV pool: global layers only, tested on tp1 + int8
+    if (o.tp != 1) throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --tp 1 only (got --tp " + std::to_string(o.tp) + ")");
+    if (o.kv != "int8") throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --kv int8 only (got --kv " + o.kv + ")");
+    if (o.qsa_model.empty() && o.engram_graft.empty() && !muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"))) {
+      // the supported pool combinations: drafter, prefix cache, spill and vision are covered
+      // (vision only replaces input embeddings after embed_norm; positions and KV are untouched)
+    } else {
+      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) requires --kv int8 --tp 1 without --qsa-model, --engram-graft, or XEN_MUSE_KV_HOST=1");
+    }
+  }
   if (!o.engram_graft.empty()) {
     if (tp2_row)
       throw serve::OptionError("Muse --engram-graft requires TP1 or TP2/TP4 weight split (set XEN_MUSE_TP2_ROW=0)");
@@ -126,6 +136,8 @@ class Backend final : public serve::Backend {
     eo.force_col_split = muse_needs_col_split(o);
     eo.qsa_model = o.qsa_model;
     eo.qsa_topk = o.qsa_topk;
+    eo.kv_pool_tokens = o.kv_pool_tokens;
+    { const char *sc = std::getenv("XEN_MUSE_KV_POOL_SCRAMBLE"); eo.kv_pool_scramble = sc && std::string(sc) == "1"; }
     const Config cfg_m = Config::load(o.model_dir);
     eo.snapshots = snapshots_of(o, cfg_m);
     if (o.drafter != 0 && !o.drafter_model.empty()) {
@@ -280,6 +292,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
       m.kv_gib += r.resident_bytes / G;
     else
       m.weights_gib += r.resident_bytes / G;
+  }
+  if (o.kv_pool_tokens > 0) {
+    // The budget prices KV as context x slots; a pool prices the global layers at pool pages instead
+    // (the sliding rings stay per slot). Same clamping as EngineModel::kv_alloc.
+    const int64_t glob_pages = (o.context + 63) / 64;  // EngineModel::kv_alloc's slot_pages (no guard page)
+    int64_t pool_pages = (o.kv_pool_tokens + 63) / 64;
+    if (pool_pages > o.slots * glob_pages) pool_pages = o.slots * glob_pages;
+    m.kv_tokens = pool_pages * 64;
+    m.kv_gib += b.kv_bytes_per_token * (static_cast<double>(pool_pages) * 64.0 - static_cast<double>(o.context) * o.slots) / G;
   }
   {
     const Config c = Config::load(o.model_dir);

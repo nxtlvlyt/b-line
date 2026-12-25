@@ -54,6 +54,8 @@ struct EngineOptions {
   float engram_graft_tau = 0.0f;
   std::string qsa_model;        // opt-in distilled 13-global KVQSA indexer safetensors (empty = stock dense)
   int qsa_topk = 512;           // selected 4-token blocks per global layer (64..2048)
+  int64_t kv_pool_tokens = -1;  // -1 / <= 0: fixed per-slot layout (as before); > 0: the global layers share a pool of this many tokens (tp1, int8 only)
+  bool kv_pool_scramble = false;  // hand pool pages out shuffled (a check: results must not depend on where pages lie)
 };
 
 struct EngineStats {
@@ -148,7 +150,17 @@ class EngineModel final : public core::StepModel {
 
   int64_t position() const;
   int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
+  // Shared KV pool for the global layers (EngineOptions::kv_pool_tokens > 0); 0 with the fixed per-slot layout.
+  int64_t kv_pool_tokens() const override;
+  int64_t kv_free_tokens() const override;
+  bool kv_reserve(int slot, int64_t tokens) override;
   void kv_release(int slot) override;
+  void kv_trim(int slot, int64_t tokens) override;
+  int64_t kv_held_tokens(int slot) const override;
+  int kv_page_tokens() const override { return 64; }
+  bool kv_fork_shares() const override;
+  uint64_t kv_spill(int slot, int64_t tokens) override;
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);

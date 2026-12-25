@@ -58,6 +58,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_pages.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
@@ -414,6 +415,129 @@ struct EngineModel::Impl {
     return static_cast<int>(std::min<int64_t>(need, max_spg));
   }
 
+
+  // ---- shared KV pool for the global layers (opts.kv_pool_tokens > 0) ----
+  // kvp_ owns the global layers' page table: logical (slot, page) -> physical page in a pool of
+  // kvp_pool_pages_ pages per layer, per card (every card holds its own kv-head shard of the same
+  // layout, so the table is identical on all cards). The sliding layers keep their per-slot rings
+  // (page_table_loc, identity) and are not pooled. With kv_pool_tokens <= 0 the pool is the fixed
+  // layout: kvp_ is the identity table, reserve always succeeds, release is a no-op.
+  model::KvPages kvp_;
+  int kvp_slot_pages_ = 0;  // logical pages per slot (host table stride; also S.slot_pages for global layers)
+  int kvp_pool_pages_ = 0;
+  bool kv_shared() const { return kvp_.shared(); }
+
+  // Upload the dirty part of kvp_'s table to every card's page_table_glob. Must be called after
+  // every kvp_ mutation (reserve/release/trim/share/unshare) and before any run() that may read it.
+  void kv_upload_glob() {
+    if (!kvp_.dirty()) return;
+    const size_t lo = kvp_.dirty_lo(), n = kvp_.dirty_hi() - lo;
+    for (int c = 0; c < C; ++c)
+      fab.compute(static_cast<size_t>(c)).memcpy(cs[static_cast<size_t>(c)].page_table_glob + lo,
+                                                 kvp_.table().data() + lo, n * sizeof(int32_t));
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    kvp_.clear_dirty();
+  }
+
+  // `n` physical pages of a global layer from `phys` on, as byte pieces, one per field (K, V, scales).
+  template <class Fn>
+  void global_fields(int c, int l, int32_t phys, int n, Fn &&fn) const {
+    const CardState &S = cs[static_cast<size_t>(c)];
+    const size_t li = static_cast<size_t>(l), hd = static_cast<size_t>(cfg.head_dim);
+    const size_t page = 64ULL * static_cast<size_t>(kv_heads_local());  // token-head units of one page
+    const size_t at = static_cast<size_t>(phys) * page, cnt = static_cast<size_t>(n) * page;
+    if (kv_i4) {
+      fn(0, reinterpret_cast<char *>(S.kv_k4[li] + at * (hd / 2)), cnt * (hd / 2));
+      fn(1, reinterpret_cast<char *>(S.kv_v4[li] + at * (hd / 2)), cnt * (hd / 2));
+      fn(2, reinterpret_cast<char *>(S.kv_ks4[li] + at * 2), cnt * 2 * sizeof(uint32_t));
+      fn(3, reinterpret_cast<char *>(S.kv_vs4[li] + at * 2), cnt * 2 * sizeof(uint32_t));
+    } else if (kv_i8) {
+      fn(0, reinterpret_cast<char *>(S.kv_k8[li] + at * hd), cnt * hd);
+      fn(1, reinterpret_cast<char *>(S.kv_v8[li] + at * hd), cnt * hd);
+      fn(2, reinterpret_cast<char *>(S.kv_ks[li] + at), cnt * sizeof(float));
+      fn(3, reinterpret_cast<char *>(S.kv_vs[li] + at), cnt * sizeof(float));
+    } else {
+      fn(0, reinterpret_cast<char *>(S.kv_k[li] + at * hd), cnt * hd * sizeof(bf16));
+      fn(1, reinterpret_cast<char *>(S.kv_v[li] + at * hd), cnt * hd * sizeof(bf16));
+    }
+  }
+
+  // Copy `n` physical pages of global layer l on card c. The caller waits for pending work first and for the copies
+  // afterwards; the two ranges must not overlap.
+  void copy_global_pages(int c, int l, int32_t src_page, int32_t dst_page, int n) {
+    if (src_page == dst_page || n <= 0) return;
+    char *dst[4] = {};
+    global_fields(c, l, dst_page, n, [&](int f, char *p, size_t) { dst[f] = p; });
+    global_fields(c, l, src_page, n, [&](int f, char *p, size_t len) {
+      fab.compute(static_cast<size_t>(c)).memcpy(dst[f], p, len);  // (dest, src, bytes)
+    });
+  }
+
+  // Copy-on-write for a shared (forked) slot about to write [start, end): give it private copies
+  // of its shared pages from the page containing start on (pages below that are immutable; a write
+  // can span several pages, so unsharing from end-1 would overwrite the earlier ones).
+  // Throws when the pool has no free page for a copy.
+  void kv_cow(int slot, int64_t start) {
+    if (!kv_shared()) return;
+    const int from = static_cast<int>(start / model::KvPages::kPageTokens);
+    const auto moved = kvp_.unshare(slot, from);
+    if (moved.empty()) return;
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    for (int c = 0; c < C; ++c)
+      for (const auto &[old_p, new_p] : moved)
+        for (int l = 0; l < cfg.layers; ++l)
+          if (cfg.local[static_cast<size_t>(l)] == 0) copy_global_pages(c, l, old_p, new_p, 1);
+    for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    kv_upload_glob();
+  }
+
+  // Guard for every KV-writing entry point: positions [0, end) of slot must have pages, and any
+  // shared page the call is about to write ([start, end)) must be private. Fast path (already
+  // held): no upload.
+  void ensure_reserved(int slot, int64_t start, int64_t end) {
+    if (slot < 0 || slot >= num_slots) fail("ensure_reserved: slot " + std::to_string(slot) + " out of range");
+    if (end <= 0) return;
+    if (!kv_shared()) {
+      if (end > max_ctx) fail("ensure_reserved: end " + std::to_string(end) + " past context " + std::to_string(max_ctx));
+      return;
+    }
+    const int need = model::KvPages::pages_for(end);
+    if (kvp_.held_pages(slot) < need) {
+      if (!kvp_.reserve(slot, end))
+        fail("ensure_reserved: pool out for slot " + std::to_string(slot) + " at " + std::to_string(end) +
+             " tokens (free " + std::to_string(kvp_.free_tokens()) + ")");
+      kv_upload_glob();
+    }
+    kv_cow(slot, start);
+  }
+
+  // Return the slot's global pages to the pool (begin() / kv_release()).
+  void release_slot(int slot) {
+    if (!kv_shared() || slot < 0 || slot >= num_slots) return;
+    kvp_.release(slot);
+    kv_upload_glob();
+  }
+
+  // A global layer's logical pages [0, n_pages) of a slot as byte pieces: field by field, each in logical page order, so
+  // a spill record does not depend on where the pages lie. Pages that follow each other on the card are one piece (a
+  // long sequence has thousands of pages). The fixed layout is one run: the same pieces as for_each_kv_piece.
+  template <class Fn>
+  void for_each_global_piece(int c, int l, int slot, int n_pages, Fn &&fn) const {
+    if (!kv_shared()) return for_each_kv_piece(c, l, slot, n_pages, fn);
+    for (int want = 0; want < 4; ++want)
+      for (int i = 0; i < n_pages;) {
+        const int n = kvp_run(slot, i, n_pages);
+        global_fields(c, l, kvp_.page(slot, i), n, [&](int f, char *p, size_t len) { if (f == want) fn(p, len); });
+        i += n;
+      }
+  }
+  // Logical pages from i on (below n_pages) that lie next to each other in the pool.
+  int kvp_run(int slot, int i, int n_pages) const {
+    int n = 1;
+    while (i + n < n_pages && kvp_.page(slot, i + n) == kvp_.page(slot, i) + n) ++n;
+    return n;
+  }
+
   template <class Fn>
   void for_each_kv_piece(int c, int l, int slot, int n_pages, Fn &&fn) const {
     if (n_pages <= 0) return;
@@ -565,7 +689,7 @@ struct EngineModel::Impl {
     size_t off = 0;
     for (int l = 0; l < cfg.layers; ++l) {
       if (cfg.local[static_cast<size_t>(l)] != 0) continue;
-      for_each_kv_piece(c, l, slot, n_pages, [&](char *dev, size_t len) {
+      for_each_global_piece(c, l, slot, n_pages, [&](char *dev, size_t len) {
         out.push_back(DevSpan{dev, host_base + off, len});
         off += len;
       });
@@ -656,6 +780,7 @@ struct EngineModel::Impl {
     mix_u64(static_cast<uint64_t>(loc_rp));
     mix_u64(static_cast<uint64_t>(stats.parameters));
     mix_u64(dflash ? 1ULL : 0ULL);
+    if (kv_shared()) mix_u64(0x6b76706f6f6cULL);  // a pool's records hold no global pages; the fixed layout keeps its tag
     if (dflash) {
       mix_u64(static_cast<uint64_t>(dflash->ring_tokens()));
       for (size_t b : df_card_bytes) mix_u64(static_cast<uint64_t>(b));
@@ -795,41 +920,17 @@ struct EngineModel::Impl {
 
   void copy_global_kv(int dst, int src, int64_t pos_limit) {
     if (dst < 0 || dst >= num_slots || src < 0 || src >= num_slots || dst == src) fail("copy_global_kv: bad slot");
-    const size_t n_pages = static_cast<size_t>((pos_limit + 63) / 64);
-    if (!n_pages) return;
+    const int n_pages = static_cast<int>((pos_limit + 63) / 64);
+    if (n_pages <= 0) return;
+    if (n_pages > kvp_slot_pages_) fail("copy_global_kv: pos exceeds slot_pages");
     for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
-    const int hkv_l = kv_heads_local();
-    for (int c = 0; c < C; ++c) {
-      CardState &S = cs[static_cast<size_t>(c)];
-      sycl::queue &q = fab.compute(static_cast<size_t>(c));
-      for (int l = 0; l < cfg.layers; ++l) {
-        if (S.ring_pages[static_cast<size_t>(l)] != 0) continue;  // global layers only
-        const size_t spg = static_cast<size_t>(S.slot_pages[static_cast<size_t>(l)]);
-        if (n_pages > spg) fail("copy_global_kv: pos exceeds slot_pages");
-        const size_t src_p0 = static_cast<size_t>(src) * spg;
-        const size_t dst_p0 = static_cast<size_t>(dst) * spg;
-        const size_t s_elem = src_p0 * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
-        const size_t d_elem = dst_p0 * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
-        const size_t s_sc = src_p0 * 64 * static_cast<size_t>(hkv_l);
-        const size_t d_sc = dst_p0 * 64 * static_cast<size_t>(hkv_l);
-        const size_t n = n_pages * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
-        const size_t sn = n_pages * 64 * static_cast<size_t>(hkv_l);
-        if (kv_i4) {
-          q.memcpy(S.kv_k4[static_cast<size_t>(l)] + d_elem / 2, S.kv_k4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
-          q.memcpy(S.kv_v4[static_cast<size_t>(l)] + d_elem / 2, S.kv_v4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
-          q.memcpy(S.kv_ks4[static_cast<size_t>(l)] + d_sc * 2, S.kv_ks4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
-          q.memcpy(S.kv_vs4[static_cast<size_t>(l)] + d_sc * 2, S.kv_vs4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
-        } else if (kv_i8) {
-          q.memcpy(S.kv_k8[static_cast<size_t>(l)] + d_elem, S.kv_k8[static_cast<size_t>(l)] + s_elem, n);
-          q.memcpy(S.kv_v8[static_cast<size_t>(l)] + d_elem, S.kv_v8[static_cast<size_t>(l)] + s_elem, n);
-          q.memcpy(S.kv_ks[static_cast<size_t>(l)] + d_sc, S.kv_ks[static_cast<size_t>(l)] + s_sc, sn * sizeof(float));
-          q.memcpy(S.kv_vs[static_cast<size_t>(l)] + d_sc, S.kv_vs[static_cast<size_t>(l)] + s_sc, sn * sizeof(float));
-        } else {
-          q.memcpy(S.kv_k[static_cast<size_t>(l)] + d_elem, S.kv_k[static_cast<size_t>(l)] + s_elem, n * sizeof(bf16));
-          q.memcpy(S.kv_v[static_cast<size_t>(l)] + d_elem, S.kv_v[static_cast<size_t>(l)] + s_elem, n * sizeof(bf16));
-        }
+    for (int c = 0; c < C; ++c)
+      for (int i = 0; i < n_pages;) {
+        const int n = std::min(kvp_run(src, i, n_pages), kvp_run(dst, i, n_pages));
+        for (int l = 0; l < cfg.layers; ++l)
+          if (cfg.local[static_cast<size_t>(l)] == 0) copy_global_pages(c, l, kvp_.page(src, i), kvp_.page(dst, i), n);
+        i += n;
       }
-    }
     for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait_and_throw();
   }
   bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
@@ -1756,8 +1857,25 @@ struct EngineModel::Impl {
   void kv_alloc() {
     const int64_t win = cfg.sliding_window;
     const int hkv_l = kv_heads_local();
-    const int64_t glob_pages = (max_ctx + 63) / 64 + 1;
     const int loc_rp = static_cast<int>((win + rows_max - 2) / 64 + 2);
+    // The global layers' pool: fixed per-slot layout (identity table) unless opts.kv_pool_tokens > 0.
+    // Logical pages per slot: ceil(max_ctx / 64) — ONE value everywhere: kvp_ (host table),
+    // S.slot_pages (kernel page-table stride) and the device table size all use kvp_slot_pages_.
+    // No guard page: the kernels only see positions < max_ctx, so a pool of exactly one max context works.
+    kvp_slot_pages_ = static_cast<int>((max_ctx + 63) / 64);
+    if (opts.kv_pool_tokens > 0) {
+      kvp_pool_pages_ = static_cast<int>((opts.kv_pool_tokens + 63) / 64);
+      if (kvp_pool_pages_ > num_slots * kvp_slot_pages_) kvp_pool_pages_ = num_slots * kvp_slot_pages_;
+      if (kvp_pool_pages_ < kvp_slot_pages_)
+        fail("KV pool (" + std::to_string(kvp_pool_pages_ * 64) + " tokens) holds less than one max context of " +
+             std::to_string(max_ctx) + " tokens (need at least " + std::to_string(kvp_slot_pages_ * 64) + ")");
+      kvp_ = model::KvPages(num_slots, kvp_slot_pages_, kvp_pool_pages_, true, opts.kv_pool_scramble);
+      std::fprintf(stderr, "muse: KV pool shared by the slots: %d tokens (%d pages, %d slots, scramble=%d)\n",
+                   kvp_pool_pages_ * 64, kvp_pool_pages_, num_slots, static_cast<int>(opts.kv_pool_scramble));
+    } else {
+      kvp_pool_pages_ = num_slots * kvp_slot_pages_;
+      kvp_ = model::KvPages(num_slots, kvp_slot_pages_, kvp_pool_pages_, false);
+    }
     for (int c = 0; c < C; ++c) {
       CardState &S = cs[static_cast<size_t>(c)];
       S.ring_pages.assign(static_cast<size_t>(cfg.layers), 0);
@@ -1779,8 +1897,8 @@ struct EngineModel::Impl {
       for (int l = 0; l < cfg.layers; ++l) {
         const bool local = cfg.local[static_cast<size_t>(l)] != 0;
         const int rp = local ? loc_rp : 0;
-        const int spg = local ? loc_rp : static_cast<int>(glob_pages);
-        const int pages = num_slots * spg;
+        const int spg = local ? loc_rp : kvp_slot_pages_;  // global layers: the one stride (host table + kernels)
+        const int pages = local ? num_slots * spg : kvp_pool_pages_;  // global layers: the shared pool, not per-slot
         S.ring_pages[static_cast<size_t>(l)] = rp;
         S.slot_pages[static_cast<size_t>(l)] = spg;
         S.kv_pages[static_cast<size_t>(l)] = pages;
@@ -1808,17 +1926,18 @@ struct EngineModel::Impl {
       }
       S.kv_k_full = S.kv_k;
       S.kv_v_full = S.kv_v;
-      const size_t glob_pt_n = static_cast<size_t>(num_slots) * static_cast<size_t>(glob_pages);
+      const size_t glob_pt_n = static_cast<size_t>(num_slots) * static_cast<size_t>(kvp_slot_pages_);
       const size_t loc_pt_n = static_cast<size_t>(num_slots) * static_cast<size_t>(loc_rp);
       S.page_table_glob = alloc<int32_t>(c, glob_pt_n);
       S.page_table_loc = alloc<int32_t>(c, loc_pt_n);
-      std::vector<int32_t> ptg(glob_pt_n), ptl(loc_pt_n);
-      for (size_t i = 0; i < glob_pt_n; ++i) ptg[i] = static_cast<int32_t>(i);
+      std::vector<int32_t> ptl(loc_pt_n);
       for (size_t i = 0; i < loc_pt_n; ++i) ptl[i] = static_cast<int32_t>(i);
-      fab.compute(static_cast<size_t>(c)).memcpy(S.page_table_glob, ptg.data(), ptg.size() * sizeof(int32_t));
       fab.compute(static_cast<size_t>(c)).memcpy(S.page_table_loc, ptl.data(), ptl.size() * sizeof(int32_t));
       fab.compute(static_cast<size_t>(c)).wait();
+      // page_table_glob comes from kvp_ (identity for the fixed layout, zeros for a shared pool);
+      // kv_upload_glob pushes the whole dirty range on this first call.
     }
+    kv_upload_glob();
   }
   void scratch_alloc() {
     const int D = cfg.hidden, QD = cfg.heads * cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
@@ -2575,22 +2694,23 @@ struct EngineModel::Impl {
               bf16 *qb = S.q_b + static_cast<size_t>(r0) * QDl, *ab = S.attn_b + static_cast<size_t>(r0) * QDl;
               const int spg = S.slot_pages[static_cast<size_t>(l)];
               const int sid = sp.slot0;
+              const int32_t *pt = local ? nullptr : S.page_table_glob;  // global layers write through the page table
               const int32_t *posw = lx[static_cast<size_t>(c)].pos + i;
               if (kv_i4)
                 b16 ? gpu::qk_prep_i4(q, q_b16, q_b16 + QDl, q_b16 + QDl + KVDl, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
-                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr)
+                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt)
                     : gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
-                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
+                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
               else if (kv_i8)
                 gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)], S.kv_ks[static_cast<size_t>(l)],
                                 S.kv_vs[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
-                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
+                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
               else
                 gpu::qk_prep(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl,
                              HD, cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], nullptr, nullptr, posw, nullptr, QKVGl_w, QKVGl_w,
-                             QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
+                             QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
               kernels::GqaShape as;
               as.hidden = D; as.q_heads = Hl; as.kv_heads = KVHl; as.cards = 1; as.card = 0; as.eps = cfg.rms_eps;
               as.kv = kv_i4 ? kernels::QsaKv::i4 : kv_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
@@ -2752,6 +2872,7 @@ struct EngineModel::Impl {
         const int32_t *r_slots = sp.multi_slot ? S.row_slots_d : nullptr;
         const int32_t *r_pos = sp.multi_slot ? S.row_pos_d : nullptr;
         const int32_t *r_rope = (sp.multi_slot && sp.is_tree) ? S.row_rope_pos_d : nullptr;
+        const int32_t *pt = local ? nullptr : S.page_table_glob;  // global layers write through the page table
         const int sid = sp.multi_slot ? 0 : sp.slot0;
         const float *q_ptr = fused_qkvg ? S.qkvg_f : S.q_f;
         const float *k_ptr = fused_qkvg ? (S.qkvg_f + QDl) : S.k_f;
@@ -2761,16 +2882,16 @@ struct EngineModel::Impl {
           gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)],
                           S.kv_ks4[static_cast<size_t>(l)], S.kv_vs4[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
-                          ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
+                          ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope, pt);
         else if (kv_i8)
           gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)],
                           S.kv_ks[static_cast<size_t>(l)], S.kv_vs[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
-                          ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
+                          ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope, pt);
         else
           gpu::qk_prep(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
                        cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], pk, pv, S.pos_word_d, td,
-                       ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
+                       ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope, pt);
       }
       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.qkprep_ms += ms(t0, t1); t0 = t1; }
       barrier();  // TP2 row split: both cards' KV rows (own + peer writes) before either attention reads them
@@ -3317,10 +3438,33 @@ int64_t EngineModel::kv_fill_tokens() const {
 }
 void EngineModel::kv_release(int slot) {
   if (slot >= 0 && slot < impl_->num_slots) {
+    impl_->release_slot(slot);
     impl_->pos[static_cast<size_t>(slot)] = 0;
     if (impl_->graft) impl_->graft->reset_slot(slot);
   }
 }
+
+// ---- shared KV pool (global layers; EngineOptions::kv_pool_tokens > 0) ----
+int64_t EngineModel::kv_pool_tokens() const { return impl_->kv_shared() ? impl_->kvp_.pool_tokens() : 0; }
+int64_t EngineModel::kv_free_tokens() const { return impl_->kv_shared() ? impl_->kvp_.free_tokens() : 0; }
+bool EngineModel::kv_reserve(int slot, int64_t tokens) {
+  if (slot < 0 || slot >= impl_->num_slots || tokens < 0 || tokens > impl_->max_ctx) return false;
+  if (!impl_->kv_shared()) return true;
+  if (!impl_->kvp_.reserve(slot, tokens)) return false;
+  impl_->kv_upload_glob();
+  return true;
+}
+void EngineModel::kv_trim(int slot, int64_t tokens) {
+  if (slot < 0 || slot >= impl_->num_slots) fail("kv_trim: slot " + std::to_string(slot) + " out of range");
+  if (!impl_->kv_shared()) return;
+  impl_->kvp_.trim(slot, tokens);
+  impl_->kv_upload_glob();
+}
+int64_t EngineModel::kv_held_tokens(int slot) const {
+  if (slot < 0 || slot >= impl_->num_slots) return 0;
+  return impl_->kv_shared() ? static_cast<int64_t>(impl_->kvp_.held_pages(slot)) * model::KvPages::kPageTokens : impl_->max_ctx;
+}
+bool EngineModel::kv_fork_shares() const { return impl_->kv_shared(); }
 
 int EngineModel::draft_depth(int sequences) const {
   if (!impl_->dflash || sequences < 1 || sequences > impl_->num_slots) return 0;
@@ -3330,12 +3474,18 @@ int EngineModel::draft_depth(int sequences) const {
   return std::max(0, std::min({impl_->opts.drafter_depth, impl_->drafter_depth_max, cap}));
 }
 int64_t EngineModel::kv_ahead(int depth) const {
-  // DFlash writes no target KV for its drafts: a verify step writes 1 + depth rows; a plain step one.
-  return impl_->dflash ? 1 + static_cast<int64_t>(std::max(0, depth)) : 1;
+  // A verify writes its rows at p0 + row (not p0 + depth), so the reservation must cover the
+  // largest segment the engine can send: 1 + depth for a chain, wide_tree_rows for a wide tree,
+  // copy_max_rows for a copy-lookup long chain. Over-reserving only waits/preempts earlier.
+  if (!impl_->dflash) return 1;
+  return std::max({1 + static_cast<int64_t>(std::max(0, depth)),
+                   static_cast<int64_t>(impl_->wide_tree_rows),
+                   static_cast<int64_t>(impl_->copy_max_rows)});
 }
 
 void EngineModel::begin(int slot) {
   if (slot < 0 || slot >= impl_->num_slots) fail("begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
+  impl_->release_slot(slot);
   impl_->pos[static_cast<size_t>(slot)] = 0;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
   if (impl_->graft) impl_->graft->reset_slot(slot);
@@ -3442,7 +3592,21 @@ void EngineModel::snap_fork(int dst, int src, int id) {
     fail("snap_fork: invalid snapshot id " + std::to_string(id) + " (pos " + std::to_string(s.pos) +
          ", snap_slot " + std::to_string(s.slot) + ", src " + std::to_string(src) + " at " +
          std::to_string(impl_->pos[static_cast<size_t>(src)]) + ")");
-  impl_->copy_global_kv(dst, src, s.pos);
+  if (impl_->kv_shared() && s.pos % model::KvPages::kPageTokens == 0) {
+    // Share the pages below the snapshot: neither sequence writes there again (CoW on the first write).
+    // share() fails when the source holds fewer pages than the snapshot needs (or dst == src, handled
+    // above): fall back to a copy, reserving dst's pages first so the copy has somewhere to land.
+    if (!impl_->kvp_.share(dst, src, model::KvPages::pages_for(s.pos))) {
+      if (!impl_->kvp_.reserve(dst, s.pos))
+        fail("snap_fork: pool out for slot " + std::to_string(dst) + " at " + std::to_string(s.pos) + " tokens");
+      impl_->kv_upload_glob();
+      impl_->copy_global_kv(dst, src, s.pos);
+    } else {
+      impl_->kv_upload_glob();
+    }
+  } else {
+    impl_->copy_global_kv(dst, src, s.pos);
+  }
   if (impl_->kvqsa) {
     for (int c = 0; c < impl_->C; ++c)
       impl_->kvqsa->copy_slot(c, impl_->fab.compute(static_cast<size_t>(c)), dst, src, s.pos);
@@ -3507,6 +3671,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   }
   const int64_t p0 = impl_->pos[static_cast<size_t>(slot)];
   check_context(p0, n, impl_->max_ctx);
+  impl_->ensure_reserved(slot, p0, p0 + n);
   if (impl_->graft) impl_->graft->begin_prefill_chunk(slot, tokens, n);
   Impl::RunSpec sp;
   sp.n_segs = 1;
@@ -3582,6 +3747,7 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
   }
   m.part.p0 = m.pos[static_cast<size_t>(slot)];
   check_context(m.part.p0, n, m.max_ctx);
+  m.ensure_reserved(slot, m.part.p0, m.part.p0 + n);
   m.part.slot = slot;
   m.part.n = n;
   m.part.next = next;
@@ -3660,6 +3826,7 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
     p0s[static_cast<size_t>(k)] = impl_->pos[static_cast<size_t>(s)];
     check_context(p0s[static_cast<size_t>(k)], 1, impl_->max_ctx);
   }
+  for (int k = 0; k < N; ++k) impl_->ensure_reserved(slots[static_cast<size_t>(k)], p0s[static_cast<size_t>(k)], p0s[static_cast<size_t>(k)] + 1);
   impl_->verify_slots = slots;
   impl_->verify_p0s = p0s;
   impl_->verify_seg_rows = 1;
@@ -3794,6 +3961,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
       }
     }
   }
+  for (int k = 0; k < N; ++k) impl_->ensure_reserved(vslots[static_cast<size_t>(k)], vp0s[static_cast<size_t>(k)], vp0s[static_cast<size_t>(k)] + sr);
   impl_->verify_slots = std::move(vslots);
   impl_->verify_p0s = std::move(vp0s);
   impl_->verify_seg_rows = sr;
@@ -3928,7 +4096,8 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
               const size_t NL = static_cast<size_t>(impl_->cfg.layers);
               std::vector<gpu::KvCompactLayer> t(NL);
               for (size_t l = 0; l < NL; ++l)
-                t[l] = {S.kv_k4[l], S.kv_v4[l], S.kv_ks4[l], S.kv_vs4[l], S.ring_pages[l], S.slot_pages[l]};
+                t[l] = {S.kv_k4[l], S.kv_v4[l], S.kv_ks4[l], S.kv_vs4[l], S.ring_pages[l], S.slot_pages[l],
+                        S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
               tab = impl_->alloc<gpu::KvCompactLayer>(c, NL);
               qc.memcpy(tab, t.data(), NL * sizeof(t[0])).wait();
             }
@@ -3939,14 +4108,17 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
             if (impl_->kv_i4)
               gpu::kv_compact_i4(qc, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)],
                                  S.kv_ks4[static_cast<size_t>(l)], S.kv_vs4[static_cast<size_t>(l)],
-                                 KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);
+                                 KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg,
+                                 S.ring_pages[static_cast<size_t>(l)] == 0 ? S.page_table_glob : nullptr);
             else if (impl_->kv_i8)
               gpu::kv_compact_i8(qc, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)],
                                  S.kv_ks[static_cast<size_t>(l)], S.kv_vs[static_cast<size_t>(l)],
-                                 KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);
+                                 KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg,
+                                 S.ring_pages[static_cast<size_t>(l)] == 0 ? S.page_table_glob : nullptr);
             else
               gpu::kv_compact_bf16(qc, S.kv_k[static_cast<size_t>(l)], S.kv_v[static_cast<size_t>(l)],
-                                   KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);
+                                   KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg,
+                                   S.ring_pages[static_cast<size_t>(l)] == 0 ? S.page_table_glob : nullptr);
           }
         }
         off_chain_qsa = true;
@@ -4229,6 +4401,167 @@ size_t EngineModel::spill_record_bytes(int64_t tokens) const {
   return impl_->spill_payload_bytes_for_pages(impl_->active_glob_pages(tokens));
 }
 
+
+// Tier-2 KV image of one slot's global pages [0, tokens), in logical page order (physical pages
+// from kvp_). Only global layers: sliding rings and DFlash rings ride in the snapshot record.
+uint64_t EngineModel::kv_spill(int slot, int64_t tokens) {
+  if (!impl_->spill_enabled || slot < 0 || slot >= impl_->num_slots || tokens <= 0) return 0;
+  const int n_glob = impl_->active_glob_pages(std::min(tokens, impl_->max_ctx));
+  if (n_glob <= 0) return 0;
+  if (impl_->kv_shared() && impl_->kvp_.held_pages(slot) < n_glob) return 0;
+  const size_t n_reps = impl_->kv_reps.size();
+  const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSlotKv;
+  meta.slot = slot;
+  meta.pos = tokens;
+  meta.aux[0] = n_glob;
+  meta.aux[1] = static_cast<int64_t>(n_reps);
+  meta.aux[2] = static_cast<int64_t>(impl_->C);
+  meta.aux[3] = static_cast<int64_t>(impl_->spill_tag);
+  meta.bytes = glob_shard_bytes * n_reps;
+  if (impl_->spill_ram_mode) {
+    if (impl_->ram_cap > 0 && meta.bytes > impl_->ram_cap) return 0;
+    for (size_t ri = 0; ri < n_reps; ++ri)
+      if (!impl_->ensure_bounce(impl_->kv_reps[ri])) return 0;
+    Impl::RamRec rec;
+    if (!rec.data.alloc(meta.bytes)) return 0;
+    const uint64_t key = ++impl_->ram_next_key;
+    meta.key = key;
+    rec.meta = meta;
+    char *dst_p = rec.data.data();
+    std::vector<std::vector<Impl::DevSpan>> spans(n_reps);
+    for (size_t ri = 0; ri < n_reps; ++ri)
+      impl_->collect_glob_spans(impl_->kv_reps[ri], slot, n_glob, dst_p + ri * glob_shard_bytes, spans[ri]);
+    if (!impl_->dma_spans_parallel(impl_->kv_reps, spans, /*d2h=*/true)) return 0;
+    impl_->ram_evict_to_fit(rec.data.size());
+    impl_->ram_bytes += rec.data.size();
+    impl_->ram_recs.emplace(key, std::move(rec));
+    impl_->ram_order.push_back(key);
+    return key;
+  }
+  if (!impl_->disk_spill.is_open()) return 0;
+  meta.key = impl_->disk_spill.next_key();
+  model::KvSpill::Out out;
+  std::string err;
+  if (!out.open(impl_->disk_spill, meta, &err)) return 0;
+  for (size_t ri = 0; ri < n_reps; ++ri) {
+    const int c = impl_->kv_reps[ri];
+    if (!impl_->ensure_bounce(c)) return 0;
+    auto &S = impl_->cs[static_cast<size_t>(c)];
+    sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+    std::vector<std::pair<char *, size_t>> pieces;
+    for (int l = 0; l < impl_->cfg.layers; ++l) {
+      if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
+      impl_->for_each_global_piece(c, l, slot, n_glob, [&](char *p, size_t len) { pieces.push_back({p, len}); });
+    }
+    size_t pi = 0, poff = 0;
+    while (pi < pieces.size()) {
+      size_t used = 0;
+      while (pi < pieces.size() && used < S.spill_bounce_bytes) {
+        const size_t take = std::min(pieces[pi].second - poff, S.spill_bounce_bytes - used);
+        if (take > 0) qc.memcpy(S.spill_bounce + used, pieces[pi].first + poff, take);
+        used += take;
+        poff += take;
+        if (poff == pieces[pi].second) { ++pi; poff = 0; }
+      }
+      if (used > 0) {
+        qc.wait();
+        if (!out.write(S.spill_bounce, used)) return 0;
+      }
+    }
+  }
+  if (!out.finish(&err)) return 0;
+  return meta.key;
+}
+
+bool EngineModel::kv_restore(int slot, uint64_t key, int64_t tokens) {
+  if (!impl_->spill_enabled || key == 0 || slot < 0 || slot >= impl_->num_slots || tokens <= 0) return false;
+  const size_t n_reps = impl_->kv_reps.size();
+  if (impl_->spill_ram_mode) {
+    auto it = impl_->ram_recs.find(key);
+    if (it == impl_->ram_recs.end()) return false;
+    const auto &rec = it->second;
+    const model::KvSpill::Meta &m = rec.meta;
+    if (m.kind != model::KvSpill::kSlotKv || m.aux[1] != static_cast<int64_t>(n_reps) ||
+        m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag)) return false;
+    const int n_glob = static_cast<int>(m.aux[0]);
+    if (n_glob <= 0 || impl_->active_glob_pages(m.pos) != n_glob) return false;
+    if (impl_->kv_shared() && impl_->kvp_.held_pages(slot) < n_glob) return false;
+    const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
+    if (rec.data.size() != glob_shard_bytes * n_reps) return false;
+    std::vector<int> all_cards(static_cast<size_t>(impl_->C));
+    std::vector<std::vector<Impl::DevSpan>> spans(static_cast<size_t>(impl_->C));
+    for (int c = 0; c < impl_->C; ++c) {
+      all_cards[static_cast<size_t>(c)] = c;
+      const size_t ri = static_cast<size_t>(impl_->kv_shard_idx[static_cast<size_t>(c)]);
+      impl_->collect_glob_spans(c, slot, n_glob, const_cast<char *>(rec.data.data() + ri * glob_shard_bytes),
+                                spans[static_cast<size_t>(c)]);
+    }
+    return impl_->dma_spans_parallel(all_cards, spans, /*d2h=*/false);
+  }
+  if (!impl_->disk_spill.is_open()) return false;
+  model::KvSpill::In in;
+  model::KvSpill::Meta m;
+  std::string err;
+  if (!in.open(impl_->disk_spill, key, &m, &err)) return false;
+  if (m.kind != model::KvSpill::kSlotKv || m.aux[1] != static_cast<int64_t>(n_reps) ||
+      m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag)) {
+    in.close();
+    return false;
+  }
+  const int n_glob = static_cast<int>(m.aux[0]);
+  if (n_glob <= 0 || impl_->active_glob_pages(m.pos) != n_glob) { in.close(); return false; }
+  if (impl_->kv_shared() && impl_->kvp_.held_pages(slot) < n_glob) { in.close(); return false; }
+  // Stream the global image into every card holding each shard, in the same layer/page order
+  // kv_spill wrote it; the CRC is checked by in.finish() at the end.
+  for (size_t ri = 0; ri < n_reps; ++ri) {
+    std::vector<int> targets;
+    for (int c = 0; c < impl_->C; ++c)
+      if (impl_->kv_shard_idx[static_cast<size_t>(c)] == static_cast<int>(ri)) targets.push_back(c);
+    size_t chunk_cap = std::numeric_limits<size_t>::max();
+    for (int c : targets) {
+      if (!impl_->ensure_bounce(c)) { in.close(); return false; }
+      chunk_cap = std::min(chunk_cap, impl_->cs[static_cast<size_t>(c)].spill_bounce_bytes);
+    }
+    const int rep = targets[0];
+    std::vector<std::vector<std::pair<char *, size_t>>> pieces(targets.size());
+    for (size_t ti = 0; ti < targets.size(); ++ti)
+      for (int l = 0; l < impl_->cfg.layers; ++l) {
+        if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
+        impl_->for_each_global_piece(targets[ti], l, slot, n_glob,
+                                     [&](char *p, size_t len) { pieces[ti].push_back({p, len}); });
+      }
+    const auto &p0 = pieces[0];
+    size_t pi = 0, poff = 0;
+    while (pi < p0.size()) {
+      struct CopyOp { size_t idx; size_t off; size_t bounce_off; size_t len; };
+      std::vector<CopyOp> ops;
+      size_t used = 0;
+      while (pi < p0.size() && used < chunk_cap) {
+        const size_t take = std::min(p0[pi].second - poff, chunk_cap - used);
+        if (take > 0) ops.push_back({pi, poff, used, take});
+        used += take;
+        poff += take;
+        if (poff == p0[pi].second) { ++pi; poff = 0; }
+      }
+      if (used == 0) continue;
+      char *rep_b = impl_->cs[static_cast<size_t>(rep)].spill_bounce;
+      if (in.read(rep_b, used) != used) { in.close(); return false; }
+      for (size_t ti = 0; ti < targets.size(); ++ti) {
+        const int c = targets[ti];
+        char *cb = impl_->cs[static_cast<size_t>(c)].spill_bounce;
+        if (c != rep) std::memcpy(cb, rep_b, used);
+        sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+        for (const auto &op : ops) qc.memcpy(pieces[ti][op.idx].first + op.off, cb + op.bounce_off, op.len);
+      }
+      for (int c : targets) impl_->fab.compute(static_cast<size_t>(c)).wait();
+    }
+  }
+  if (!in.finish(&err)) return false;
+  return true;
+}
+
 void EngineModel::spill_clear() {
   if (impl_->spill_ram_mode) {
     impl_->ram_recs.clear();
@@ -4250,7 +4583,7 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
     if (s.host[static_cast<size_t>(c)].size() != impl_->loc_shard_bytes + impl_->df_card_bytes[static_cast<size_t>(c)])
       return 0;
   }
-  const int n_glob = impl_->active_glob_pages(s.pos);
+  const int n_glob = impl_->kv_shared() ? 0 : impl_->active_glob_pages(s.pos);  // pooled: global pages go via kv_spill_for
   const size_t n_reps = impl_->kv_reps.size();
   const size_t total_bytes = impl_->spill_payload_bytes_for_pages(n_glob);
   const size_t glob_shard_bytes = static_cast<size_t>(n_glob) * impl_->glob_page_shard_bytes;
@@ -4334,7 +4667,7 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
       std::vector<std::pair<char *, size_t>> pieces;
       for (int l = 0; l < impl_->cfg.layers; ++l) {
         if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
-        impl_->for_each_kv_piece(c, l, slot, n_glob, [&](char *p, size_t len) { pieces.push_back({p, len}); });
+        impl_->for_each_global_piece(c, l, slot, n_glob, [&](char *p, size_t len) { pieces.push_back({p, len}); });
       }
       size_t pi = 0, poff = 0;
       while (pi < pieces.size()) {
@@ -4370,7 +4703,7 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
   auto check_meta = [&](const model::KvSpill::Meta &m) -> bool {
     if (m.kind != model::KvSpill::kSnapshot) return false;
     if (m.pos <= 0 || m.pos > impl_->max_ctx) return false;
-    const int n_glob = impl_->active_glob_pages(m.pos);
+    const int n_glob = impl_->kv_shared() ? 0 : impl_->active_glob_pages(m.pos);
     if (m.aux[0] != n_glob || m.aux[1] != static_cast<int64_t>(n_reps) ||
         m.aux[2] != static_cast<int64_t>(impl_->C) || m.aux[3] != static_cast<int64_t>(impl_->spill_tag))
       return false;
@@ -4454,7 +4787,7 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
       for (size_t ti = 0; ti < targets.size(); ++ti) {
         for (int l = 0; l < impl_->cfg.layers; ++l) {
           if (impl_->cfg.local[static_cast<size_t>(l)] != 0) continue;
-          impl_->for_each_kv_piece(targets[ti], l, slot, n_glob, [&](char *p, size_t len) { pieces[ti].push_back({p, len}); });
+          impl_->for_each_global_piece(targets[ti], l, slot, n_glob, [&](char *p, size_t len) { pieces[ti].push_back({p, len}); });
         }
       }
       size_t pi = 0, poff = 0;
