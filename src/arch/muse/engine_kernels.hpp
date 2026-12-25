@@ -60,7 +60,8 @@ void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *
              const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
              int ld_q = 0, int ld_k = 0, int ld_v = 0,
              int slot_id = 0, int slot_pages = 0,
-             const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
+             const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
+             const int32_t *page_table = nullptr);
 
 // The same prep with an int8 KV cache (QsaKv::i8 of gqa_fa): K / V codes int8 [pages][kv_heads][64][head_dim] with one
 // fp32 scale per (page, kv head, token) in kscale / vscale [pages][kv_heads][64] (s = amax / 127, rne, clamped to
@@ -71,7 +72,8 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
                 int ld_q = 0, int ld_k = 0, int ld_v = 0,
                 int slot_id = 0, int slot_pages = 0,
-                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
+                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
+                const int32_t *page_table = nullptr);
 
 // Same prep with an int4 KV cache (QsaKv::i4 of gqa_fa): randomized Hadamard rotation (1/sqrt(128)) * H_128 * diag(s)
 // on Q, K, and V, then per-64-dim asymmetric int4 [0..15] packed uint8 [pages][kv_heads][64][64] + packed (bf16 s, bf16 z)
@@ -82,30 +84,34 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
                 int ld_q = 0, int ld_k = 0, int ld_v = 0,
                 int slot_id = 0, int slot_pages = 0,
-                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
+                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
+                const int32_t *page_table = nullptr);
 void qk_prep_i4(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages,
                 const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
                 int ld_q = 0, int ld_k = 0, int ld_v = 0,
                 int slot_id = 0, int slot_pages = 0,
-                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr);
+                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
+                const int32_t *page_table = nullptr);
 
 // Compact accepted draft-tree KV rows from physical slots pos0 + path_d[r] into contiguous pos0 + r (r = 0..keep-1).
 // path_d must be strictly increasing (r <= path_d[r]), so sequential forward copy per kv_head is race-free.
 void kv_compact_bf16(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, int head_dim, int ring_pages,
-                     int64_t pos0, const int32_t *path_d, int keep, int slot_id = 0, int slot_pages = 0);
+                     int64_t pos0, const int32_t *path_d, int keep, int slot_id = 0, int slot_pages = 0,
+                     const int32_t *page_table = nullptr);
 void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale, float *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
-                   int slot_id = 0, int slot_pages = 0);
+                   int slot_id = 0, int slot_pages = 0, const int32_t *page_table = nullptr);
 void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *kscale, uint32_t *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
-                   int slot_id = 0, int slot_pages = 0);
+                   int slot_id = 0, int slot_pages = 0, const int32_t *page_table = nullptr);
 // kv_compact_i4 for every layer in one launch (tab: device-readable, one entry per layer).
 struct KvCompactLayer {
   uint8_t *k, *v;
   uint32_t *ks, *vs;
   int32_t ring_pages, slot_pages;
+  const int32_t *page_table = nullptr;
 };
 void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id);
 

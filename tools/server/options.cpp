@@ -21,7 +21,8 @@
 //   leave free. qwen35 / llama / flint: auto = the VRAM left after the warm-up minus --reserve, capped at
 //   slots x context. qwen38: N = a pool of N tokens for the slots and the drafter, allocated before the hot-expert
 //   placement (VRAM not held for idle contexts goes to hot experts); auto = min(slots, 4) contexts of at most the
-//   trained positions each, at least one --context. A full pool preempts the youngest request.
+//   trained positions each, at least one --context. A full pool preempts the youngest request. muse: auto = a fixed
+//   --context per slot (no pool); N = one pool of N tokens for the global layers (--tp 1 and --kv int8 only)
 // --kv int8|bf16|int8-v4|fp16|int4 [int8] (fp16 only for NemoChonk Preview; int4 for Muse) the KV cache's precision. int8-v4 (qwen38 and the dense 27B): K int8, V int4 with a
 //   bf16 scale per 32 dims; on qwen38 it frees VRAM per card for hot experts at a 524,288-token pool. A numerics
 //   change; llama / flint refuse it.

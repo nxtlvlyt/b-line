@@ -1252,6 +1252,22 @@ void kv_pages() {
     expect(ra != rb && std::adjacent_find(sb.begin(), sb.end()) == sb.end() && sb.back() < 20 && a.free_tokens() == b.free_tokens(),
            "kv pages: scramble hands out other (distinct, in-pool) pages, same counts");
   }
+  {  // CoW for a multi-page write [start, end): unsharing from the page of the write START
+     // (not end-1) must make every page the write touches private; pages below the start stay shared.
+    m::KvPages p(2, 8, 12, true);
+    expect(p.reserve(0, 64 * 6) && p.reserve(1, 64 * 6), "kv cow: both slots hold 6 pages");
+    expect(p.share(1, 0, 4), "kv cow: slot 1 shares slot 0's first 4 pages");
+    const int64_t start = 30, end = 200;  // write spans pages 0..3
+    const auto moved = p.unshare(1, static_cast<int>(start / m::KvPages::kPageTokens));
+    bool private_now = moved.size() == 4;
+    for (int i = 0; i < 4; ++i) private_now &= !p.page_shared(1, i) && !p.page_shared(0, i) && p.page(1, i) != p.page(0, i);
+    expect(private_now, "kv cow: unshare from the write start gives slot 1 private copies of all 4 pages the write touches");
+    // unsharing from end-1 instead leaves pages 0..2 shared
+    m::KvPages q(2, 8, 12, true);
+    expect(q.reserve(0, 64 * 6) && q.reserve(1, 64 * 6) && q.share(1, 0, 4), "kv cow: second setup");
+    (void)q.unshare(1, static_cast<int>((end - 1) / m::KvPages::kPageTokens));
+    expect(q.shared_pages(1) == 3 && q.page_shared(1, 3) == false, "kv cow: unshare from end-1 leaves pages 0..2 shared");
+  }
   {  // the lend limit
     m::KvPages p(2, 16, 32, true), sc(2, 16, 32, true, true);
     expect(p.limit() == 32 && p.free_below_limit() == 32 && !sc.set_limit(8), "kv lend limit: none by default; a scrambled pool takes none");
