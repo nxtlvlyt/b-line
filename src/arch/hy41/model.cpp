@@ -99,7 +99,7 @@ std::vector<uint16_t> read_lm_head_ref_rows_bf16(const model::Checkpoint &ck, in
 
 int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
-                               const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512,
+                               const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = kHy41DefaultPrefillChunk,
                                bool has_dfly = false, bool has_cpu_moe = true,
                                bool has_indexer = true, bool has_bulk_bcs = false) {
   // Single source of truth: compute exact CardScratch arena + persistent bytes from plan_hy41_scratch_arena!
@@ -753,9 +753,14 @@ struct Model::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     auto mc = model::ModelConfig::load(opt.model_dir);
     cfg = Config::parse(mc);
-    // SWA ring must hold sliding_window-1 prior tokens PLUS full prefill chunk simultaneously
-    // without wrap-around aliasing (k_mla_kv_prepare_and_store writes the full chunk before attend!).
-    swa_ring_cap = ((cfg.sliding_window + std::max(opt.batch, 16) + kSwaSafetySlots + 15) / 16) * 16;
+    // SWA ring must hold sliding_window-1 prior tokens PLUS one causal attention sub-tile (attn_mr)
+    // simultaneously without wrap-around aliasing (run_layer_attn writes & attends each sub-tile <= attn_mr
+    // before advancing to the next sub-tile; expands automatically if XEN_HY41_SCRATCH_ALIAS=0 or XEN_HY41_ATTN_TILE>1024).
+    use_scratch_alias = env_flag_on("XEN_HY41_SCRATCH_ALIAS", true);
+    const int mr_init = std::max({opt.batch, opt.slots, kMaxP2pRows});
+    attn_mr = resolve_hy41_scratch_tile(mr_init, use_scratch_alias, "XEN_HY41_ATTN_TILE", 1024);
+    dense_mr = attn_mr;
+    swa_ring_cap = compute_hy41_swa_ring_cap(cfg.sliding_window, attn_mr, kSwaSafetySlots);
     tp = static_cast<int>(opt.cards.size());
     if (tp < 1 || tp > 4) {
       throw std::invalid_argument("hy41: --tp must be 1, 2, 3, or 4 (got " + std::to_string(tp) + ")");
@@ -1166,11 +1171,9 @@ struct Model::Impl {
     use_graphs = opt.graphs && !is_l0_v1 && env_flag_on("XEN_HY41_GRAPHS", true) && (tp == 1 || use_p2p_ar);
 
     // Allocate per-card scratch (single phase-aliased arena + persistent buffers) & KV caches
+    // (use_scratch_alias, attn_mr, dense_mr, swa_ring_cap already resolved above from mr_init == mr)
     const int mr = std::max({opt.batch, opt.slots, kMaxP2pRows});
     logits_rows = std::min(mr, std::max({32, opt.slots * 8, kMaxP2pRows}));
-    use_scratch_alias = env_flag_on("XEN_HY41_SCRATCH_ALIAS", true);
-    attn_mr = resolve_hy41_scratch_tile(mr, use_scratch_alias, "XEN_HY41_ATTN_TILE", 1024);
-    dense_mr = attn_mr;
     use_sparse_indexer = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
     max_groups = std::max(1, (opt.max_ctx + 3) / 4);
     const size_t pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);

@@ -437,6 +437,40 @@ int main() {
     CHECK(parse_engram_backend_env("pread", &ex) == EngramBackend::pread && ex, "pread env -> explicit pread");
   }
 
+  // 9. Default Hy4.1 prefill chunk (2048) & attn-tile-sized SWA ring capacity
+  {
+    CHECK(resolve_hy41_prefill_chunk(0) == 2048, "default hy41 prefill chunk is 2048 (>= pf_stream_min_rows=1024)");
+    CHECK(resolve_hy41_prefill_chunk(-1) == 2048, "negative requested chunk falls back to 2048");
+    CHECK(resolve_hy41_prefill_chunk(512) == 512, "explicit 512 honored");
+    CHECK(resolve_hy41_prefill_chunk(1024) == 1024, "explicit 1024 honored");
+    CHECK(resolve_hy41_prefill_chunk(4096) == 4096, "explicit 4096 honored");
+    CHECK(resolve_hy41_prefill_chunk(8192) == 4096, "explicit >4096 clamped to 4096");
+
+    const int swa_512 = compute_hy41_swa_ring_cap(512, resolve_hy41_scratch_tile(512, true, nullptr, 1024), 32);
+    const int swa_2048_alias = compute_hy41_swa_ring_cap(512, resolve_hy41_scratch_tile(2048, true, nullptr, 1024), 32);
+    const int swa_4096_alias = compute_hy41_swa_ring_cap(512, resolve_hy41_scratch_tile(4096, true, nullptr, 1024), 32);
+    const int swa_2048_noalias = compute_hy41_swa_ring_cap(512, resolve_hy41_scratch_tile(2048, false, nullptr, 1024), 32);
+    CHECK(swa_512 == 1056, "mr=512 keeps exact swa_ring_cap=1056");
+    CHECK(swa_2048_alias == 1568, "mr=2048 with alias=on sizes swa_ring_cap off attn_tile=1024 -> 1568");
+    CHECK(swa_4096_alias == 1568, "mr=4096 with alias=on sizes swa_ring_cap off attn_tile=1024 -> 1568");
+    CHECK(swa_2048_noalias == 2592, "mr=2048 with alias=off expands swa_ring_cap to 2592 for zero aliasing");
+    CHECK((swa_2048_alias % 16) == 0 && swa_2048_alias >= 512 + 1024 + 32,
+          "swa_ring_cap is 16-aligned and >= sliding_window + attn_tile + safety");
+    // Verify exact VRAM saved at slots=8 vs full-batch SWA ring: 30 * 8 * (2592-1568) * 576 * 2 = 270 MiB
+    const size_t saved_2048_s8 = static_cast<size_t>(30 * 8) * static_cast<size_t>(swa_2048_noalias - swa_2048_alias) * 576u * 2u;
+    CHECK(saved_2048_s8 == size_t{270} * 1024u * 1024u, "attn-tile swa_ring_cap saves exact 270 MiB at batch=2048, slots=8");
+
+    CHECK(parse_hy41_bool_flag(nullptr, true) && parse_hy41_bool_flag("", true), "empty bool env uses default");
+    CHECK(parse_hy41_bool_flag("1", false) && parse_hy41_bool_flag("true", false) &&
+              parse_hy41_bool_flag("TRUE", false) && parse_hy41_bool_flag("on", false) &&
+              parse_hy41_bool_flag("ON", false) && parse_hy41_bool_flag("yes", false),
+          "truthy bool env values parse true");
+    CHECK(!parse_hy41_bool_flag("0", true) && !parse_hy41_bool_flag("false", true) &&
+              !parse_hy41_bool_flag("FALSE", true) && !parse_hy41_bool_flag("off", true) &&
+              !parse_hy41_bool_flag("OFF", true) && !parse_hy41_bool_flag("no", true),
+          "falsy bool env values parse false");
+  }
+
   std::printf("hy41_scratch_arena_host: %d passed, %d failed (%d configs verified)\n",
               g_pass, g_fail, configs_verified);
   return g_fail == 0 ? 0 : 1;

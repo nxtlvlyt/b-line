@@ -19,6 +19,32 @@ inline constexpr size_t hy41_align_up(size_t n, size_t align = kHy41ScratchAlign
   return (n + align - 1u) & ~(align - 1u);
 }
 
+constexpr int kHy41DefaultPrefillChunk = 2048;
+constexpr int kHy41MaxPrefillChunk = 4096;
+
+// Resolve Hy4.1 prefill chunk size (--prefill-chunk):
+// 0 = arch default (2048, crossing pf_stream_min_rows=1024 out-of-the-box so the
+// Async BCS PCIe Prefill Streamer activates automatically on 1x B70 / B50 / B580).
+inline int resolve_hy41_prefill_chunk(int requested_chunk) {
+  if (requested_chunk > 0) return std::min(requested_chunk, kHy41MaxPrefillChunk);
+  return kHy41DefaultPrefillChunk;
+}
+
+inline bool parse_hy41_bool_flag(const char *v, bool def_val = true) {
+  if (!v || !*v) return def_val;
+  if (v[0] == '0' && v[1] == '\0') return false;
+  if (v[0] == '1' && v[1] == '\0') return true;
+  if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+  if (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+  if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+  if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+  return std::atoi(v) != 0;
+}
+
+inline bool hy41_scratch_alias_enabled() {
+  return parse_hy41_bool_flag(std::getenv("XEN_HY41_SCRATCH_ALIAS"), true);
+}
+
 inline int resolve_hy41_scratch_tile(int mr, bool alias_enabled, const char *env_name = "XEN_HY41_ATTN_TILE",
                                      int default_tile = 1024) {
   if (mr <= 0) return 0;
@@ -34,6 +60,16 @@ inline int resolve_hy41_scratch_tile(int mr, bool alias_enabled, const char *env
   tile = std::clamp(tile, lo, mr);
   if (tile >= 4) tile &= ~3;  // keep 4-token DSA indexer group boundaries clean
   return std::max(1, std::min(tile, mr));
+}
+
+// SWA ring buffer capacity per slot: run_layer_attn processes rows in causal sub-tiles
+// of at most attn_tile_rows (<= 1024 with scratch aliasing), completing store + attend
+// for each sub-tile before advancing. Sizing off attn_tile_rows instead of full opt.batch
+// guarantees zero wrap-around aliasing while saving 270 MiB at batch=2048/slots=8
+// (810 MiB at batch=4096/slots=8) and shrinking prefix-cache snapshots.
+inline int compute_hy41_swa_ring_cap(int sliding_window, int attn_tile_rows, int safety_slots = 32) {
+  const int tile = std::max(attn_tile_rows, 16);
+  return ((sliding_window + tile + safety_slots + 15) / 16) * 16;
 }
 
 struct Hy41ScratchSpan {
