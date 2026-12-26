@@ -1,6 +1,7 @@
 // B-Line · Hy4.1-flash zero-VRAM HY41ENG1 Engram store (bit-exact FP8-E4M3 & INT8, RAM mmap + async NVMe pread).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -9,6 +10,20 @@
 namespace xenithium::arch::hy41 {
 
 enum class EngramBackend { mmap, pread };
+
+// Runtime telemetry for the pread 2-way set-associative decoded BF16 row cache
+// (allocated ONLY in EngramBackend::pread mode; 0 bytes / 0 overhead in mmap/mlock mode).
+struct EngramCacheStats {
+  uint64_t hits = 0;         // 2-way cache hits (avoided ::pread)
+  uint64_t misses = 0;       // 2-way cache misses (issued ::pread + populated cache)
+  uint64_t dedup_hits = 0;   // intra-batch duplicate hits (zero cache lock, zero ::pread)
+  uint64_t pread_calls = 0;  // actual ::pread syscalls issued via the cached path
+  size_t capacity_rows = 0;  // total cached BF16 row slots (2 * n_sets)
+  size_t bytes = 0;          // host RAM bytes allocated by the cache (0 in mmap or disabled)
+};
+
+// Parse XEN_HY41_ENGRAM_CACHE_MB (default 256 MiB across 4 layers; 0/off/false disables; clamped to [0, 65536]).
+size_t parse_engram_cache_mb_env(const char *env);
 
 // Bit-exact IEEE-like FP8 E4M3FN (PyTorch torch.float8_e4m3fn) byte -> float32 LUT (0.000000 max error).
 float fp8_e4m3fn_to_f32(uint8_t b);
@@ -24,7 +39,7 @@ void encode_engram_row_nf4_g32(const uint16_t in96_bf16[96], uint8_t out54[54]);
 
 class EngramLayerReader {
  public:
-  EngramLayerReader() = default;
+  EngramLayerReader();
   ~EngramLayerReader();
 
   EngramLayerReader(const EngramLayerReader &) = delete;
@@ -32,9 +47,13 @@ class EngramLayerReader {
   EngramLayerReader(EngramLayerReader &&other) noexcept;
   EngramLayerReader &operator=(EngramLayerReader &&other) noexcept;
 
+  static constexpr size_t kDefaultCacheBytesAuto = ~size_t{0};
+
+  // pread_cache_bytes is honored ONLY when backend == EngramBackend::pread (0 bytes allocated in mmap mode).
   void open(const std::string &bin_path, const std::string &lut_path, int layer_idx_expected,
             const std::vector<int64_t> &head_vocab_sizes, const std::vector<int64_t> &head_offsets,
-            const std::vector<int64_t> &hash_multipliers, int pad_id, EngramBackend backend);
+            const std::vector<int64_t> &hash_multipliers, int pad_id, EngramBackend backend,
+            size_t pread_cache_bytes = kDefaultCacheBytesAuto);
   void close();
 
   bool is_open() const { return fd_ >= 0; }
@@ -54,8 +73,15 @@ class EngramLayerReader {
   void lookup_rows_bf16(const int64_t *flat_indices, int n_indices, uint16_t *out_bf16) const;
   void lookup_row_range_bf16(const int64_t *flat_indices, int i0, int i1, uint16_t *out_bf16) const;
   bool is_mlocked() const { return mlocked_; }
+  bool has_pread_cache() const { return cache_ != nullptr; }
+  EngramCacheStats cache_stats() const;
+  void reset_cache_stats() const;
 
  private:
+  friend class EngramStore;
+  struct RowCache;
+  void fetch_one_pread_bf16(int64_t flat_idx, uint16_t *dst96) const;
+
   int fd_ = -1;
   void *mm_ = nullptr;
   size_t mm_len_ = 0;
@@ -72,6 +98,7 @@ class EngramLayerReader {
   std::vector<int64_t> head_vocab_sizes_;
   std::vector<int64_t> head_offsets_;
   std::vector<int64_t> hash_multipliers_;
+  std::unique_ptr<RowCache> cache_;
 };
 
 class EngramStore {
@@ -83,9 +110,13 @@ class EngramStore {
   EngramStore(EngramStore &&) noexcept;
   EngramStore &operator=(EngramStore &&) noexcept;
 
-  void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap);
+  static constexpr size_t kCacheMbFromEnv = ~size_t{0};
+
+  void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap,
+            size_t pread_cache_mb = kCacheMbFromEnv);
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
+  EngramCacheStats cache_stats() const;
   bool all_mlocked() const {
     if (layers_.empty()) return false;
     for (const auto &lr : layers_) {

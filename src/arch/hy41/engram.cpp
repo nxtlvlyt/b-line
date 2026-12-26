@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -32,6 +33,76 @@ namespace {
 
 constexpr size_t kHeaderSize = 64;
 constexpr char kMagic[8] = {'H', 'Y', '4', '1', 'E', 'N', 'G', '1'};
+constexpr size_t kDefaultEngramCacheMb = 256;
+constexpr size_t kMaxEngramCacheMb = 65536;
+constexpr uint64_t kEmptyRowTag = ~uint64_t{0};
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+inline size_t fastrange64(uint64_t h, size_t n) noexcept {
+  return static_cast<size_t>((static_cast<unsigned __int128>(h) * static_cast<unsigned __int128>(n)) >> 64);
+}
+
+// Intra-batch deduplication for pread batches: maps repeated flat_indices to their first position in [0, n)
+// so each unique row issues at most one cache probe / ::pread syscall per batch.
+struct DedupSlot {
+  uint64_t key = kEmptyRowTag;
+  int first_pos = -1;
+};
+
+struct DupPair {
+  int dst = 0;
+  int src = 0;
+};
+
+void dedup_batch_indices(const int64_t *flat_indices, int n, uint64_t n_rows,
+                         std::vector<int> &uniq_pos, std::vector<DupPair> &dup_pairs) {
+  uniq_pos.clear();
+  dup_pairs.clear();
+  if (n <= 0) return;
+  size_t cap = 16;
+  const size_t min_cap = static_cast<size_t>(n) * 2u;
+  while (cap < min_cap) cap <<= 1u;
+
+  std::array<DedupSlot, 256> stack_tab;
+  std::vector<DedupSlot> heap_tab;
+  DedupSlot *tab = nullptr;
+  if (cap <= stack_tab.size()) {
+    tab = stack_tab.data();
+  } else {
+    heap_tab.resize(cap);
+    tab = heap_tab.data();
+  }
+  const size_t mask = cap - 1u;
+  uniq_pos.reserve(static_cast<size_t>(n));
+
+  for (int i = 0; i < n; ++i) {
+    const int64_t r = flat_indices[i];
+    if (r < 0 || static_cast<uint64_t>(r) >= n_rows) {
+      throw std::out_of_range("hy41::EngramLayerReader: pread row index OOB");
+    }
+    const uint64_t key = static_cast<uint64_t>(r);
+    size_t pos = static_cast<size_t>(splitmix64(key)) & mask;
+    while (true) {
+      if (tab[pos].key == key) {
+        dup_pairs.push_back(DupPair{i, tab[pos].first_pos});
+        break;
+      }
+      if (tab[pos].key == kEmptyRowTag) {
+        tab[pos].key = key;
+        tab[pos].first_pos = i;
+        uniq_pos.push_back(i);
+        break;
+      }
+      pos = (pos + 1u) & mask;
+    }
+  }
+}
 
 class EngramWorkerPool {
  public:
@@ -341,6 +412,125 @@ void decode_engram_row_bf16(const uint8_t *row, uint32_t mode, uint16_t out96_bf
   }
 }
 
+size_t parse_engram_cache_mb_env(const char *env) {
+  if (!env) return kDefaultEngramCacheMb;
+  std::string s(env);
+  size_t b = 0, e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  s = s.substr(b, e - b);
+  if (s.empty()) return kDefaultEngramCacheMb;
+  std::string lo = s;
+  for (char &ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (lo == "0" || lo == "off" || lo == "false" || lo == "no") return 0;
+  char *end = nullptr;
+  const unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0' || s[0] == '-') return kDefaultEngramCacheMb;
+  return static_cast<size_t>(std::min<unsigned long long>(val, static_cast<unsigned long long>(kMaxEngramCacheMb)));
+}
+
+// 2-way set-associative decoded BF16 [96] row cache for EngramBackend::pread.
+// Indexed by SplitMix64 + Lemire fastrange64, protected by 256 cache-line-aligned striped mutexes.
+// Callers NEVER hold a stripe mutex across ::pread(), preserving full concurrent NVMe queue depth.
+struct EngramLayerReader::RowCache {
+  static constexpr size_t kNumStripes = 256;
+
+  struct CacheSet {
+    uint64_t tags[2] = {kEmptyRowTag, kEmptyRowTag};
+    uint16_t rows[2][96];
+    uint8_t lru = 0;  // victim way (0 or 1)
+  };
+
+  struct alignas(64) StripeLock {
+    std::mutex mu;
+  };
+
+  explicit RowCache(size_t budget_bytes) {
+    const size_t n = budget_bytes / sizeof(CacheSet);
+    if (n > 0) {
+      sets_.resize(n);
+      n_sets_ = n;
+    }
+  }
+
+  bool active() const noexcept { return n_sets_ > 0; }
+  size_t capacity_rows() const noexcept { return n_sets_ * 2u; }
+  size_t bytes() const noexcept { return n_sets_ * sizeof(CacheSet); }
+
+  bool try_get(uint64_t row_idx, uint16_t out96[96]) {
+    if (n_sets_ == 0) return false;
+    const size_t sidx = fastrange64(splitmix64(row_idx), n_sets_);
+    std::lock_guard<std::mutex> lk(stripes_[sidx & (kNumStripes - 1u)].mu);
+    CacheSet &set = sets_[sidx];
+    if (set.tags[0] == row_idx) {
+      std::memcpy(out96, set.rows[0], 96u * sizeof(uint16_t));
+      set.lru = 1u;
+      hits_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    if (set.tags[1] == row_idx) {
+      std::memcpy(out96, set.rows[1], 96u * sizeof(uint16_t));
+      set.lru = 0u;
+      hits_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  }
+
+  void record_miss_and_put(uint64_t row_idx, const uint16_t in96[96]) {
+    misses_.fetch_add(1, std::memory_order_relaxed);
+    pread_calls_.fetch_add(1, std::memory_order_relaxed);
+    if (n_sets_ == 0) return;
+    const size_t sidx = fastrange64(splitmix64(row_idx), n_sets_);
+    std::lock_guard<std::mutex> lk(stripes_[sidx & (kNumStripes - 1u)].mu);
+    CacheSet &set = sets_[sidx];
+    if (set.tags[0] == row_idx) {
+      set.lru = 1u;
+      return;
+    }
+    if (set.tags[1] == row_idx) {
+      set.lru = 0u;
+      return;
+    }
+    const uint8_t v = set.lru & 1u;
+    set.tags[v] = row_idx;
+    std::memcpy(set.rows[v], in96, 96u * sizeof(uint16_t));
+    set.lru = static_cast<uint8_t>(1u - v);
+  }
+
+  void add_dedup_hits(uint64_t n) noexcept {
+    dedup_hits_.fetch_add(n, std::memory_order_relaxed);
+  }
+
+  EngramCacheStats stats() const noexcept {
+    EngramCacheStats st;
+    st.hits = hits_.load(std::memory_order_relaxed);
+    st.misses = misses_.load(std::memory_order_relaxed);
+    st.dedup_hits = dedup_hits_.load(std::memory_order_relaxed);
+    st.pread_calls = pread_calls_.load(std::memory_order_relaxed);
+    st.capacity_rows = capacity_rows();
+    st.bytes = bytes();
+    return st;
+  }
+
+  void reset_stats() noexcept {
+    hits_.store(0, std::memory_order_relaxed);
+    misses_.store(0, std::memory_order_relaxed);
+    dedup_hits_.store(0, std::memory_order_relaxed);
+    pread_calls_.store(0, std::memory_order_relaxed);
+  }
+
+ private:
+  std::vector<CacheSet> sets_;
+  size_t n_sets_ = 0;
+  std::array<StripeLock, kNumStripes> stripes_;
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> dedup_hits_{0};
+  std::atomic<uint64_t> pread_calls_{0};
+};
+
+EngramLayerReader::EngramLayerReader() = default;
 EngramLayerReader::~EngramLayerReader() { close(); }
 
 EngramLayerReader::EngramLayerReader(EngramLayerReader &&o) noexcept
@@ -358,7 +548,8 @@ EngramLayerReader::EngramLayerReader(EngramLayerReader &&o) noexcept
       lut_(std::move(o.lut_)),
       head_vocab_sizes_(std::move(o.head_vocab_sizes_)),
       head_offsets_(std::move(o.head_offsets_)),
-      hash_multipliers_(std::move(o.hash_multipliers_)) {
+      hash_multipliers_(std::move(o.hash_multipliers_)),
+      cache_(std::move(o.cache_)) {
   o.fd_ = -1;
   o.mm_ = nullptr;
   o.mm_len_ = 0;
@@ -383,6 +574,7 @@ EngramLayerReader &EngramLayerReader::operator=(EngramLayerReader &&o) noexcept 
     head_vocab_sizes_ = std::move(o.head_vocab_sizes_);
     head_offsets_ = std::move(o.head_offsets_);
     hash_multipliers_ = std::move(o.hash_multipliers_);
+    cache_ = std::move(o.cache_);
     o.fd_ = -1;
     o.mm_ = nullptr;
     o.mm_len_ = 0;
@@ -392,6 +584,7 @@ EngramLayerReader &EngramLayerReader::operator=(EngramLayerReader &&o) noexcept 
 }
 
 void EngramLayerReader::close() {
+  cache_.reset();
   if (mm_ != nullptr && mm_ != MAP_FAILED) {
     if (mlocked_) ::munlock(mm_, mm_len_);
     ::munmap(mm_, mm_len_);
@@ -407,7 +600,8 @@ void EngramLayerReader::close() {
 
 void EngramLayerReader::open(const std::string &bin_path, const std::string &lut_path, int layer_idx_expected,
                              const std::vector<int64_t> &head_vocab_sizes, const std::vector<int64_t> &head_offsets,
-                             const std::vector<int64_t> &hash_multipliers, int pad_id, EngramBackend backend) {
+                             const std::vector<int64_t> &hash_multipliers, int pad_id, EngramBackend backend,
+                             size_t pread_cache_bytes) {
   close();
   if (head_vocab_sizes.size() != 16 || head_offsets.size() != 16 || hash_multipliers.size() != 3) {
     throw std::invalid_argument("hy41::EngramLayerReader: expected 16 heads and 3 hash multipliers");
@@ -487,6 +681,16 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
       mm_ = m;
       mm_len_ = static_cast<size_t>(expected_sz);
       mlocked_ = maybe_mlock_engram_region(m, mm_len_, bin_path);
+    } else {
+      size_t budget = pread_cache_bytes;
+      if (budget == kDefaultCacheBytesAuto) {
+        const size_t total_mb = parse_engram_cache_mb_env(std::getenv("XEN_HY41_ENGRAM_CACHE_MB"));
+        budget = (total_mb * 1024ull * 1024ull) / 4ull;
+      }
+      if (budget >= sizeof(RowCache::CacheSet)) {
+        auto rc = std::make_unique<RowCache>(budget);
+        if (rc->active()) cache_ = std::move(rc);
+      }
     }
 
     layer_idx_ = static_cast<int>(lid);
@@ -544,22 +748,72 @@ void EngramLayerReader::lookup_row_range_bf16(const int64_t *flat_indices, int i
     }
     return;
   }
-  uint8_t row[100];
   for (int i = i0; i < i1; ++i) {
-    const int64_t r = flat_indices[i];
-    if (r < 0 || static_cast<uint64_t>(r) >= n_rows_) {
-      throw std::out_of_range("hy41::EngramLayerReader: pread row index OOB");
-    }
-    const off_t off = static_cast<off_t>(kHeaderSize + static_cast<uint64_t>(r) * static_cast<uint64_t>(rb));
-    const ssize_t got = ::pread(fd_, row, rb, off);
-    if (got != static_cast<ssize_t>(rb)) throw std::runtime_error("hy41::EngramLayerReader: short pread");
-    decode_engram_row_bf16(row, mode_, out_bf16 + static_cast<size_t>(i) * 96u);
+    fetch_one_pread_bf16(flat_indices[i], out_bf16 + static_cast<size_t>(i) * 96u);
   }
+}
+
+void EngramLayerReader::fetch_one_pread_bf16(int64_t r, uint16_t *dst96) const {
+  if (r < 0 || static_cast<uint64_t>(r) >= n_rows_) {
+    throw std::out_of_range("hy41::EngramLayerReader: pread row index OOB");
+  }
+  const uint64_t ur = static_cast<uint64_t>(r);
+  if (cache_ != nullptr && cache_->try_get(ur, dst96)) {
+    return;
+  }
+  uint8_t row[100];
+  const size_t rb = static_cast<size_t>(row_bytes_);
+  const off_t off = static_cast<off_t>(kHeaderSize + ur * static_cast<uint64_t>(rb));
+  const ssize_t got = ::pread(fd_, row, rb, off);
+  if (got != static_cast<ssize_t>(rb)) throw std::runtime_error("hy41::EngramLayerReader: short pread");
+  decode_engram_row_bf16(row, mode_, dst96);
+  if (cache_ != nullptr) {
+    cache_->record_miss_and_put(ur, dst96);
+  }
+}
+
+EngramCacheStats EngramLayerReader::cache_stats() const {
+  return cache_ ? cache_->stats() : EngramCacheStats{};
+}
+
+void EngramLayerReader::reset_cache_stats() const {
+  if (cache_) cache_->reset_stats();
 }
 
 void EngramLayerReader::lookup_rows_bf16(const int64_t *flat_indices, int n_indices, uint16_t *out_bf16) const {
   if (n_indices <= 0) return;
   const bool is_mmap = (backend_ == EngramBackend::mmap && mm_ != nullptr);
+  if (!is_mmap && cache_ != nullptr && n_indices > 1) {
+    std::vector<int> uniq_pos;
+    std::vector<DupPair> dup_pairs;
+    dedup_batch_indices(flat_indices, n_indices, n_rows_, uniq_pos, dup_pairs);
+    if (!dup_pairs.empty()) {
+      cache_->add_dedup_hits(static_cast<uint64_t>(dup_pairs.size()));
+    }
+    const int n_uniq = static_cast<int>(uniq_pos.size());
+    if (n_uniq < 4) {
+      for (int u = 0; u < n_uniq; ++u) {
+        const int pos = uniq_pos[static_cast<size_t>(u)];
+        fetch_one_pread_bf16(flat_indices[pos], out_bf16 + static_cast<size_t>(pos) * 96u);
+      }
+    } else {
+      auto &pool = shared_engram_pool();
+      const int n_chunks = std::max(1, std::min(pool.size() + 1, n_uniq));
+      pool.run_parallel(n_chunks, [&](int t) {
+        const int u0 = (n_uniq * t) / n_chunks;
+        const int u1 = (n_uniq * (t + 1)) / n_chunks;
+        for (int u = u0; u < u1; ++u) {
+          const int pos = uniq_pos[static_cast<size_t>(u)];
+          fetch_one_pread_bf16(flat_indices[pos], out_bf16 + static_cast<size_t>(pos) * 96u);
+        }
+      });
+    }
+    for (const DupPair &dp : dup_pairs) {
+      std::memcpy(out_bf16 + static_cast<size_t>(dp.dst) * 96u,
+                  out_bf16 + static_cast<size_t>(dp.src) * 96u, 96u * sizeof(uint16_t));
+    }
+    return;
+  }
   const int par_thresh = is_mmap ? 32 : 4;
   if (n_indices < par_thresh) {
     lookup_row_range_bf16(flat_indices, 0, n_indices, out_bf16);
@@ -575,7 +829,7 @@ void EngramLayerReader::lookup_rows_bf16(const int64_t *flat_indices, int n_indi
   });
 }
 
-void EngramStore::open(const std::string &engram_dir, EngramBackend backend) {
+void EngramStore::open(const std::string &engram_dir, EngramBackend backend, size_t pread_cache_mb) {
   wait_async();
   namespace fs = std::filesystem;
   const fs::path meta_p = fs::path(engram_dir) / "engram_meta.json";
@@ -592,6 +846,14 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend) {
                          : 120002;
   const json::Value *layers_obj = root.get_object("layers");
   if (!layers_obj) throw std::runtime_error("hy41::EngramStore: missing 'layers' in engram_meta.json");
+
+  size_t per_layer_cache_bytes = 0;
+  if (backend == EngramBackend::pread) {
+    const size_t total_mb = (pread_cache_mb != kCacheMbFromEnv)
+                                ? std::min<size_t>(pread_cache_mb, kMaxEngramCacheMb)
+                                : parse_engram_cache_mb_env(std::getenv("XEN_HY41_ENGRAM_CACHE_MB"));
+    per_layer_cache_bytes = (total_mb * 1024ull * 1024ull) / 4ull;
+  }
 
   static constexpr int kLayerIds[4] = {1, 11, 21, 31};
   layers_.clear();
@@ -619,10 +881,33 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend) {
     layers_[static_cast<size_t>(slot)].open(
         (fs::path(engram_dir) / *fn).string(),
         (fs::path(engram_dir) / *lfn).string(),
-        kLayerIds[slot], hvs, offs, mults, pad_id, backend);
+        kLayerIds[slot], hvs, offs, mults, pad_id, backend, per_layer_cache_bytes);
   }
   dir_ = engram_dir;
   backend_ = backend;
+  if (backend == EngramBackend::pread) {
+    const EngramCacheStats st = cache_stats();
+    if (st.capacity_rows > 0) {
+      std::fprintf(stderr, "hy41: Engram pread RowCache: %.1f MiB (%zu rows across 4 layers, 2-way SplitMix64, 0 B VRAM)\n",
+                   static_cast<double>(st.bytes) / (1024.0 * 1024.0), st.capacity_rows);
+    } else {
+      std::fprintf(stderr, "hy41: Engram pread RowCache: disabled (XEN_HY41_ENGRAM_CACHE_MB=0)\n");
+    }
+  }
+}
+
+EngramCacheStats EngramStore::cache_stats() const {
+  EngramCacheStats sum;
+  for (const auto &lr : layers_) {
+    const EngramCacheStats s = lr.cache_stats();
+    sum.hits += s.hits;
+    sum.misses += s.misses;
+    sum.dedup_hits += s.dedup_hits;
+    sum.pread_calls += s.pread_calls;
+    sum.capacity_rows += s.capacity_rows;
+    sum.bytes += s.bytes;
+  }
+  return sum;
 }
 
 struct EngramStore::AsyncState {
@@ -745,6 +1030,65 @@ void EngramStore::lookup_slots_bf16(int slot_begin, int slot_end, int rows, cons
   }
   const int total = n_slots * per_slot;
   const bool is_mmap = (backend_ == EngramBackend::mmap);
+  if (!is_mmap) {
+    bool any_cache = false;
+    for (int s = 0; s < n_slots; ++s) {
+      if (layers_[static_cast<size_t>(slot_begin + s)].has_pread_cache()) {
+        any_cache = true;
+        break;
+      }
+    }
+    if (any_cache) {
+      struct UniqWork {
+        int s = 0;
+        int local_pos = 0;
+        int64_t flat_idx = 0;
+      };
+      std::vector<UniqWork> uniq_work;
+      uniq_work.reserve(static_cast<size_t>(total));
+      std::array<std::vector<DupPair>, 4> slot_dups;
+      std::vector<int> uniq_pos;
+      for (int s = 0; s < n_slots; ++s) {
+        const auto &lr = layers_[static_cast<size_t>(slot_begin + s)];
+        const int64_t *s_flat = all_flat.data() + static_cast<size_t>(s) * static_cast<size_t>(per_slot);
+        dedup_batch_indices(s_flat, per_slot, lr.n_rows(), uniq_pos, slot_dups[static_cast<size_t>(s)]);
+        if (!slot_dups[static_cast<size_t>(s)].empty() && lr.cache_ != nullptr) {
+          lr.cache_->add_dedup_hits(static_cast<uint64_t>(slot_dups[static_cast<size_t>(s)].size()));
+        }
+        for (int pos : uniq_pos) {
+          uniq_work.push_back(UniqWork{s, pos, s_flat[pos]});
+        }
+      }
+      const int n_uniq = static_cast<int>(uniq_work.size());
+      if (n_uniq < 4) {
+        for (int u = 0; u < n_uniq; ++u) {
+          const UniqWork &w = uniq_work[static_cast<size_t>(u)];
+          layers_[static_cast<size_t>(slot_begin + w.s)].fetch_one_pread_bf16(
+              w.flat_idx, out_ptrs[slot_begin + w.s] + static_cast<size_t>(w.local_pos) * 96u);
+        }
+      } else {
+        auto &pool = shared_engram_pool();
+        const int n_chunks = std::max(1, std::min(pool.size() + 1, n_uniq));
+        pool.run_parallel(n_chunks, [&](int t) {
+          const int u0 = (n_uniq * t) / n_chunks;
+          const int u1 = (n_uniq * (t + 1)) / n_chunks;
+          for (int u = u0; u < u1; ++u) {
+            const UniqWork &w = uniq_work[static_cast<size_t>(u)];
+            layers_[static_cast<size_t>(slot_begin + w.s)].fetch_one_pread_bf16(
+                w.flat_idx, out_ptrs[slot_begin + w.s] + static_cast<size_t>(w.local_pos) * 96u);
+          }
+        });
+      }
+      for (int s = 0; s < n_slots; ++s) {
+        uint16_t *dst_base = out_ptrs[slot_begin + s];
+        for (const DupPair &dp : slot_dups[static_cast<size_t>(s)]) {
+          std::memcpy(dst_base + static_cast<size_t>(dp.dst) * 96u,
+                      dst_base + static_cast<size_t>(dp.src) * 96u, 96u * sizeof(uint16_t));
+        }
+      }
+      return;
+    }
+  }
   bool slots_mlocked = is_mmap;
   for (int s = 0; s < n_slots && slots_mlocked; ++s) {
     if (!layers_[static_cast<size_t>(slot_begin + s)].is_mlocked()) slots_mlocked = false;

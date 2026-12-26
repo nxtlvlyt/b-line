@@ -7,7 +7,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <array>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/arch/hy41/arch.hpp"
@@ -514,10 +517,222 @@ static void test_engram_nf4_g32() {
   fs::remove_all(tmpdir, ec);
 }
 
+void test_engram_pread_row_cache() {
+  // 1. Env parser checks
+  CHECK(parse_engram_cache_mb_env(nullptr) == 256u, "cache_mb env nullptr -> 256");
+  CHECK(parse_engram_cache_mb_env("") == 256u && parse_engram_cache_mb_env("   ") == 256u, "cache_mb env empty/ws -> 256");
+  CHECK(parse_engram_cache_mb_env("0") == 0u && parse_engram_cache_mb_env("off") == 0u &&
+            parse_engram_cache_mb_env("FALSE") == 0u && parse_engram_cache_mb_env("no") == 0u,
+        "cache_mb env off words -> 0");
+  CHECK(parse_engram_cache_mb_env("512") == 512u && parse_engram_cache_mb_env(" 128 ") == 128u,
+        "cache_mb env numeric parsing");
+  CHECK(parse_engram_cache_mb_env("999999") == 65536u, "cache_mb env clamps at 65536");
+  CHECK(parse_engram_cache_mb_env("-5") == 256u && parse_engram_cache_mb_env("abc") == 256u,
+        "cache_mb env invalid falls back to 256");
+
+  namespace fs = std::filesystem;
+  const fs::path tmpdir = fs::temp_directory_path() / ("hy41_engram_cache_test_" + std::to_string(::getpid()));
+  fs::create_directories(tmpdir);
+
+  constexpr int N = 2048;
+  std::mt19937 rng(0xC0FFEE41u);
+  std::uniform_int_distribution<int> bdist(0, 255);
+  std::uniform_real_distribution<float> sdist(0.01f, 0.5f);
+
+  // Create a 4-layer EngramStore directory with FP8 (mode=1) tables so we test both layer & store paths
+  const int layer_ids[4] = {1, 11, 21, 31};
+  std::vector<int32_t> lut(256);
+  for (int i = 0; i < 256; ++i) lut[static_cast<size_t>(i)] = (i * 17 + 3) & 255;
+
+  for (int s = 0; s < 4; ++s) {
+    const std::string bin_p = (tmpdir / ("engram_L" + std::to_string(layer_ids[s]) + ".bin")).string();
+    const std::string lut_p = (tmpdir / ("lookup_table_L" + std::to_string(layer_ids[s]) + ".bin")).string();
+    std::ofstream bf(bin_p, std::ios::binary);
+    uint8_t hdr[64] = {};
+    std::memcpy(hdr, "HY41ENG1", 8);
+    auto put32 = [&](int off, uint32_t v) { std::memcpy(hdr + off, &v, 4); };
+    auto put64 = [&](int off, uint64_t v) { std::memcpy(hdr + off, &v, 8); };
+    put32(8, 1u);
+    put32(12, 1u);  // FP8
+    put32(16, static_cast<uint32_t>(layer_ids[s]));
+    put64(20, static_cast<uint64_t>(N));
+    put32(28, 96u);
+    put32(32, 100u);
+    bf.write(reinterpret_cast<const char *>(hdr), 64);
+    std::vector<uint8_t> raw(static_cast<size_t>(N) * 100u);
+    for (int r = 0; r < N; ++r) {
+      uint8_t *p = raw.data() + static_cast<size_t>(r) * 100u;
+      for (int j = 0; j < 96; ++j) p[j] = static_cast<uint8_t>(bdist(rng) & 0x7Eu);
+      const float sc = sdist(rng);
+      std::memcpy(p + 96, &sc, 4);
+    }
+    bf.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    std::ofstream lf(lut_p, std::ios::binary);
+    lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+  }
+  {
+    std::ofstream mf(tmpdir / "engram_meta.json");
+    mf << "{\n  \"engram_pad_id\": 0,\n  \"layers\": {\n";
+    for (int s = 0; s < 4; ++s) {
+      mf << "    \"" << layer_ids[s] << "\": {\n"
+         << "      \"file\": \"engram_L" << layer_ids[s] << ".bin\",\n"
+         << "      \"lookup_table_file\": \"lookup_table_L" << layer_ids[s] << ".bin\",\n"
+         << "      \"head_vocab_sizes\": [128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128],\n"
+         << "      \"head_offsets\": [0,128,256,384,512,640,768,896,1024,1152,1280,1408,1536,1664,1792,1920],\n"
+         << "      \"hash_multipliers\": [3, 5, 7]\n"
+         << "    }" << (s < 3 ? "," : "") << "\n";
+    }
+    mf << "  }\n}\n";
+  }
+
+  // 2. Zero-allocation guarantee in mmap mode & disabled pread mode
+  EngramStore st_mmap, st_pread_off, st_pread_on;
+  st_mmap.open(tmpdir.string(), EngramBackend::mmap);
+  st_pread_off.open(tmpdir.string(), EngramBackend::pread, /*pread_cache_mb=*/0);
+  st_pread_on.open(tmpdir.string(), EngramBackend::pread, /*pread_cache_mb=*/4);  // 1 MiB / layer (~5000 rows/layer)
+  CHECK(st_mmap.cache_stats().bytes == 0u && st_mmap.cache_stats().capacity_rows == 0u,
+        "mmap mode allocates 0 EngramRowCache bytes");
+  CHECK(st_pread_off.cache_stats().bytes == 0u && st_pread_off.cache_stats().capacity_rows == 0u,
+        "pread cache=0 allocates 0 EngramRowCache bytes");
+  CHECK(st_pread_on.cache_stats().bytes > 0u && st_pread_on.cache_stats().capacity_rows >= 4u * 4096u,
+        "pread cache=4 MiB allocates >= 4*4096 rows across 4 layers");
+
+  // 3. Bit-exactness (cache ON == cache OFF == mmap) + intra-batch dedup + warm cache hit rate across all 4 slots
+  constexpr int kRows = 64;
+  std::vector<int32_t> t0(kRows), t1(kRows), t2(kRows);
+  // Zipf-like repeated token triples so both intra-batch dedup and cross-step cache hits trigger heavily
+  for (int r = 0; r < kRows; ++r) {
+    const int hot = (r % 8 == 0) ? (r / 8) : (r % 6);
+    t0[static_cast<size_t>(r)] = (hot * 3 + 1) & 255;
+    t1[static_cast<size_t>(r)] = (hot * 5 + 2) & 255;
+    t2[static_cast<size_t>(r)] = (hot * 7 + 4) & 255;
+  }
+  std::array<std::vector<uint16_t>, 4> out_m, out_off, out_on1, out_on2, out_async;
+  uint16_t *pm[4], *poff[4], *pon1[4], *pon2[4], *pasync[4];
+  for (int s = 0; s < 4; ++s) {
+    const size_t n = static_cast<size_t>(kRows) * 16u * 96u;
+    out_m[static_cast<size_t>(s)].resize(n);
+    out_off[static_cast<size_t>(s)].resize(n);
+    out_on1[static_cast<size_t>(s)].resize(n);
+    out_on2[static_cast<size_t>(s)].resize(n);
+    out_async[static_cast<size_t>(s)].resize(n);
+    pm[s] = out_m[static_cast<size_t>(s)].data();
+    poff[s] = out_off[static_cast<size_t>(s)].data();
+    pon1[s] = out_on1[static_cast<size_t>(s)].data();
+    pon2[s] = out_on2[static_cast<size_t>(s)].data();
+    pasync[s] = out_async[static_cast<size_t>(s)].data();
+  }
+  st_mmap.lookup_slots_bf16(0, 4, kRows, t0.data(), t1.data(), t2.data(), pm);
+  st_pread_off.lookup_slots_bf16(0, 4, kRows, t0.data(), t1.data(), t2.data(), poff);
+  st_pread_on.lookup_slots_bf16(0, 4, kRows, t0.data(), t1.data(), t2.data(), pon1);
+  const EngramCacheStats st1 = st_pread_on.cache_stats();
+  // Second pass with identical working set: must hit 100% in dedup + 2-way cache (0 new ::pread calls!)
+  st_pread_on.lookup_slots_bf16(0, 4, kRows, t0.data(), t1.data(), t2.data(), pon2);
+  const EngramCacheStats st2 = st_pread_on.cache_stats();
+  // Async prefetch path parity check
+  st_pread_on.start_async_slots(0, 4, kRows, t0.data(), t1.data(), t2.data(), pasync);
+  st_pread_on.wait_async();
+
+  for (int s = 0; s < 4; ++s) {
+    CHECK(out_on1[static_cast<size_t>(s)] == out_off[static_cast<size_t>(s)],
+          "pread RowCache cold pass bit-exact vs uncached pread");
+    CHECK(out_on2[static_cast<size_t>(s)] == out_off[static_cast<size_t>(s)],
+          "pread RowCache warm pass bit-exact vs uncached pread");
+    CHECK(out_async[static_cast<size_t>(s)] == out_m[static_cast<size_t>(s)],
+          "pread RowCache async slots bit-exact vs mmap");
+  }
+  CHECK(st1.dedup_hits > 0u && st1.pread_calls > 0u && st1.pread_calls < static_cast<uint64_t>(4 * kRows * 16),
+        "cold pass intra-batch dedup cuts ::pread calls strictly below total indices");
+  CHECK(st2.pread_calls == st1.pread_calls && st2.hits > st1.hits,
+        "warm pass achieves 100% cache+dedup hit rate with 0 new ::pread calls");
+
+  // 4. Tiny-cache eviction + 8-thread concurrent hammering (stripe mutex + race-free eviction stress)
+  const std::string bin0 = (tmpdir / "engram_L1.bin").string();
+  const std::string lut0 = (tmpdir / "lookup_table_L1.bin").string();
+  std::vector<int64_t> hvs(16, N / 16), offs(16), mults = {3, 5, 7};
+  for (int h = 0; h < 16; ++h) offs[static_cast<size_t>(h)] = static_cast<int64_t>(h) * (N / 16);
+
+  EngramLayerReader ref_uncached, tiny_cached;
+  ref_uncached.open(bin0, lut0, 1, hvs, offs, mults, 0, EngramBackend::pread, /*pread_cache_bytes=*/0);
+  tiny_cached.open(bin0, lut0, 1, hvs, offs, mults, 0, EngramBackend::pread, /*pread_cache_bytes=*/16u * 1024u);
+  CHECK(tiny_cached.cache_stats().capacity_rows > 0u && tiny_cached.cache_stats().capacity_rows < 128u,
+        "tiny cache forces heavy 2-way evictions across 2048 rows");
+
+  std::vector<int64_t> all_idx(N);
+  for (int i = 0; i < N; ++i) all_idx[static_cast<size_t>(i)] = i;
+  std::vector<uint16_t> ref_all(static_cast<size_t>(N) * 96u);
+  ref_uncached.lookup_rows_bf16(all_idx.data(), N, ref_all.data());
+
+  // 4a. Eviction sweep via lookup_rows_bf16 with duplicates
+  std::vector<int64_t> mix_idx;
+  mix_idx.reserve(static_cast<size_t>(N) * 2u);
+  for (int i = 0; i < N; ++i) {
+    mix_idx.push_back(i);
+    mix_idx.push_back(i % 64);  // hot repeating keys mixed with streaming eviction keys
+  }
+  std::vector<uint16_t> mix_out(mix_idx.size() * 96u);
+  tiny_cached.lookup_rows_bf16(mix_idx.data(), static_cast<int>(mix_idx.size()), mix_out.data());
+  bool mix_exact = true;
+  for (size_t i = 0; i < mix_idx.size(); ++i) {
+    const int64_t r = mix_idx[i];
+    if (std::memcmp(mix_out.data() + i * 96u, ref_all.data() + static_cast<size_t>(r) * 96u, 96u * 2u) != 0) {
+      mix_exact = false;
+      break;
+    }
+  }
+  CHECK(mix_exact, "tiny 2-way cache under heavy eviction + dedup matches uncached pread bit-exact");
+
+  // 4b. 8 concurrent threads hammering lookup_row_range_bf16 directly on the SAME reader
+  std::atomic<int> race_mismatches{0};
+  std::vector<std::thread> threads;
+  constexpr int kThreads = 8;
+  constexpr int kRounds = 128;
+  constexpr int kBatch = 32;
+  for (int tid = 0; tid < kThreads; ++tid) {
+    threads.emplace_back([&, tid]() {
+      std::mt19937 trng(0x13579Bu + static_cast<uint32_t>(tid) * 997u);
+      std::vector<int64_t> q(kBatch);
+      std::vector<uint16_t> out(static_cast<size_t>(kBatch) * 96u);
+      for (int rd = 0; rd < kRounds; ++rd) {
+        for (int j = 0; j < kBatch; ++j) {
+          // 70% hot working set [0..47], 30% cold eviction [0..2047]
+          q[static_cast<size_t>(j)] = (trng() % 10u < 7u) ? static_cast<int64_t>(trng() % 48u)
+                                                          : static_cast<int64_t>(trng() % static_cast<uint32_t>(N));
+        }
+        tiny_cached.lookup_row_range_bf16(q.data(), 0, kBatch, out.data());
+        for (int j = 0; j < kBatch; ++j) {
+          const int64_t r = q[static_cast<size_t>(j)];
+          if (std::memcmp(out.data() + static_cast<size_t>(j) * 96u,
+                          ref_all.data() + static_cast<size_t>(r) * 96u, 96u * 2u) != 0) {
+            race_mismatches.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+        }
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+  const EngramCacheStats tstats = tiny_cached.cache_stats();
+  CHECK(race_mismatches.load() == 0, "8-thread concurrent pread RowCache stress: 0 torn/corrupt rows");
+  CHECK(tstats.hits > 0u && tstats.misses > 0u, "8-thread stress exercised both hits and evicting misses");
+  const double hit_pct = 100.0 * static_cast<double>(tstats.hits) /
+                         static_cast<double>(std::max<uint64_t>(1u, tstats.hits + tstats.misses));
+  std::printf("[PASS] Engram pread RowCache: mmap=0B, cache=0->0B, warm_pread_delta=0, 8T_stress_mismatches=0, tiny_cache_hit=%.1f%% (hits=%llu misses=%llu dedup=%llu)\n",
+              hit_pct, static_cast<unsigned long long>(tstats.hits),
+              static_cast<unsigned long long>(tstats.misses),
+              static_cast<unsigned long long>(tstats.dedup_hits));
+
+  ref_uncached.close();
+  tiny_cached.close();
+  std::error_code ec;
+  fs::remove_all(tmpdir, ec);
+}
+
 int main() {
   test_config_and_sharding();
   test_engram_fp8_and_store();
   test_engram_nf4_g32();
+  test_engram_pread_row_cache();
   test_quant_and_ihc_ops();
   test_dense_quant_and_banding();
   if (g_fail == 0) {

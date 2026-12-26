@@ -114,7 +114,7 @@ XEN_HY41_ENGRAM_BACKEND=pread build/bline-server \
 ## Engram Storage Backends (`0.000 GiB` VRAM)
 
 - **Host RAM `mmap` (default, `0.71 ms/step` async prefetch + `MADV_NOHUGEPAGE`):** Recommended when host RAM has `>= 64 GiB` headroom above the base RAM floor.
-- **Direct NVMe `pread` (`XEN_HY41_ENGRAM_BACKEND=pread`):** Zero host-RAM footprint for the `61.47 GiB` Engram tables (`16 GiB` host RAM is sufficient for all `2×/3×/4×` pure-VRAM packs, and **`64 GB` host RAM** runs `1× Arc Pro B70 / B65` Hybrid comfortably!).
+- **Direct NVMe `pread` (`XEN_HY41_ENGRAM_BACKEND=pread`):** Zero host-RAM footprint for the `61.47 GiB` Engram tables (`16 GiB` host RAM is sufficient for all `2×/3×/4×` pure-VRAM packs, and **`64 GB` host RAM** runs `1× Arc Pro B70 / B65` Hybrid comfortably!). Includes an automatic `256 MiB` (`XEN_HY41_ENGRAM_CACHE_MB`, `0` = off, `0 B` VRAM) 2-way SplitMix64 decoded BF16 row cache + intra-batch dedup (allocated only in `pread` mode; zero overhead in `mmap`/`mlock` mode).
 
 ---
 

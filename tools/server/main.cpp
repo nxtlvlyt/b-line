@@ -235,8 +235,17 @@ int server_main(int argc, char **argv) {
   const bool wsl = xenithium::util::wsl_mode_of(o.wsl);
   setenv("XEN_WSL", wsl ? "1" : "0", 1);
   const bool gpu_vision = (o.vision != 0 && o.vision_cpu == 0);
+  std::string vision_arch_id;
+  if (gpu_vision && !o.stub && !o.model_dir.empty()) {
+    try {
+      const auto vcfg = xenithium::model::ModelConfig::load(o.model_dir);
+      vision_arch_id = std::string(xenithium::model::open_arch(vcfg)->id());
+    } catch (...) {
+      // Missing/invalid model_dir is reported cleanly by the normal loader path below.
+    }
+  }
   const auto vis_ur = xenithium::rt::graph_policy::resolve_vision_ur(
-      gpu_vision, std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2"), o.graphs_explicit, o.graphs);
+      gpu_vision, std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2"), o.graphs_explicit, o.graphs, vision_arch_id);
   if (vis_ur.set_ur_l0_v1) {
     // oneAPI 2026.2 UR Level Zero v2 + NEO 26.44 + oneDNN v3.13.2 segfaults in libze_intel_gpu.so.1
     // on back-to-back GPU matmul calls; default to Level Zero v1 when GPU vision is active (non-empty user env wins).
