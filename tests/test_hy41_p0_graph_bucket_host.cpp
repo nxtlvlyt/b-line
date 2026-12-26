@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <vector>
 
 using namespace xenithium::arch::hy41;
@@ -163,6 +164,82 @@ int main() {
         }
       }
     }
+  }
+
+  // 7) P0 (v1.5.8) HybridRowGraphs !is_prefill guard + bucket cap <= 8 + rows==1 OOM preservation
+  {
+    // 7a. !is_prefill guard: prefill / prefix-cache delta tails (rows=1..16) MUST NEVER enter HybridRowGraphs
+    for (int r = 1; r <= 16; ++r) {
+      CHECK(!hy41_allow_hybrid_graph_step(/*ran_full_graph=*/false, /*is_prefill=*/true,
+                                          /*use_graphs=*/true, /*do_prof=*/false, /*has_dump_taps=*/false, r));
+      CHECK(hy41_allow_hybrid_graph_step(/*ran_full_graph=*/false, /*is_prefill=*/false,
+                                         /*use_graphs=*/true, /*do_prof=*/false, /*has_dump_taps=*/false, r));
+    }
+    CHECK(!hy41_allow_hybrid_graph_step(false, false, true, false, false, 0));
+    CHECK(!hy41_allow_hybrid_graph_step(false, false, true, false, false, 17));
+    CHECK(!hy41_allow_hybrid_graph_step(true, false, true, false, false, 1));
+    CHECK(!hy41_allow_hybrid_graph_step(false, false, false, false, false, 1));
+    CHECK(!hy41_allow_hybrid_graph_step(false, false, true, true, false, 1));
+    CHECK(!hy41_allow_hybrid_graph_step(false, false, true, false, true, 1));
+
+    // 7b. Bucket cap <= 8: rare uncached rows > 1 shapes are rejected cleanly once size == 8
+    std::map<int, int> fake_hg;
+    const int k_r1_skip = hy41_hybrid_graph_key(1, true, false, false);
+    const int k_r1_full = hy41_hybrid_graph_key(1, false, false, false);
+    CHECK(hy41_hybrid_graph_key_is_rows1(k_r1_skip));
+    CHECK(hy41_hybrid_graph_key_is_rows1(k_r1_full));
+    CHECK(!hy41_hybrid_graph_key_is_rows1(hy41_hybrid_graph_key(2, true, false, false)));
+    CHECK(!hy41_hybrid_graph_key_is_rows1(hy41_hybrid_graph_key(8, false, true, true)));
+
+    // Fill 8 non-rows1 buckets first (e.g., speculative trees / copy-lookup chains)
+    for (int r = 2; r <= 9; ++r) {
+      const int k = hy41_hybrid_graph_key(r, true, r >= 3, false);
+      CHECK(hy41_prepare_hybrid_graph_insert(fake_hg, k, r, kMaxHybridGraphBuckets));
+      fake_hg.emplace(k, r);
+    }
+    CHECK(fake_hg.size() == kMaxHybridGraphBuckets);
+
+    // 9th distinct rows > 1 shape MUST be rejected (returns false -> direct execution)
+    const int k_r10 = hy41_hybrid_graph_key(10, true, false, false);
+    CHECK(!hy41_prepare_hybrid_graph_insert(fake_hg, k_r10, 10, kMaxHybridGraphBuckets));
+    CHECK(fake_hg.size() == kMaxHybridGraphBuckets);
+
+    // Already-cached key MUST still return true
+    const int k_r4 = hy41_hybrid_graph_key(4, true, true, false);
+    CHECK(hy41_prepare_hybrid_graph_insert(fake_hg, k_r4, 4, kMaxHybridGraphBuckets));
+
+    // rows == 1 MUST ALWAYS be allowed even when at cap (evicting 1 non-rows1 bucket to stay <= 8)
+    CHECK(hy41_prepare_hybrid_graph_insert(fake_hg, k_r1_skip, 1, kMaxHybridGraphBuckets));
+    fake_hg.emplace(k_r1_skip, 1);
+    CHECK(fake_hg.size() == kMaxHybridGraphBuckets);
+    CHECK(hy41_prepare_hybrid_graph_insert(fake_hg, k_r1_full, 1, kMaxHybridGraphBuckets));
+    fake_hg.emplace(k_r1_full, 1);
+    CHECK(fake_hg.size() == kMaxHybridGraphBuckets);
+
+    // 7c. OOM eviction: clears all non-rows1 buckets while strictly preserving all rows==1 buckets
+    const size_t evicted = hy41_evict_non_rows1_hybrid_graphs(fake_hg);
+    CHECK(evicted == kMaxHybridGraphBuckets - 2u);
+    CHECK(fake_hg.size() == 2u);
+    CHECK(fake_hg.count(k_r1_skip) == 1u && fake_hg.count(k_r1_full) == 1u);
+
+    // 7d. Strict cap invariant when map is full of ONLY rows==1 entries + out-of-range rows rejected
+    std::map<int, int> all_r1;
+    const int r1_keys[4] = {
+        hy41_hybrid_graph_key(1, false, false, false),
+        hy41_hybrid_graph_key(1, true, false, false),
+        hy41_hybrid_graph_key(1, false, false, true),
+        hy41_hybrid_graph_key(1, true, false, true),
+    };
+    for (int k : r1_keys) {
+      CHECK(hy41_prepare_hybrid_graph_insert(all_r1, k, 1, /*max_buckets=*/4u));
+      all_r1.emplace(k, 1);
+    }
+    CHECK(all_r1.size() == 4u);
+    const int k_r1_extra = hy41_hybrid_graph_key(1, false, true, false);
+    CHECK(!hy41_prepare_hybrid_graph_insert(all_r1, k_r1_extra, 1, /*max_buckets=*/4u));
+    CHECK(all_r1.size() == 4u);
+    CHECK(!hy41_prepare_hybrid_graph_insert(all_r1, hy41_hybrid_graph_key(17, true, false, false), 17, 8u));
+    CHECK(!hy41_prepare_hybrid_graph_insert(all_r1, 0, 0, 8u));
   }
 
   std::printf("PASS: test_hy41_p0_graph_bucket_host (all bucketing, mask isolation, boundary & prewarm checks)\n");

@@ -1,6 +1,7 @@
 // Host unit test: exhaustive formal verification of Hy4.1 CardScratch non-overlapping arena aliasing.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/scratch_arena.hpp"
 
 #include <cstdio>
@@ -315,6 +316,125 @@ int main() {
     in.requested_pin_cold_ram = false;
     const auto p = plan_hy41_memory_budget(in);
     CHECK(!p.pin_cold_ram, "iGPU explicit XEN_HY41_PIN_COLD_RAM=0 disables pin");
+  }
+
+
+  // 8. P0 (v1.5.8) Engram mmap vs host RAM collision guard (64 GB vs 128+ GB hosts)
+  {
+    const uint64_t kEngramNf4 = static_cast<uint64_t>(33.2 * double(1ULL << 30));
+    const uint64_t kRoutedIq = static_cast<uint64_t>(20.0 * double(1ULL << 30));
+
+    // 8a. 64 GB host (~54 GiB avail) + 33.2 GiB Engram-NF4 + unforced backend -> auto-switch to pread, keep W-TinyLFU!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.sysman_free_vram_bytes = 31ULL << 30;
+    in.host_mem_avail_bytes = 54ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.requested_pin_cold_ram = true;
+    in.routed_bytes_all_experts = kRoutedIq;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = kEngramNf4;
+    in.engram_backend_explicit = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.engram_auto_pread, "64 GB host + 33.2 GiB Engram-NF4 unforced auto-switches to pread");
+    CHECK(plan.dyn_cache_enabled && plan.keep_all_host_for_dyn,
+          "64 GB host keeps W-TinyLFU pinned after auto-switching Engram to pread (54 >= 20+16)");
+    CHECK(plan.pin_cold_ram, "64 GB discrete host preserves cold_ram pinning");
+  }
+  {
+    // 8b. 64 GB host (~54 GiB avail) + 33.2 GiB Engram-NF4 + EXPLICIT XEN_HY41_ENGRAM_BACKEND=mmap -> honor mmap, disable keep_all_host_for_dyn!
+    const uint64_t kEngramNf4 = static_cast<uint64_t>(33.2 * double(1ULL << 30));
+    const uint64_t kRoutedIq = static_cast<uint64_t>(20.0 * double(1ULL << 30));
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.sysman_free_vram_bytes = 31ULL << 30;
+    in.host_mem_avail_bytes = 54ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.requested_pin_cold_ram = true;
+    in.routed_bytes_all_experts = kRoutedIq;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = kEngramNf4;
+    in.engram_backend_explicit = true;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(!plan.engram_auto_pread, "64 GB host honors explicit XEN_HY41_ENGRAM_BACKEND=mmap");
+    CHECK(plan.dyn_cache_enabled && !plan.keep_all_host_for_dyn,
+          "64 GB host with explicit Engram mmap disables keep_all_host_for_dyn to protect page cache");
+  }
+  {
+    // 8c. 64 GB host (~54 GiB avail) + 66.4 GiB Engram-FP8 unforced -> auto-switches to pread
+    const uint64_t kEngramFp8 = static_cast<uint64_t>(66.4 * double(1ULL << 30));
+    const uint64_t kRoutedIq = static_cast<uint64_t>(20.0 * double(1ULL << 30));
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.host_mem_avail_bytes = 54ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = kRoutedIq;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = kEngramFp8;
+    in.engram_backend_explicit = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.engram_auto_pread, "64 GB host + 66.4 GiB Engram-FP8 unforced auto-switches to pread");
+    CHECK(plan.keep_all_host_for_dyn, "64 GB host keeps W-TinyLFU pinned once Engram-FP8 switches to pread");
+  }
+  {
+    // 8d. 128+ GB host (110 GiB avail) + 33.2 GiB Engram-NF4 -> keeps mmap AND keep_all_host_for_dyn = true!
+    const uint64_t kEngramNf4 = static_cast<uint64_t>(33.2 * double(1ULL << 30));
+    const uint64_t kRoutedIq = static_cast<uint64_t>(29.0 * double(1ULL << 30));
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.host_mem_avail_bytes = 110ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = kRoutedIq;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = kEngramNf4;
+    in.engram_backend_explicit = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(!plan.engram_auto_pread, "128+ GB host keeps Engram mmap active");
+    CHECK(plan.dyn_cache_enabled && plan.keep_all_host_for_dyn, "128+ GB host keeps keep_all_host_for_dyn = true");
+  }
+  {
+    // 8e. 256 GB host (200 GiB avail) + 66.4 GiB Engram-FP8 -> keeps mmap AND keep_all_host_for_dyn = true!
+    const uint64_t kEngramFp8 = static_cast<uint64_t>(66.4 * double(1ULL << 30));
+    const uint64_t kRoutedIq = static_cast<uint64_t>(29.0 * double(1ULL << 30));
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.host_mem_avail_bytes = 200ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = kRoutedIq;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = kEngramFp8;
+    in.engram_backend_explicit = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(!plan.engram_auto_pread, "256 GB host keeps 66.4 GiB Engram-FP8 mmap active");
+    CHECK(plan.keep_all_host_for_dyn, "256 GB host keeps keep_all_host_for_dyn = true");
+  }
+  {
+    // 8f. Overflow safety: near-UINT64_MAX engram_mmap_bytes saturates cleanly without wraparound
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.host_mem_avail_bytes = 64ULL << 30;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = 20ULL << 30;
+    in.dyn_min_free_bytes = 16ULL << 30;
+    in.engram_mmap_bytes = UINT64_MAX - 1024ULL;
+    in.engram_backend_explicit = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.engram_auto_pread, "saturating add handles extreme engram_mmap_bytes without uint64 wrap");
+  }
+  {
+    // 8g. Strict XEN_HY41_ENGRAM_BACKEND parser: only "mmap"/"pread" mark explicit; garbage/empty stay unforced
+    bool ex = true;
+    CHECK(parse_engram_backend_env(nullptr, &ex) == EngramBackend::mmap && !ex, "null env -> unforced mmap");
+    CHECK(parse_engram_backend_env("", &ex) == EngramBackend::mmap && !ex, "empty env -> unforced mmap");
+    CHECK(parse_engram_backend_env("bogus", &ex) == EngramBackend::mmap && !ex, "invalid env -> unforced mmap (not explicit!)");
+    CHECK(parse_engram_backend_env("mmap", &ex) == EngramBackend::mmap && ex, "mmap env -> explicit mmap");
+    CHECK(parse_engram_backend_env("pread", &ex) == EngramBackend::pread && ex, "pread env -> explicit pread");
   }
 
   std::printf("hy41_scratch_arena_host: %d passed, %d failed (%d configs verified)\n",

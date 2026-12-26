@@ -589,6 +589,8 @@ struct Model::Impl {
   bool use_graphs = false;
   bool any_cold = false;
   bool graphs_logged = false;
+  bool hybrid_graph_cap_logged = false;
+  bool hybrid_graphs_rows1_only = false;
   bool use_cpu_moe = true;
   bool use_cold_fastpath = true;
   bool use_cold_direct_add = true;
@@ -808,13 +810,19 @@ struct Model::Impl {
       }
     }
 
-    // Open HY41ENG1 zero-VRAM Engram store (RAM mmap or NVMe pread)
+    // Resolve HY41ENG1 zero-VRAM Engram store & probe file footprint BEFORE memory budget planning
+    // (avoids mapping/mlocking 33-66 GiB before checking whether <= 64 GB host RAM requires pread + RowCache).
     const std::string ed = EngramStore::resolve_dir(opt.model_dir, opt.engram_dir);
     if (ed.empty()) {
       throw std::runtime_error(
           "hy41: Engram-FP8 directory not found; pass --ple-dir <dir> or place Engram-FP8/ beside model");
     }
-    engram.open(ed, opt.engram_backend);
+    bool env_engram_explicit = false;
+    (void)parse_engram_backend_env(std::getenv("XEN_HY41_ENGRAM_BACKEND"), &env_engram_explicit);
+    const bool engram_backend_explicit = opt.engram_backend_explicit || env_engram_explicit;
+    // Note: if engram_meta.json is malformed/missing, engram.open() right below throws before weights/VRAM load.
+    const uint64_t engram_probe_bytes =
+        (opt.engram_backend == EngramBackend::mmap) ? EngramStore::probe_total_bytes(ed) : 0u;
 
     // Open Level Zero / SYCL Fabric across requested cards (1, 2, 3, or 4)
     loader = std::make_unique<l0::Loader>(l0::Loader::open());
@@ -899,7 +907,22 @@ struct Model::Impl {
     mb_in.pin_cold_ram_explicit = pin_explicit;
     mb_in.routed_bytes_all_experts = static_cast<uint64_t>(pack_fmts.routed_bytes_all_experts);
     mb_in.dyn_min_free_bytes = dyn_min_free_gib << 30;
+    mb_in.engram_mmap_bytes = engram_probe_bytes;
+    mb_in.engram_backend_explicit = engram_backend_explicit;
     const Hy41MemoryBudgetPlan mb_plan = plan_hy41_memory_budget(mb_in);
+    const EngramBackend effective_engram_backend =
+        mb_plan.engram_auto_pread ? EngramBackend::pread : opt.engram_backend;
+    if (mb_plan.engram_auto_pread) {
+      std::fprintf(stderr,
+                   "hy41: host MemAvailable=%.1f GiB < experts(%.1f) + engram_mmap(%.1f) + headroom(%llu GiB); "
+                   "auto-selecting EngramBackend::pread (256 MiB RowCache) to keep W-TinyLFU pinned without host/TTM OOM "
+                   "(force mmap via XEN_HY41_ENGRAM_BACKEND=mmap)\n",
+                   static_cast<double>(host_avail_ram) / 1073741824.0,
+                   static_cast<double>(pack_fmts.routed_bytes_all_experts) / 1073741824.0,
+                   static_cast<double>(engram_probe_bytes) / 1073741824.0,
+                   static_cast<unsigned long long>(dyn_min_free_gib));
+    }
+    engram.open(ed, effective_engram_backend);
     const size_t min_avail_vram = mb_plan.effective_vram_bytes;
     if (any_integrated && dyn_cache_opt && !mb_plan.dyn_cache_enabled) {
       std::fprintf(stderr,
@@ -947,6 +970,14 @@ struct Model::Impl {
       if (dyn_cache_opt && hot_e > 0 && hot_e < e_local0) {
         if (mb_plan.keep_all_host_for_dyn) {
           keep_all_host_for_dyn = true;
+        } else if (engram_probe_bytes > 0 && !mb_plan.engram_auto_pread) {
+          std::fprintf(stderr,
+                       "hy41: warn: keep_all_host_for_dyn disabled to protect explicit Engram mmap page cache "
+                       "(MemAvailable=%.1f GiB < experts %.1f + engram_mmap %.1f + %llu GiB headroom)\n",
+                       static_cast<double>(host_avail_ram) / 1073741824.0,
+                       static_cast<double>(pack_fmts.routed_bytes_all_experts) / 1073741824.0,
+                       static_cast<double>(engram_probe_bytes) / 1073741824.0,
+                       static_cast<unsigned long long>(dyn_min_free_gib));
         } else {
           std::fprintf(stderr,
                        "hy41: warn: XEN_HY41_DYN_CACHE=1 disabled (MemAvailable=%.1f GiB < needed %.1f + %llu GiB headroom)\n",
@@ -4408,9 +4439,20 @@ struct Model::Impl {
 
   // Ensure per-layer persistent graphs exist for hybrid tiers (1x/2x B70 with CPU cold experts, incl. ZE-8 tree!)
   HybridRowGraphs *ensure_hybrid_graphs(int rows, bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
-    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
+    const int gkey = hy41_hybrid_graph_key(rows, skip_idx_select, is_tree, reuse_idx);
     auto it = hybrid_graphs.find(gkey);
     if (it != hybrid_graphs.end()) return &it->second;
+    if (hybrid_graphs_rows1_only && rows != 1) return nullptr;
+    if (!hy41_prepare_hybrid_graph_insert(hybrid_graphs, gkey, rows, kMaxHybridGraphBuckets)) {
+      if (!hybrid_graph_cap_logged) {
+        hybrid_graph_cap_logged = true;
+        std::fprintf(stderr,
+                     "hy41: hybrid SYCL graph cap (%zu buckets) reached; running rare uncached shape "
+                     "(rows=%d, tree=%d) via direct execution to bound VRAM\n",
+                     kMaxHybridGraphBuckets, rows, is_tree ? 1 : 0);
+      }
+      return nullptr;
+    }
     namespace sx = sycl::ext::oneapi::experimental;
     HybridRowGraphs hg;
     hg.pre.resize(static_cast<size_t>(cfg.layers));
@@ -4554,9 +4596,41 @@ struct Model::Impl {
       }
       auto [ins_it, _] = hybrid_graphs.emplace(gkey, std::move(hg));
       return &ins_it->second;
+    } catch (const sycl::exception &ex) {
+      if (rows == 1) {
+        hybrid_graphs.clear();
+        use_graphs = false;
+        std::fprintf(stderr,
+                     "hy41: warn: hybrid SYCL graph recording failed on rows=1 (SYCL: %s); "
+                     "cleared all graphs and falling back cleanly to direct execution\n",
+                     ex.what());
+      } else {
+        const size_t evicted = hy41_evict_non_rows1_hybrid_graphs(hybrid_graphs);
+        hybrid_graphs_rows1_only = true;
+        std::fprintf(stderr,
+                     "hy41: warn: hybrid SYCL graph recording failed on rows=%d (SYCL: %s); "
+                     "evicted %zu non-rows=1 buckets (kept %zu rows=1 buckets) and locked hybrid graphs to rows=1 only "
+                     "(multi-row steps degrade cleanly to direct execution)\n",
+                     rows, ex.what(), evicted, hybrid_graphs.size());
+      }
+      return nullptr;
     } catch (const std::exception &ex) {
-      use_graphs = false;
-      std::fprintf(stderr, "hy41: warn: hybrid SYCL graph recording failed (%s); falling back to direct execution\n", ex.what());
+      if (rows == 1) {
+        hybrid_graphs.clear();
+        use_graphs = false;
+        std::fprintf(stderr,
+                     "hy41: warn: hybrid SYCL graph recording failed on rows=1 (%s); "
+                     "cleared all graphs and falling back cleanly to direct execution\n",
+                     ex.what());
+      } else {
+        const size_t evicted = hy41_evict_non_rows1_hybrid_graphs(hybrid_graphs);
+        hybrid_graphs_rows1_only = true;
+        std::fprintf(stderr,
+                     "hy41: warn: hybrid SYCL graph recording failed on rows=%d (%s); "
+                     "evicted %zu non-rows=1 buckets (kept %zu rows=1 buckets) and locked hybrid graphs to rows=1 only "
+                     "(multi-row steps degrade cleanly to direct execution)\n",
+                     rows, ex.what(), evicted, hybrid_graphs.size());
+      }
       return nullptr;
     }
   }
@@ -4856,7 +4930,7 @@ struct Model::Impl {
 
     // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) FUSED PERSISTENT SYCL GRAPHS + O(rows*8) sparse binning!
     // Note: run_moe_experts (incl. W-TinyLFU dynamic slot swaps & 1-slot repacks) runs STRICTLY OUTSIDE all recorded graphs.
-    if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 16) {
+    if (hy41_allow_hybrid_graph_step(ran_full_graph, is_prefill, use_graphs, do_prof, !dump_taps_path.empty(), rows)) {
       if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows, skip_idx_sel, is_tree, reuse_idx)) {
         const int n_exp = cfg.n_routed_experts;
         const int total_pairs = rows * cfg.topk;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -135,6 +136,68 @@ inline IdxRowShard hy41_idx_pair_half(int tr, int rank, int tp) {
   if (tp != 4 || tr <= 0 || rank < 0 || rank >= 4) return {0, 0};
   const int p0 = rank & ~1;
   return {hy41_idx_row_shard(tr, p0, 4).begin, hy41_idx_row_shard(tr, p0 + 1, 4).end};
+}
+
+
+// P0 (v1.5.8): HybridRowGraphs safety guards (prevents unbounded L0 V2 graph accumulation & OOM).
+// - Never record persistent 44-graph buckets during prefill / prefix-cache delta tails (`!is_prefill`).
+// - Cap total cached hybrid graph buckets at `kMaxHybridGraphBuckets` (default 8); always allow `rows == 1`.
+// - Evict all non-`rows == 1` buckets on OOM / graph-finalization failure so `rows == 1` stays fast
+//   and multi-row shapes cleanly degrade to direct execution.
+inline constexpr size_t kMaxHybridGraphBuckets = 8u;
+inline constexpr int kHybridGraphMaxRows = 16;
+static_assert(kVerifyGraphMaxRows == kHybridGraphMaxRows, "HybridRowGraphs row bound must match kVerifyGraphMaxRows (16)");
+static_assert(kHybridGraphMaxRows < 1000, "rows must remain < 1000 for gkey flag-offset encoding");
+
+inline int hy41_hybrid_graph_key(int rows, bool skip_idx_select, bool is_tree, bool reuse_idx) {
+  return rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
+}
+
+// Valid for all keys constructed by hy41_hybrid_graph_key with rows in [1, kHybridGraphMaxRows] (< 1000).
+inline bool hy41_hybrid_graph_key_is_rows1(int gkey) {
+  return gkey > 0 && gkey < 8000 && (gkey % 1000) == 1;
+}
+
+inline bool hy41_allow_hybrid_graph_step(bool ran_full_graph, bool is_prefill, bool use_graphs,
+                                         bool do_prof, bool has_dump_taps, int rows) {
+  return !ran_full_graph && !is_prefill && use_graphs && !do_prof && !has_dump_taps &&
+         rows >= 1 && rows <= kHybridGraphMaxRows;
+}
+
+template <class MapT>
+inline size_t hy41_evict_non_rows1_hybrid_graphs(MapT &m) {
+  size_t evicted = 0;
+  for (auto it = m.begin(); it != m.end();) {
+    if (!hy41_hybrid_graph_key_is_rows1(it->first)) {
+      it = m.erase(it);
+      ++evicted;
+    } else {
+      ++it;
+    }
+  }
+  return evicted;
+}
+
+// Returns true iff recording `gkey` is permitted while strictly maintaining `m.size() <= max_buckets` after insertion.
+// Always prioritizes `rows == 1` by evicting one non-`rows == 1` entry if at cap (returns false only if all
+// `max_buckets` slots are already occupied by `rows == 1` entries, which cannot happen under default cap 8).
+// Returns false for rare uncached `rows > 1` shapes once `m.size() >= max_buckets` (caller runs direct execution).
+template <class MapT>
+inline bool hy41_prepare_hybrid_graph_insert(MapT &m, int gkey, int rows,
+                                             size_t max_buckets = kMaxHybridGraphBuckets) {
+  if (rows < 1 || rows > kHybridGraphMaxRows || max_buckets == 0u) return false;
+  if (m.find(gkey) != m.end()) return true;
+  if (m.size() < max_buckets) return true;
+  if (rows == 1) {
+    for (auto it = m.end(); it != m.begin();) {
+      --it;
+      if (!hy41_hybrid_graph_key_is_rows1(it->first)) {
+        m.erase(it);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace xenithium::arch::hy41

@@ -227,9 +227,26 @@ void test_engram_fp8_and_store() {
     mf << mj.str();
   }
   {
+    const uint64_t probed = EngramStore::probe_total_bytes(tmp.string());
+    CHECK(probed > 0u, "EngramStore::probe_total_bytes returns non-zero size for synthetic store");
+    CHECK(EngramStore::probe_total_bytes((tmp / "no_such_dir").string()) == 0u,
+          "EngramStore::probe_total_bytes returns 0 cleanly on missing dir");
     EngramStore smm, spr;
     smm.open(tmp.string(), EngramBackend::mmap);
     spr.open(tmp.string(), EngramBackend::pread);
+    CHECK(smm.is_mmap() && smm.total_bytes() == probed,
+          "EngramStore::total_bytes matches probe_total_bytes in mmap mode");
+    CHECK(!spr.is_mmap() && spr.total_bytes() == probed,
+          "EngramStore::total_bytes matches exact on-disk file size in pread mode too");
+    {
+      const fs::path bad_dir = tmp / "bad_meta";
+      fs::create_directories(bad_dir);
+      std::ofstream bf(bad_dir / "engram_meta.json");
+      bf << "{ invalid json ";
+      bf.close();
+      CHECK(EngramStore::probe_total_bytes(bad_dir.string()) == 0u,
+            "EngramStore::probe_total_bytes returns 0 cleanly on malformed engram_meta.json");
+    }
     const int32_t t0[3] = {10, 20, 30}, tm1[3] = {5, 10, 20}, tm2[3] = {0, 5, 10};
     std::vector<uint16_t> bm[4], bp[4], ba[4];
     uint16_t *pm[4], *pp[4], *pa[4];

@@ -537,6 +537,7 @@ EngramLayerReader::EngramLayerReader(EngramLayerReader &&o) noexcept
     : fd_(o.fd_),
       mm_(o.mm_),
       mm_len_(o.mm_len_),
+      file_bytes_(o.file_bytes_),
       mlocked_(o.mlocked_),
       layer_idx_(o.layer_idx_),
       mode_(o.mode_),
@@ -553,6 +554,7 @@ EngramLayerReader::EngramLayerReader(EngramLayerReader &&o) noexcept
   o.fd_ = -1;
   o.mm_ = nullptr;
   o.mm_len_ = 0;
+  o.file_bytes_ = 0;
   o.mlocked_ = false;
 }
 
@@ -562,6 +564,7 @@ EngramLayerReader &EngramLayerReader::operator=(EngramLayerReader &&o) noexcept 
     fd_ = o.fd_;
     mm_ = o.mm_;
     mm_len_ = o.mm_len_;
+    file_bytes_ = o.file_bytes_;
     mlocked_ = o.mlocked_;
     layer_idx_ = o.layer_idx_;
     mode_ = o.mode_;
@@ -578,6 +581,7 @@ EngramLayerReader &EngramLayerReader::operator=(EngramLayerReader &&o) noexcept 
     o.fd_ = -1;
     o.mm_ = nullptr;
     o.mm_len_ = 0;
+    o.file_bytes_ = 0;
     o.mlocked_ = false;
   }
   return *this;
@@ -591,6 +595,7 @@ void EngramLayerReader::close() {
   }
   mm_ = nullptr;
   mm_len_ = 0;
+  file_bytes_ = 0;
   mlocked_ = false;
   if (fd_ >= 0) {
     ::close(fd_);
@@ -695,6 +700,7 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
 
     layer_idx_ = static_cast<int>(lid);
     mode_ = mode;
+    file_bytes_ = static_cast<uint64_t>(expected_sz);
     n_rows_ = n_rows;
     head_dim_ = static_cast<int>(hdim);
     row_bytes_ = static_cast<int>(rbytes);
@@ -1153,6 +1159,33 @@ void EngramStore::wait_async() {
     async_->err = nullptr;
   }
   if (ep) std::rethrow_exception(ep);
+}
+
+uint64_t EngramStore::probe_total_bytes(const std::string &engram_dir) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path meta_p = fs::path(engram_dir) / "engram_meta.json";
+  std::ifstream mf(meta_p, std::ios::binary);
+  if (!mf) return 0u;
+  std::ostringstream ss;
+  ss << mf.rdbuf();
+  json::Value root;
+  if (!json::parse(ss.str(), root) || !root.is_object()) return 0u;
+  const json::Value *layers_obj = root.get_object("layers");
+  if (!layers_obj) return 0u;
+  static constexpr int kLayerIds[4] = {1, 11, 21, 31};
+  uint64_t total = 0u;
+  for (int slot = 0; slot < 4; ++slot) {
+    const std::string key = std::to_string(kLayerIds[slot]);
+    const json::Value *lo = layers_obj->get_object(key.c_str());
+    if (!lo) return 0u;
+    const std::string *fn = lo->get_string("file");
+    if (!fn) return 0u;
+    const auto sz = fs::file_size(fs::path(engram_dir) / *fn, ec);
+    if (ec) return 0u;
+    total += static_cast<uint64_t>(sz);
+  }
+  return total;
 }
 
 std::string EngramStore::resolve_dir(const std::string &model_dir, const std::string &explicit_dir) {

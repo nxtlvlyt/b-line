@@ -287,11 +287,8 @@ void check_options(const serve::Options &o) {
   }
 }
 
-EngramBackend resolve_engram_backend() {
-  if (const char *e = std::getenv("XEN_HY41_ENGRAM_BACKEND"); e && std::string(e) == "pread") {
-    return EngramBackend::pread;
-  }
-  return EngramBackend::mmap;
+EngramBackend resolve_engram_backend(bool *is_explicit = nullptr) {
+  return parse_engram_backend_env(std::getenv("XEN_HY41_ENGRAM_BACKEND"), is_explicit);
 }
 
 // TP-aware DFly2.1 depth & confidence cutoff resolvers (C11: zero-flag optimal depth per card count!)
@@ -374,7 +371,7 @@ class Backend final : public serve::Backend {
     if (mo.engram_dir.empty()) {
       if (const char *ed = std::getenv("XEN_HY41_ENGRAM_DIR"); ed && *ed) mo.engram_dir = ed;
     }
-    mo.engram_backend = resolve_engram_backend();
+    mo.engram_backend = resolve_engram_backend(&mo.engram_backend_explicit);
     const int tp = o.tp > 0 ? o.tp : 4;
     mo.cards.clear();
     if (tp == 1) {

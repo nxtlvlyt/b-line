@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -544,6 +545,8 @@ struct Hy41MemoryBudgetInput {
   bool pin_cold_ram_explicit = false;   // true if XEN_HY41_PIN_COLD_RAM was explicitly set by user
   uint64_t routed_bytes_all_experts = 0;
   uint64_t dyn_min_free_bytes = uint64_t{16} << 30;
+  uint64_t engram_mmap_bytes = 0;       // un-mlocked Engram mmap working-set bytes (0 if pread or mlocked)
+  bool engram_backend_explicit = false; // true if XEN_HY41_ENGRAM_BACKEND was explicitly set by user
 };
 
 struct Hy41MemoryBudgetPlan {
@@ -551,6 +554,7 @@ struct Hy41MemoryBudgetPlan {
   bool dyn_cache_enabled = false;
   bool keep_all_host_for_dyn = false;
   bool pin_cold_ram = false;
+  bool engram_auto_pread = false;       // true when tight host RAM auto-switches unforced Engram mmap -> pread
 };
 
 inline Hy41MemoryBudgetPlan plan_hy41_memory_budget(const Hy41MemoryBudgetInput &in) {
@@ -574,11 +578,30 @@ inline Hy41MemoryBudgetPlan plan_hy41_memory_budget(const Hy41MemoryBudgetInput 
     out.keep_all_host_for_dyn = false;
     out.pin_cold_ram = in.pin_cold_ram_explicit ? in.requested_pin_cold_ram : false;
   } else {
+    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+      return (a <= std::numeric_limits<uint64_t>::max() - b) ? (a + b) : std::numeric_limits<uint64_t>::max();
+    };
     out.dyn_cache_enabled = in.requested_dyn_cache;
-    out.keep_all_host_for_dyn =
-        out.dyn_cache_enabled &&
-        (in.host_mem_avail_bytes == 0 ||
-         in.host_mem_avail_bytes >= in.routed_bytes_all_experts + in.dyn_min_free_bytes);
+    const uint64_t need_experts_plus_free = sat_add(in.routed_bytes_all_experts, in.dyn_min_free_bytes);
+    const uint64_t need_with_engram = sat_add(need_experts_plus_free, in.engram_mmap_bytes);
+    const bool engram_tight =
+        (in.engram_mmap_bytes > 0 && in.host_mem_avail_bytes > 0 &&
+         in.host_mem_avail_bytes < need_with_engram);
+    if (engram_tight && !in.engram_backend_explicit) {
+      // Auto-select pread (+ 256 MiB EngramRowCache) so <= 64 GB hosts keep W-TinyLFU pinned without page-reclaim/TTM OOM.
+      out.engram_auto_pread = true;
+      out.keep_all_host_for_dyn =
+          out.dyn_cache_enabled && (in.host_mem_avail_bytes >= need_experts_plus_free);
+    } else if (engram_tight && in.engram_backend_explicit) {
+      // User explicitly forced mmap on tight host RAM -> disable all-expert host pinning so mmap page cache is not starved.
+      out.engram_auto_pread = false;
+      out.keep_all_host_for_dyn = false;
+    } else {
+      out.engram_auto_pread = false;
+      out.keep_all_host_for_dyn =
+          out.dyn_cache_enabled &&
+          (in.host_mem_avail_bytes == 0 || in.host_mem_avail_bytes >= need_with_engram);
+    }
     out.pin_cold_ram = in.requested_pin_cold_ram;
   }
   return out;

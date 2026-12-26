@@ -83,11 +83,11 @@ Hy41LayerExpertsDev upload_hy41_layer_experts(sycl::queue &q, const Hy41LayerExp
 void free_hy41_layer_experts(sycl::queue &q, Hy41LayerExpertsDev &dev);
 
 
-// TP=1 persistent Level-Zero per-layer SYCL graph residency headroom (GiB).
+// TP=1 persistent Level-Zero per-layer SYCL graph residency + display/L0-V2 headroom (GiB).
 // Keeps TP > 1 at 0.0 so 2x B60 pure-VRAM auto-fit stays 100% untouched.
 inline double hy41_tp1_graphs_reserve_gib(int tp, bool use_graphs, bool dfly_gpu) {
   if (tp != 1 || !use_graphs) return 0.0;
-  return dfly_gpu ? 0.95 : 0.75;
+  return dfly_gpu ? 1.45 : 1.20;
 }
 
 // Pure host IQ hot-expert VRAM budget planner (shared by model.cpp and unit tests).

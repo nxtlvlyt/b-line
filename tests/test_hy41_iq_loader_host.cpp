@@ -298,29 +298,31 @@ int main() {
     const size_t vram_30_3g = static_cast<size_t>(30.3 * 1073741824.0);
     const size_t vram_23_8g = static_cast<size_t>(23.8 * 1073741824.0);
 
-    // 1x B70 31.3 GiB, --graphs 1 --drafter 1 (--drafter-int4 1): must stay <= 295 (below Card-10 305 OOM cliff!)
+    // 1x B70 31.3 GiB, --graphs 1 --drafter 1 (--drafter-int4 1): P1 +512 MiB display+L0 V2 cushion (1.45 / 1.20 GiB)
     const double g_tp1_d = hy41_tp1_graphs_reserve_gib(1, true, true);
-    check(g_tp1_d >= 0.90 && g_tp1_d <= 1.10, "TP=1 graphs+drafter reserve in [0.90, 1.10] GiB");
+    check(std::fabs(g_tp1_d - 1.45) < 1e-9, "TP=1 graphs+drafter reserve == 1.45 GiB");
     const int hot_31_gd = hy41_compute_iq_hot_experts(
         1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_31_3g, 0.95 + g_tp1_d, dense_tp1, bytes_per_e);
-    check(hot_31_gd <= 295 && hot_31_gd >= 275, "1x B70 31.3G --graphs 1 --drafter 1 hot_e in [275, 295]");
+    check(hot_31_gd <= 288 && hot_31_gd >= 268, "1x B70 31.3G --graphs 1 --drafter 1 hot_e in [268, 288]");
 
-    // 1x B70 30.3 GiB, --graphs 1 --drafter 1: safe below 282
+    // 1x B70 30.3 GiB, --graphs 1 --drafter 1: safe below 275
     const int hot_30_gd = hy41_compute_iq_hot_experts(
         1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_30_3g, 0.95 + g_tp1_d, dense_tp1, bytes_per_e);
-    check(hot_30_gd <= 282 && hot_30_gd >= 260, "1x B70 30.3G --graphs 1 --drafter 1 hot_e in [260, 282]");
+    check(hot_30_gd <= 275 && hot_30_gd >= 252, "1x B70 30.3G --graphs 1 --drafter 1 hot_e in [252, 275]");
 
     // 1x B70 31.3 GiB, --graphs 0 --drafter 1: zero graphs reserve penalty
     check(hy41_tp1_graphs_reserve_gib(1, false, true) == 0.0, "TP=1 --graphs 0 has 0 graphs reserve");
+    check(hy41_tp1_graphs_reserve_gib(1, false, false) == 0.0, "TP=1 --graphs 0 no-drafter has 0 graphs reserve");
     const int hot_31_ng = hy41_compute_iq_hot_experts(
         1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_31_3g, 0.95, dense_tp1, bytes_per_e);
     check(hot_31_ng > hot_31_gd, "--graphs 1 reserves strictly more headroom than --graphs 0 on TP=1");
 
-    // 1x B70 31.3 GiB, --graphs 1 --drafter 0 --prefill-chunk 4096: safe headroom
+    // 1x B70 31.3 GiB, --graphs 1 --drafter 0 --prefill-chunk 4096: safe headroom (1.20 GiB reserve)
     const double g_tp1_nd = hy41_tp1_graphs_reserve_gib(1, true, false);
+    check(std::fabs(g_tp1_nd - 1.20) < 1e-9, "TP=1 graphs no-drafter reserve == 1.20 GiB");
     const int hot_31_c4k = hy41_compute_iq_hot_experts(
         1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 4096, vram_31_3g, g_tp1_nd, dense_tp1, bytes_per_e);
-    check(hot_31_c4k <= 295 && hot_31_c4k >= 255, "1x B70 31.3G c4096 --graphs 1 hot_e in [255, 295]");
+    check(hot_31_c4k <= 288 && hot_31_c4k >= 248, "1x B70 31.3G c4096 --graphs 1 hot_e in [248, 288]");
 
     // 2x B60 (TP=2, e_local=256): graphs reserve MUST be 0.0 (zero regression vs baseline) and fit 256/256 pure VRAM!
     check(hy41_tp1_graphs_reserve_gib(2, true, true) == 0.0, "TP=2 graphs reserve must be 0.0 (2x B60 untouched)");

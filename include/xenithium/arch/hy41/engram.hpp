@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xenithium::arch::hy41 {
@@ -24,6 +25,22 @@ struct EngramCacheStats {
 
 // Parse XEN_HY41_ENGRAM_CACHE_MB (default 256 MiB across 4 layers; 0/off/false disables; clamped to [0, 65536]).
 size_t parse_engram_cache_mb_env(const char *env);
+
+// Parse XEN_HY41_ENGRAM_BACKEND ("mmap" or "pread"). Sets `*is_explicit = true` ONLY when `env` parses to a valid
+// backend name; unrecognized/empty strings default to EngramBackend::mmap with `*is_explicit = false`.
+inline EngramBackend parse_engram_backend_env(const char *env, bool *is_explicit = nullptr) {
+  if (is_explicit) *is_explicit = false;
+  if (!env || !env[0]) return EngramBackend::mmap;
+  if (std::string_view(env) == "pread") {
+    if (is_explicit) *is_explicit = true;
+    return EngramBackend::pread;
+  }
+  if (std::string_view(env) == "mmap") {
+    if (is_explicit) *is_explicit = true;
+    return EngramBackend::mmap;
+  }
+  return EngramBackend::mmap;
+}
 
 // Bit-exact IEEE-like FP8 E4M3FN (PyTorch torch.float8_e4m3fn) byte -> float32 LUT (0.000000 max error).
 float fp8_e4m3fn_to_f32(uint8_t b);
@@ -64,6 +81,9 @@ class EngramLayerReader {
   int head_dim() const { return head_dim_; }
   int num_heads() const { return static_cast<int>(head_vocab_sizes_.size()); }
   EngramBackend backend() const { return backend_; }
+  uint64_t total_bytes() const {
+    return (file_bytes_ > 0) ? file_bytes_ : static_cast<uint64_t>(mm_len_);
+  }
 
   // Compute exact 16 global flat row indices for one token given [tok_t, tok_tm1, tok_tm2].
   void hash_token(int32_t tok_t, int32_t tok_tm1, int32_t tok_tm2, int64_t out_flat_idx[16]) const;
@@ -85,6 +105,7 @@ class EngramLayerReader {
   int fd_ = -1;
   void *mm_ = nullptr;
   size_t mm_len_ = 0;
+  uint64_t file_bytes_ = 0;
   bool mlocked_ = false;
   int layer_idx_ = -1;
   uint32_t mode_ = 1;
@@ -116,6 +137,12 @@ class EngramStore {
             size_t pread_cache_mb = kCacheMbFromEnv);
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
+  bool is_mmap() const { return backend_ == EngramBackend::mmap; }
+  uint64_t total_bytes() const {
+    uint64_t sum = 0;
+    for (const auto &lr : layers_) sum += lr.total_bytes();
+    return sum;
+  }
   EngramCacheStats cache_stats() const;
   bool all_mlocked() const {
     if (layers_.empty()) return false;
@@ -147,6 +174,8 @@ class EngramStore {
 
   // Resolve Engram directory cleanly (explicit --engram-tables or sibling ../Engram-FP8 / ../engram-fp8).
   static std::string resolve_dir(const std::string &model_dir, const std::string &explicit_dir);
+  // Lightweight metadata + stat probe for total table footprint across the 4 Engram layers (0 on error).
+  static uint64_t probe_total_bytes(const std::string &engram_dir);
 
  private:
   struct AsyncState;

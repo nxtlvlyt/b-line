@@ -36,6 +36,7 @@ struct ModelOptions {
   std::string model_dir;
   std::string engram_dir;                     // auto-discovered if empty
   EngramBackend engram_backend = EngramBackend::mmap;
+  bool engram_backend_explicit = false;       // true if XEN_HY41_ENGRAM_BACKEND was explicitly set
   std::vector<size_t> cards = {0};            // 1, 2, 3, or 4 Intel Arc cards
   int max_ctx = 32768;                        // up to 1,048,576
   int slots = 8;                              // 1..16 concurrent slots
