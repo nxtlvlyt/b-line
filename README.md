@@ -196,6 +196,14 @@ Full `v1.4.1` stack: official Meta INT4 QAT `g256` XMX repack (`scripts/muse/bui
 
 ## Quick Start
 
+### Guided First-Launch Wizard (Linux, Docker & WSL2)
+
+```bash
+git clone https://github.com/nxtlvlyt/b-line && cd b-line
+scripts/bline-ctl.sh setup --dry-run   # scans GPUs/RAM, explains every option & previews plan (changes nothing)
+scripts/bline-ctl.sh setup             # interactive setup interview (or: scripts/install.sh --wizard)
+```
+
 ### Option 1 — One-command installer (Qwen4 / Qwen3.8 on Ubuntu 26.04)
 
 ```bash
@@ -206,7 +214,7 @@ scripts/install.sh               # installs driver, builds engine, downloads ver
 
 - **Web UI:** `http://127.0.0.1:8000/ui` (key at `~/.local/share/bline/api-key`, never printed).
 - **Coding Tools:** Connect Codex CLI, OpenCode, Cline, Continue, Open WebUI, or Claude Code → **[Connect your tools](docs/connect.md)**.
-- **Day-2 Control:** `scripts/bline-ctl.sh status | ui | doctor | logs | update | stop | start`.
+- **Day-2 Control:** `scripts/bline-ctl.sh setup | status | ui | doctor | logs | update | stop | start`.
 
 ### Option 2 — Build from source (Muse-Glimmer 1.5 `v1.4.1`, all models)
 

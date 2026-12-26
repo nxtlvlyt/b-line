@@ -43,6 +43,14 @@ root.
 Windows 11: `install.sh` sets up native Linux only (under WSL2 it stops and says so); run B-Line with Docker under WSL2
 instead: [wsl.md](wsl.md).
 
+### Guided first-launch setup wizard
+
+New to B-Line or choosing between native builds, the prebuilt Docker image ([docker.md](docker.md)), Windows 11 WSL2
+([wsl.md](wsl.md)), and Unified Hub models (`Hy4.1-flash`, `Inkling-2-Mini`, `Cascade 3`, `Muse-Glimmer`, `NemoChonk`,
+`Dory 2.0`)? Run `scripts/bline-ctl.sh setup` (or `scripts/install.sh --wizard`). It scans your Intel Arc GPUs, host
+RAM, PCIe topology, and OS in read-only mode, explains what every option does in plain English, previews the exact
+download size and VRAM footprint (`--dry-run` changes nothing), and optionally connects your coding tools ([connect.md](connect.md)).
+
 ### Which model: the table in step 1
 
 After it has found the cards (how many, B70 / B65 / B60 or a small card) and the free RAM, step 1 shows what this

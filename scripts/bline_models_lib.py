@@ -30,6 +30,14 @@ CARD_TABLE = {
     "e20b": ("Arc B580", 12),
     "e20c": ("Arc B570", 10),
 }
+WSL_GPU_PCIS = {
+    "b70": "e223",
+    "b65": "e222",
+    "b60": "e211",
+    "b50": "e212",
+    "b580": "e20b",
+    "b570": "e20c",
+}
 SMALL_CARD_PCIS = frozenset(("e212", "e20b", "e20c"))
 # Intel Panther Lake (Xe3 / Arc B390) display PCI device IDs bound to the Linux `xe` driver.
 # Only reported when no discrete Arc card is installed; unified-memory VRAM is budgeted as
@@ -41,8 +49,8 @@ LOW_RAM_BELOW_GIB = 40          # install.sh LOW_RAM_BELOW_GIB=40
 LOW_RAM_FLOOR_GIB = 11          # install.sh LOW_RAM_COPY_GIB (3) + RAM_MARGIN_GIB (8)
 INTEL_VENDOR = "0x8086"
 DISPLAY_CLASS = "0x03"          # class 0x03xxxx: display controllers
-__all__ = ["CREDIT", "CARD_TABLE", "SMALL_CARD_PCIS", "PTL_IGPU_PCIS", "IGPU_OS_HEADROOM_GIB",
-           "LOW_RAM_BELOW_GIB", "LOW_RAM_FLOOR_GIB",
+__all__ = ["CREDIT", "CARD_TABLE", "WSL_GPU_PCIS", "SMALL_CARD_PCIS", "PTL_IGPU_PCIS",
+           "IGPU_OS_HEADROOM_GIB", "LOW_RAM_BELOW_GIB", "LOW_RAM_FLOOR_GIB",
            "detect_hardware", "detect_installed_models", "model_state", "evaluate_fit"]
 
 
@@ -127,7 +135,7 @@ def _scan_cards(sysfs, ram_total_gib=0):
     try:
         addresses = sorted(os.listdir(root))
     except OSError:
-        return cards
+        addresses = []
     for address in addresses:
         device_dir = os.path.join(root, address)
         try:
@@ -151,6 +159,13 @@ def _scan_cards(sysfs, ram_total_gib=0):
         eff_vram = max(int(ram_total_gib) - IGPU_OS_HEADROOM_GIB, 8) if int(ram_total_gib or 0) > 0 else 16
         cards.append({"addr": address, "pci": device, "model": "Arc B390 iGPU (Panther Lake)",
                       "card_vram_gib": eff_vram, "vram_gib": eff_vram, "driver": driver, "integrated": True})
+    if not cards:
+        wsl_key = (_env("BLINE_WSL_GPU") or "").strip().lower()
+        wsl_pci = WSL_GPU_PCIS.get(wsl_key)
+        if wsl_pci and wsl_pci in CARD_TABLE:
+            model, vram = CARD_TABLE[wsl_pci]
+            cards.append({"addr": "wsl2:dxg0", "pci": wsl_pci, "model": model,
+                          "card_vram_gib": vram, "vram_gib": vram, "driver": "dxg"})
     return cards
 
 

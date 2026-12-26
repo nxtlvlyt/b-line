@@ -4,6 +4,8 @@
 #
 # bline-ctl.sh - start, stop and watch the servers install.sh set up.
 #
+#   scripts/bline-ctl.sh setup [ARGS...]  guided first-launch setup interview wizard (scripts/bline-setup.py;
+#                                         --dry-run previews your plan and changes nothing; works without a layout)
 #   scripts/bline-ctl.sh start            start the supervisor: it starts every copy (and the router) and restarts any
 #                                         that dies. Safe to run twice.
 #   scripts/bline-ctl.sh stop             stop the supervisor, the router and all copies
@@ -58,12 +60,12 @@ if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl
 cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models, agent, doctor and the update/settings
 # commands work without a layout too (the repo is then this script's folder); connect does as well; everything else needs the layout
-USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|sleep [NAME]|wake [NAME]|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|connect [TOOL] [--dry-run|--write|--check]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
+USAGE="usage: bline-ctl.sh setup [ARGS...]|start|stop [--restore-clocks]|restore-clocks|restart|sleep [NAME]|wake [NAME]|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|connect [TOOL] [--dry-run|--write|--check]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
 case $cmd in
   -h|--help|help) echo "$USAGE"; exit 0 ;;
   start|restart|sleep|wake|status|ui|logs|launch|unit|supervise)
     [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
-  stop|restore-clocks|models|agent|doctor|connect|update|check-settings|reset-settings) ;;
+  stop|restore-clocks|setup|models|agent|doctor|connect|update|check-settings|reset-settings) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
 
@@ -99,6 +101,7 @@ LAZY_START_EFF=${BLINE_LAZY_START:-$LAZY_START_L}
 [ -n "$SCRIPTS" ] || SCRIPTS=$REPO/scripts
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+if [ "$cmd" = setup ]; then shift; exec python3 -I "$REPO/scripts/bline-setup.py" --bline-home "$BLINE_HOME" --repo "$REPO" "$@"; fi
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
 if [ "$cmd" = doctor ]; then shift; exec python3 -I "$REPO/scripts/bline-doctor.py" --bline-home "$BLINE_HOME" --repo "$REPO" "$@"; fi
 # connect: the coding-tool wiring command (scripts/bline-connect.py); no layout needed, it falls back to clean defaults

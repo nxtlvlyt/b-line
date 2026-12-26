@@ -5,7 +5,7 @@
 # install.sh - one command from a fresh Ubuntu 26.04 box with Arc Pro B70 / B65 / B60 cards to a served Qwen4-35B-A3B
 #              or Qwen3.8-Flash-Next (`--model qwen38`).
 #
-#   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
+#   scripts/install.sh [--wizard] [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
 #                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
 #                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
 #                      [--small-cards] [--force] [--from-source] [--build-from-source] [--no-ui] [--ui-port N]
@@ -113,6 +113,7 @@ WAIT_S=${BLINE_WAIT:-900}
 usage() { sed -n '5,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 
 Flags:
+  --wizard              launch the First-Launch Setup Interview Wizard (scripts/bline-setup.py; accepts --dry-run, --yes, --model, --models-dir, --answers, --json)
   --model qwen4|qwen38  which model to install: qwen4 (Qwen4-35B-A3B, default) or qwen38 (Qwen3.8-Flash-Next, 4-card preset)
   --dry-run             print every action, change nothing (reads the machine only)
   --yes                 answer yes to downloads and disk questions (it never covers sudo; see --sudo)
@@ -172,6 +173,15 @@ Env: BLINE_HOME (state, key, logs; default ~/.local/share/bline), BLINE_SPILL_GI
      NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI, XEN_DNNL_ROOT (as in the cookbook), JOBS (parallel build jobs).
 EOF
 }
+
+for _arg in "$@"; do
+  if [ "$_arg" = "--wizard" ]; then
+    _wiz_args=()
+    for _a in "$@"; do [ "$_a" = "--wizard" ] || _wiz_args+=("$_a"); done
+    exec python3 -I "$REPO/scripts/bline-setup.py" --bline-home "$BLINE_HOME" --repo "$REPO" "${_wiz_args[@]}"
+  fi
+done
+unset _arg
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -835,7 +845,9 @@ recommend_model() {
     pick=$cur
   elif [ -n "${BLINE_PICK:-}" ]; then pick=$BLINE_PICK
   elif [ $DRY = 0 ] && [ $YES = 0 ] && [ -t 0 ] && [ -t 1 ]; then
-    read -r -p "  Which model? Enter = #$rec (the fastest measured that fits): " ans || ans=
+    info "  Tip: type w to launch the guided Setup Interview Wizard (all models, Docker/WSL2, Engram & coding tools)."
+    read -r -p "  Which model? Enter = #$rec (the fastest measured that fits, or w for wizard): " ans || ans=
+    case ${ans:-} in w|W|wizard) exec python3 -I "$REPO/scripts/bline-setup.py" --bline-home "$BLINE_HOME" --repo "$REPO" ;; esac
     pick=${ans:-$rec}
   else
     pick=$rec
