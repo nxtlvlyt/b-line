@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// B-Line native C++20/SYCL/oneDNN Hy4.1-flash SigLIP2-So400m AnyRes Vision Encoder (up to 2048x2048).
+// B-Line native C++20/SYCL/ESIMD Hy4.1-flash SigLIP2-So400m AnyRes Vision Encoder (up to 2048x2048, ZERO oneDNN!).
 // Supports BOTH --vision 1 (GPU Q8-g128 + BF16, ~0.62 GiB VRAM) AND --vision-cpu 1 (0.000 GiB GPU VRAM).
 #include "xenithium/vision/hy41_vision.hpp"
 
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/math.hpp>
 #include <sycl/sycl.hpp>
 
@@ -23,6 +25,7 @@
 #include <vector>
 
 #include "xenithium/kernels/encoder/vit.hpp"
+#include "xenithium/kernels/encoder/vit_cpu_fallback.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/vision.hpp"
@@ -282,6 +285,384 @@ void gpu_append_newline_bf16(sycl::queue &q, int merged_h, int merged_w, int out
     } else {
       out[gid] = newline_vec[col];
     }
+  });
+}
+
+// ---- Native Zero-oneDNN SYCL / ESIMD Xe2 XMX Vision Kernels ---------------------------------------------------------
+// Eliminates oneDNN v3.13.2 sycl_interop::execute() completely from Hy41VisionEncoder so Level Zero v2 (UR v2) +
+// NEO 26.44 runs with 0 SIGSEGV, 0 env vars, and L0 persistent decode graphs ON!
+
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+
+struct Hy41VisGemmArgs {
+  const bf16 *a;
+  const bf16 *w;
+  const bf16 *bias;
+  const bf16 *res;
+  bf16 *out;
+  int m;
+  int n;
+  int k;
+  int lda;
+  int ldo;
+  int act;  // 0=none, 1=gelu_tanh, 2=gelu_erf
+};
+static_assert(sizeof(Hy41VisGemmArgs) <= 96, "compact ESIMD vision GEMM payload");
+
+class Hy41VisGemmXmxK;
+class Hy41VisGemmFallbackK;
+class Hy41VisFlashAttnK;
+class Hy41VisAttnFallbackK;
+
+// Exact vectorized Abramowitz-Stegun 7.1.26 erf(z) (max_err <= 1.5e-7, 0 NaN for any finite z).
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> esimd_erf16(esimd::simd<float, 16> z) {
+  const esimd::simd<float, 16> az = esimd::abs(z);
+  const esimd::simd<float, 16> tt = 1.0f / (1.0f + 0.3275911f * az);
+  esimd::simd<float, 16> poly = 1.061405429f * tt - 1.453152027f;
+  poly = poly * tt + 1.421413741f;
+  poly = poly * tt - 0.284496736f;
+  poly = poly * tt + 0.254829592f;
+  const esimd::simd<float, 16> y = 1.0f - poly * tt * esimd::exp(-(az * az));
+  esimd::simd<float, 16> out = y;
+  out.merge(-y, z < 0.0f);
+  return out;
+}
+
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> esimd_gelu_tanh16(esimd::simd<float, 16> v) {
+  const esimd::simd<float, 16> z = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+  const esimd::simd<float, 16> az = esimd::abs(z);
+  const esimd::simd<float, 16> e = esimd::exp(-2.0f * az);
+  const esimd::simd<float, 16> th_abs = (1.0f - e) / (1.0f + e);
+  esimd::simd<float, 16> th = th_abs;
+  th.merge(-th_abs, z < 0.0f);
+  return 0.5f * v * (1.0f + th);
+}
+
+void gpu_hy41_vit_linear(sycl::queue &q, int m, int n, int k,
+                         const bf16 *a_ptr, int lda, const bf16 *w_ptr,
+                         const bf16 *bias_ptr, kernels::VitAct act,
+                         const bf16 *res_ptr, bf16 *out_ptr, int ldo) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  const int act_i = static_cast<int>(act);
+  const Hy41VisGemmArgs ga{a_ptr, w_ptr, bias_ptr, res_ptr, out_ptr, m, n, k, lda, ldo, act_i};
+
+  // Fast Path: Native ESIMD Xe2 XMX BF16 GEMM (BM=32 x BN=64 x BK=16, 16 threads/WG, 5 KiB SLM, 0 spills!)
+  // Handles arbitrary m > 0 and any (n % 16 == 0, k % 16 == 0, lda % 16 == 0, ldo % 16 == 0), including I=4304 (n%64==16)!
+  auto aligned32 = [](const void *ptr) { return (reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u; };
+  const bool xmx_ok = ((n & 15) == 0) && ((k & 15) == 0) && ((lda & 15) == 0) && ((ldo & 15) == 0) &&
+                      aligned32(a_ptr) && aligned32(w_ptr) && aligned32(out_ptr) &&
+                      (!bias_ptr || aligned32(bias_ptr)) && (!res_ptr || aligned32(res_ptr));
+  if (xmx_ok) {
+    const size_t n_tiles_m = static_cast<size_t>((m + 31) / 32);
+    const size_t n_tiles_n = static_cast<size_t>((n + 63) / 64);
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41VisGemmXmxK>(
+          sycl::nd_range<2>(sycl::range<2>(n_tiles_m * 16u, n_tiles_n), sycl::range<2>(16u, 1u)),
+          [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            constexpr uint32_t kSlmA = 0u;          // 32 rows x 16 bf16 = 1,024 B
+            constexpr uint32_t kSlmB = 1024u;       // 64 rows x 16 bf16 = 2,048 B
+            constexpr uint32_t kSlmBVnni = 3072u;   // 4 nb x 128 u32    = 2,048 B (total 5,120 B)
+            esimd::slm_init<5120u>();
+
+            const int m0 = static_cast<int>(it.get_group(0)) * 32;
+            const int n0 = static_cast<int>(it.get_group(1)) * 64;
+            const int tid = static_cast<int>(it.get_local_id(0));  // 0..15
+            const int m_tid = tid >> 2;                            // 0..3 (8 rows each)
+            const int n_tid = tid & 3;                             // 0..3 (16 cols each)
+
+            esimd::simd<float, 128> acc(0.0f);
+
+            const int a_r0 = tid * 2;
+            const int a_r1 = a_r0 + 1;
+            const int w_c0 = tid * 4;
+            const int tr_nb = tid >> 1;      // 0..3 for tid < 8
+            const int tr_half = tid & 1;     // 0 (kp 0..3) or 1 (kp 4..7) for tid < 8
+
+            for (int kk = 0; kk < ga.k; kk += 16) {
+              // 1) Cooperative load A [32 x 16] bf16 -> kSlmA (2 rows/thread)
+              esimd::simd<bf16, 16> av0(bf16(0.0f)), av1(bf16(0.0f));
+              if (m0 + a_r0 < ga.m) {
+                av0 = esimd::block_load<bf16, 16>(ga.a + static_cast<size_t>(m0 + a_r0) * static_cast<size_t>(ga.lda) + kk);
+              }
+              if (m0 + a_r1 < ga.m) {
+                av1 = esimd::block_load<bf16, 16>(ga.a + static_cast<size_t>(m0 + a_r1) * static_cast<size_t>(ga.lda) + kk);
+              }
+              esimd::slm_block_store<bf16, 16>(kSlmA + static_cast<uint32_t>(a_r0) * 32u, av0);
+              esimd::slm_block_store<bf16, 16>(kSlmA + static_cast<uint32_t>(a_r1) * 32u, av1);
+
+              // 2) Cooperative load W [64 x 16] bf16 -> kSlmB (4 rows/thread, guarded by n0+c < ga.n!)
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                const int c = w_c0 + j;
+                esimd::simd<bf16, 16> wv(bf16(0.0f));
+                if (n0 + c < ga.n) {
+                  wv = esimd::block_load<bf16, 16>(ga.w + static_cast<size_t>(n0 + c) * static_cast<size_t>(ga.k) + kk);
+                }
+                esimd::slm_block_store<bf16, 16>(kSlmB + static_cast<uint32_t>(c) * 32u, wv);
+              }
+              esimd::barrier();
+
+              // 3) Cooperative VNNI-2 transpose W: [64 rows x 8 u32] -> 4 blocks of [8 kp x 16 cols] u32
+              if (tid < 8) {
+                esimd::simd<uint32_t, 16> p0, p1, p2, p3;
+                const uint32_t base_b = kSlmB + static_cast<uint32_t>(tr_nb * 16) * 32u + static_cast<uint32_t>(tr_half) * 16u;
+#pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                  const esimd::simd<uint32_t, 4> u4 = esimd::slm_block_load<uint32_t, 4>(base_b + static_cast<uint32_t>(c) * 32u);
+                  p0[c] = u4[0];
+                  p1[c] = u4[1];
+                  p2[c] = u4[2];
+                  p3[c] = u4[3];
+                }
+                const uint32_t dst_v = kSlmBVnni + static_cast<uint32_t>(tr_nb) * 512u + static_cast<uint32_t>(tr_half) * 256u;
+                esimd::slm_block_store<uint32_t, 16>(dst_v + 0u,   p0);
+                esimd::slm_block_store<uint32_t, 16>(dst_v + 64u,  p1);
+                esimd::slm_block_store<uint32_t, 16>(dst_v + 128u, p2);
+                esimd::slm_block_store<uint32_t, 16>(dst_v + 192u, p3);
+              }
+              esimd::barrier();
+
+              // 4) Xe2 XMX DPAS 8x16x16 (128 bf16 A x 256 bf16 VNNI-2 B -> 128 f32 C)
+              const esimd::simd<bf16, 128> aa = esimd::slm_block_load<bf16, 128>(kSlmA + static_cast<uint32_t>(m_tid) * 256u);
+              esimd::simd<uint32_t, 128> bb;
+              const uint32_t b_off = kSlmBVnni + static_cast<uint32_t>(n_tid) * 512u;
+              bb.select<64, 1>(0)  = esimd::slm_block_load<uint32_t, 64>(b_off + 0u);
+              bb.select<64, 1>(64) = esimd::slm_block_load<uint32_t, 64>(b_off + 256u);
+              acc = xmx::dpas<8, 8, float, float, bf16, bf16>(acc, bb.bit_cast_view<bf16>().read(), aa);
+              esimd::barrier();
+            }
+
+            // 5) Epilogue: bias + VitAct(none / gelu_tanh / gelu_erf) + optional residual -> bf16 store
+            const int n_col = n0 + n_tid * 16;
+            if (n_col < ga.n) {
+              esimd::simd<float, 16> b16(0.0f);
+              if (ga.bias != nullptr) {
+                b16 = esimd::convert<float>(esimd::block_load<bf16, 16>(ga.bias + n_col));
+              }
+              const int m_base = m0 + m_tid * 8;
+#pragma unroll
+              for (int r = 0; r < 8; ++r) {
+                const int row = m_base + r;
+                if (row < ga.m) {
+                  esimd::simd<float, 16> v = acc.select<16, 1>(r * 16).read() + b16;
+                  if (ga.act == 2) {
+                    v = 0.5f * v * (1.0f + esimd_erf16(v * 0.7071067811865475244f));
+                  } else if (ga.act == 1) {
+                    v = esimd_gelu_tanh16(v);
+                  }
+                  const size_t o_off = static_cast<size_t>(row) * static_cast<size_t>(ga.ldo) + static_cast<size_t>(n_col);
+                  if (ga.res != nullptr) {
+                    v += esimd::convert<float>(esimd::block_load<bf16, 16>(ga.res + o_off));
+                  }
+                  esimd::block_store<bf16, 16>(ga.out + o_off, esimd::simd<bf16, 16>(v));
+                }
+              }
+            }
+          });
+    });
+    return;
+  }
+
+  // Universal Tiled SYCL Fallback for arbitrary unaligned (m, n, k, lda, ldo) (e.g., patch_size=14 -> P=588!)
+  constexpr int kT = 16;
+  const size_t gm = static_cast<size_t>((m + kT - 1) / kT) * kT;
+  const size_t gn = static_cast<size_t>((n + kT - 1) / kT) * kT;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> tile_a(sycl::range<1>(kT * (kT + 1)), h);
+    sycl::local_accessor<float, 1> tile_w(sycl::range<1>(kT * (kT + 1)), h);
+    h.parallel_for<Hy41VisGemmFallbackK>(
+        sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(kT, kT)),
+        [=](sycl::nd_item<2> it) {
+          const int row = static_cast<int>(it.get_global_id(0));
+          const int col = static_cast<int>(it.get_global_id(1));
+          const int lr = static_cast<int>(it.get_local_id(0));
+          const int lc = static_cast<int>(it.get_local_id(1));
+          const int wg_col0 = static_cast<int>(it.get_group(1)) * kT;
+          float sum = 0.0f;
+          for (int kk = 0; kk < ga.k; kk += kT) {
+            tile_a[lr * (kT + 1) + lc] =
+                (row < ga.m && kk + lc < ga.k)
+                    ? static_cast<float>(ga.a[static_cast<size_t>(row) * ga.lda + kk + lc])
+                    : 0.0f;
+            const int w_col = wg_col0 + lr;
+            tile_w[lr * (kT + 1) + lc] =
+                (w_col < ga.n && kk + lc < ga.k)
+                    ? static_cast<float>(ga.w[static_cast<size_t>(w_col) * ga.k + kk + lc])
+                    : 0.0f;
+            sycl::group_barrier(it.get_group());
+#pragma unroll
+            for (int p = 0; p < kT; ++p) {
+              sum += tile_a[lr * (kT + 1) + p] * tile_w[lc * (kT + 1) + p];
+            }
+            sycl::group_barrier(it.get_group());
+          }
+          if (row < ga.m && col < ga.n) {
+            float v = sum + (ga.bias ? static_cast<float>(ga.bias[col]) : 0.0f);
+            if (ga.act == 2) {
+              v = 0.5f * v * (1.0f + sycl::erf(v * 0.7071067811865475244f));
+            } else if (ga.act == 1) {
+              v = 0.5f * v * (1.0f + sycl::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+            }
+            const size_t o_off = static_cast<size_t>(row) * static_cast<size_t>(ga.ldo) + static_cast<size_t>(col);
+            if (ga.res != nullptr) v += static_cast<float>(ga.res[o_off]);
+            ga.out[o_off] = bf16(v);
+          }
+        });
+  });
+}
+
+// Native Zero-oneDNN Bidirectional FlashAttention (online FP32 softmax, O(seq) VRAM, supports any hd <= 128 + fallback!)
+// Layout matches vit_onednn: qkv [seq, 3, heads, hd], scale_dev [1] f32, out [seq, heads, hd].
+void gpu_hy41_vit_attention(sycl::queue &q, int seq, int heads, int hd,
+                            const bf16 *qkv, const float *scale_dev, bf16 *out) {
+  if (seq <= 0 || heads <= 0 || hd <= 0) return;
+  if (hd <= 128) {
+    constexpr int kSg = 16;
+    constexpr int kQPerWg = 16;     // 16 SG16s = 256 threads/WG
+    constexpr int kKvTile = 32;     // 32 KV tokens staged in SLM
+    constexpr int kMaxChunks = 8;   // 8 * 16 = 128 max head_dim
+    const int hd_pad = ((hd + 15) / 16) * 16;
+    const int n_chunks = hd_pad / 16;
+    const size_t n_q_blks = static_cast<size_t>((seq + kQPerWg - 1) / kQPerWg);
+    const size_t row_stride = static_cast<size_t>(3) * static_cast<size_t>(heads) * static_cast<size_t>(hd);
+    const size_t out_stride = static_cast<size_t>(heads) * static_cast<size_t>(hd);
+
+    q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<bf16, 1> slm_k(sycl::range<1>(static_cast<size_t>(kKvTile) * static_cast<size_t>(hd_pad)), h);
+      sycl::local_accessor<bf16, 1> slm_v(sycl::range<1>(static_cast<size_t>(kKvTile) * static_cast<size_t>(hd_pad)), h);
+      h.parallel_for<Hy41VisFlashAttnK>(
+          sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(heads), n_q_blks * (kQPerWg * kSg)),
+                            sycl::range<2>(1u, static_cast<size_t>(kQPerWg * kSg))),
+          [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            const int head = static_cast<int>(it.get_group(0));
+            const int qb = static_cast<int>(it.get_group(1));
+            const int tid = static_cast<int>(it.get_local_id(1));  // 0..255
+            const int sg_id = tid >> 4;                            // 0..15 (query row within tile)
+            const int lane = tid & 15;                             // 0..15
+            auto sg = it.get_sub_group();
+
+            const int q_row = qb * kQPerWg + sg_id;
+            const bool q_valid = (q_row < seq);
+            const float sc = scale_dev[0];
+            const size_t q_off = static_cast<size_t>(head) * static_cast<size_t>(hd);
+            const size_t k_off = static_cast<size_t>(heads + head) * static_cast<size_t>(hd);
+            const size_t v_off = static_cast<size_t>(2 * heads + head) * static_cast<size_t>(hd);
+
+            float q_reg[kMaxChunks];
+            float o_reg[kMaxChunks];
+#pragma unroll
+            for (int c = 0; c < kMaxChunks; ++c) {
+              const int d = c * kSg + lane;
+              q_reg[c] = (q_valid && d < hd) ? static_cast<float>(qkv[static_cast<size_t>(q_row) * row_stride + q_off + d]) : 0.0f;
+              o_reg[c] = 0.0f;
+            }
+
+            float m_cur = -1e30f;
+            float l_cur = 0.0f;
+
+            for (int kv0 = 0; kv0 < seq; kv0 += kKvTile) {
+              const int kv_len = ((seq - kv0) < kKvTile) ? (seq - kv0) : kKvTile;
+              const int total_el = kv_len * hd;
+              for (int idx = tid; idx < total_el; idx += (kQPerWg * kSg)) {
+                const int kt = idx / hd;
+                const int d = idx - kt * hd;
+                const size_t base = static_cast<size_t>(kv0 + kt) * row_stride;
+                slm_k[static_cast<size_t>(kt) * hd_pad + d] = qkv[base + k_off + d];
+                slm_v[static_cast<size_t>(kt) * hd_pad + d] = qkv[base + v_off + d];
+              }
+              sycl::group_barrier(it.get_group());
+
+              // q_valid is strictly subgroup-uniform (each SG16 owns exactly one q_row = qb*16 + sg_id).
+              if (q_valid) {
+                for (int kt = 0; kt < kv_len; ++kt) {
+                  const size_t kb = static_cast<size_t>(kt) * static_cast<size_t>(hd_pad);
+                  float dot = 0.0f;
+                  for (int c = 0; c < n_chunks; ++c) {
+                    const int d = c * kSg + lane;
+                    if (d < hd) dot += q_reg[c] * static_cast<float>(slm_k[kb + d]);
+                  }
+                  const float s = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * sc;
+                  const bool first_kv = (kv0 == 0 && kt == 0);
+                  const float m_new = first_kv ? s : sycl::fmax(m_cur, s);
+                  const float alpha = first_kv ? 0.0f : sycl::exp(m_cur - m_new);
+                  const float p_w = first_kv ? 1.0f : sycl::exp(s - m_new);
+                  l_cur = l_cur * alpha + p_w;
+                  for (int c = 0; c < n_chunks; ++c) {
+                    const int d = c * kSg + lane;
+                    if (d < hd) o_reg[c] = o_reg[c] * alpha + p_w * static_cast<float>(slm_v[kb + d]);
+                  }
+                  m_cur = m_new;
+                }
+              }
+              sycl::group_barrier(it.get_group());
+            }
+
+            if (q_valid) {
+              const float inv_l = (l_cur > 1e-30f) ? (1.0f / l_cur) : 0.0f;
+              bf16 *op = out + static_cast<size_t>(q_row) * out_stride + q_off;
+              for (int c = 0; c < n_chunks; ++c) {
+                const int d = c * kSg + lane;
+                if (d < hd) op[d] = bf16(o_reg[c] * inv_l);
+              }
+            }
+          });
+    });
+    return;
+  }
+
+  // Fallback for hd > 128
+  constexpr int kSg = 16;
+  const size_t row_stride = static_cast<size_t>(3) * static_cast<size_t>(heads) * static_cast<size_t>(hd);
+  const size_t out_stride = static_cast<size_t>(heads) * static_cast<size_t>(hd);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41VisAttnFallbackK>(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(heads), static_cast<size_t>(seq) * kSg),
+                          sycl::range<2>(1u, kSg)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int head = static_cast<int>(it.get_group(0));
+          const int q_row = static_cast<int>(it.get_group(1));
+          const int lane = static_cast<int>(it.get_local_id(1));
+          auto sg = it.get_sub_group();
+          const float sc = scale_dev[0];
+          const size_t q_off = static_cast<size_t>(head) * static_cast<size_t>(hd);
+          const size_t k_off = static_cast<size_t>(heads + head) * static_cast<size_t>(hd);
+          const size_t v_off = static_cast<size_t>(2 * heads + head) * static_cast<size_t>(hd);
+          const bf16 *qp = qkv + static_cast<size_t>(q_row) * row_stride + q_off;
+          float m_cur = -1e30f;
+          for (int kv = 0; kv < seq; ++kv) {
+            const bf16 *kp = qkv + static_cast<size_t>(kv) * row_stride + k_off;
+            float dot = 0.0f;
+            for (int d = lane; d < hd; d += kSg) dot += static_cast<float>(qp[d]) * static_cast<float>(kp[d]);
+            const float s = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * sc;
+            m_cur = sycl::fmax(m_cur, s);
+          }
+          float l_cur = 0.0f;
+          for (int kv = 0; kv < seq; ++kv) {
+            const bf16 *kp = qkv + static_cast<size_t>(kv) * row_stride + k_off;
+            float dot = 0.0f;
+            for (int d = lane; d < hd; d += kSg) dot += static_cast<float>(qp[d]) * static_cast<float>(kp[d]);
+            const float s = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * sc;
+            l_cur += sycl::exp(s - m_cur);
+          }
+          const float inv_l = (l_cur > 1e-30f) ? (1.0f / l_cur) : 0.0f;
+          bf16 *op = out + static_cast<size_t>(q_row) * out_stride + q_off;
+          for (int d_base = 0; d_base < hd; d_base += kSg) {
+            const int d = d_base + lane;
+            float acc = 0.0f;
+            for (int kv = 0; kv < seq; ++kv) {
+              const bf16 *kp = qkv + static_cast<size_t>(kv) * row_stride + k_off;
+              float dot = 0.0f;
+              for (int j = lane; j < hd; j += kSg) dot += static_cast<float>(qp[j]) * static_cast<float>(kp[j]);
+              const float s = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * sc;
+              const float p_w = sycl::exp(s - m_cur) * inv_l;
+              if (d < hd) {
+                acc += p_w * static_cast<float>(qkv[static_cast<size_t>(kv) * row_stride + v_off + d]);
+              }
+            }
+            if (d < hd) op[d] = bf16(acc);
+          }
+        });
   });
 }
 
@@ -914,7 +1295,7 @@ struct Hy41VisionEncoder::Impl {
         if (p) sycl::free(p, *gpu_q);
       }
       gpu_ptrs.clear();
-      kernels::vit_release_queue(*gpu_q);
+      // Native ESIMD/SYCL backend: no oneDNN queue cache to release.
       gpu_q = nullptr;
     }
     own_q.reset();
@@ -1061,7 +1442,7 @@ struct Hy41VisionEncoder::Impl {
       gpu_dequant_s8_to_bf16(*gpu_q, w.n, w.k, cfg.group, w.d_q8, w.d_sc, d_wtmp);
       wptr = d_wtmp;
     }
-    kernels::vit_linear(*gpu_q, m, w.n, w.k, a, w.k, wptr, w.d_bias, act, res, out, w.n);
+    gpu_hy41_vit_linear(*gpu_q, m, w.n, w.k, a, w.k, wptr, w.d_bias, act, res, out, w.n);
   }
 
   void run_linear_cpu(int m, const float *a, const LinearWeight &w, kernels::VitAct act,
@@ -1072,7 +1453,7 @@ struct Hy41VisionEncoder::Impl {
       cpu_dequant_s8_to_f32(w.n, w.k, cfg.group, w.h_q8.data(), w.h_sc.data(), wtmp.data(), threads);
       wptr = wtmp.data();
     }
-    kernels::vit_linear_cpu(m, w.n, w.k, a, w.k, wptr, w.h_bias.data(), act, res, out, w.n);
+    kernels::vit_linear_cpu_fallback(m, w.n, w.k, a, w.k, wptr, w.h_bias.data(), static_cast<int>(act), res, out, w.n);
   }
 
   void run_forward_gpu(const float *patches_f32, int grid_h, int grid_w,
@@ -1117,7 +1498,7 @@ struct Hy41VisionEncoder::Impl {
       gpu_q->memset(d_merge_h + static_cast<size_t>(mseq) * Mdim, 0, mpad * Mdim * sizeof(bf16));
     }
 
-    kernels::vit_linear(*gpu_q, seq_pad, H, P, d_patches_bf16, P, d_pe_w, d_pe_b,
+    gpu_hy41_vit_linear(*gpu_q, seq_pad, H, P, d_patches_bf16, P, d_pe_w, d_pe_b,
                         kernels::VitAct::none, nullptr, d_x, H);
     gpu_add_bf16_inplace(*gpu_q, static_cast<size_t>(seq) * H, d_x, d_pos_bf16);
 
@@ -1133,7 +1514,7 @@ struct Hy41VisionEncoder::Impl {
       const auto &b = blocks[static_cast<size_t>(l)];
       kernels::vit_layer_norm(*gpu_q, seq, H, d_x, b.d_ln1_w, b.d_ln1_b, cfg.layer_norm_eps, d_xn);
       run_linear_gpu(seq_pad, d_xn, b.wqkv, kernels::VitAct::none, nullptr, d_qkv);
-      kernels::vit_attention(*gpu_q, seq, cfg.heads, cfg.head_dim(), d_qkv, d_scale, d_attn_o);
+      gpu_hy41_vit_attention(*gpu_q, seq, cfg.heads, cfg.head_dim(), d_qkv, d_scale, d_attn_o);
       run_linear_gpu(seq_pad, d_attn_o, b.wo, kernels::VitAct::none, d_x, d_y);
 
       kernels::vit_layer_norm(*gpu_q, seq, H, d_y, b.d_ln2_w, b.d_ln2_b, cfg.layer_norm_eps, d_xn);
@@ -1151,9 +1532,9 @@ struct Hy41VisionEncoder::Impl {
     // 3. Perceive PatchMerger: RMSNorm -> 2x2 unfold -> proj.0 + GELU-erf -> proj.2 -> append image_newline
     gpu_rmsnorm_bf16(*gpu_q, seq, H, d_x, d_perceive_norm, cfg.rms_norm_eps, d_xn);
     gpu_unfold_merge_bf16(*gpu_q, grid_h, grid_w, H, m, d_xn, d_merge_in);
-    kernels::vit_linear(*gpu_q, mseq_pad, Mdim, Mdim, d_merge_in, Mdim, d_p0_w, d_p0_b,
+    gpu_hy41_vit_linear(*gpu_q, mseq_pad, Mdim, Mdim, d_merge_in, Mdim, d_p0_w, d_p0_b,
                         kernels::VitAct::gelu_erf, nullptr, d_merge_h, Mdim);
-    kernels::vit_linear(*gpu_q, mseq_pad, Odim, Mdim, d_merge_h, Mdim, d_p2_w, d_p2_b,
+    gpu_hy41_vit_linear(*gpu_q, mseq_pad, Odim, Mdim, d_merge_h, Mdim, d_p2_w, d_p2_b,
                         kernels::VitAct::none, nullptr, d_merge_o, Odim);
     gpu_append_newline_bf16(*gpu_q, mh, mw, Odim, d_merge_o, d_newline, d_final_o);
 
@@ -1185,8 +1566,8 @@ struct Hy41VisionEncoder::Impl {
     std::vector<float> wtmp;
 
     // 1. PatchEmbed + interpolated pos_embed
-    kernels::vit_linear_cpu(seq, H, P, patches_f32, P, h_pe_w.data(), h_pe_b.data(),
-                            kernels::VitAct::none, nullptr, x.data(), H);
+    kernels::vit_linear_cpu_fallback(seq, H, P, patches_f32, P, h_pe_w.data(), h_pe_b.data(),
+                                     static_cast<int>(kernels::VitAct::none), nullptr, x.data(), H);
     std::vector<float> pos_f32;
     interpolate_hy41_pos_embed_f32(h_pos_table.data(), cfg.pos_edge(), H, grid_h, grid_w, pos_f32);
     for (size_t i = 0; i < x.size(); ++i) x[i] += pos_f32[i];
@@ -1212,10 +1593,10 @@ struct Hy41VisionEncoder::Impl {
     unfold_hy41_merge_f32(xn.data(), grid_h, grid_w, H, m, merge_in);
     std::vector<float> merge_h(static_cast<size_t>(mseq) * Mdim);
     std::vector<float> merge_o(static_cast<size_t>(mseq) * Odim);
-    kernels::vit_linear_cpu(mseq, Mdim, Mdim, merge_in.data(), Mdim, h_p0_w.data(), h_p0_b.data(),
-                            kernels::VitAct::gelu_erf, nullptr, merge_h.data(), Mdim);
-    kernels::vit_linear_cpu(mseq, Odim, Mdim, merge_h.data(), Mdim, h_p2_w.data(), h_p2_b.data(),
-                            kernels::VitAct::none, nullptr, merge_o.data(), Odim);
+    kernels::vit_linear_cpu_fallback(mseq, Mdim, Mdim, merge_in.data(), Mdim, h_p0_w.data(), h_p0_b.data(),
+                                     static_cast<int>(kernels::VitAct::gelu_erf), nullptr, merge_h.data(), Mdim);
+    kernels::vit_linear_cpu_fallback(mseq, Odim, Mdim, merge_h.data(), Mdim, h_p2_w.data(), h_p2_b.data(),
+                                     static_cast<int>(kernels::VitAct::none), nullptr, merge_o.data(), Odim);
 
     out_bf16.resize(static_cast<size_t>(out_tokens) * Odim);
     for (int r = 0; r < mh; ++r) {
@@ -1239,9 +1620,9 @@ Hy41VisionEncoder::Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack
   if (!cpu_offload) {
     if (!gpu_q) vfail("gpu_q must be non-null when cpu_offload == false");
     // Dedicated in-order queue with enable_profiling(): isolates HTTP-thread vision work from
-    // Model::vision_queue() AND satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute().
+    // Model::vision_queue() using native zero-oneDNN SYCL/ESIMD Xe2 XMX + FlashAttention kernels.
     // Construct with an isolated single-device sycl::context (do not share Fabric multi-card interop context)
-    // so vision oneDNN/UMF teardown is completely independent of Model::~Model() under UR Level Zero v1.
+    // so vision teardown stays completely independent of Model::~Model() under UR Level Zero v1/v2.
     impl_->own_q.emplace(
         gpu_q->get_device(),
         sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});

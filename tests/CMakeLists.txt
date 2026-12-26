@@ -93,7 +93,7 @@ target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE
 xenithium_test(ds41-vision-host TIMEOUT 120 LIBS xenithium_ds41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-ds41-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-ds41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
-xenithium_test(hy41-vision-host TIMEOUT 120 LIBS xenithium_hy41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
+xenithium_test(hy41-vision-host TIMEOUT 120 LIBS xenithium_hy41_vision xenithium_kernels xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-hy41-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-hy41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
 xenithium_test(ling33-vision-host TIMEOUT 120 LIBS xenithium_ling33_vision xenithium_model xenithium_util Threads::Threads)

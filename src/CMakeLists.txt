@@ -88,7 +88,7 @@ target_link_libraries(xenithium_ds41_vision PUBLIC xenithium_rt xenithium_model 
 add_library(xenithium_hy41_vision STATIC vision/hy41_vision.cpp)
 xenithium_sycl(xenithium_hy41_vision)
 target_include_directories(xenithium_hy41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(xenithium_hy41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
+target_link_libraries(xenithium_hy41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels Threads::Threads)
 
 add_library(xenithium_ling33_vision STATIC vision/ling33_vision.cpp)
 xenithium_sycl(xenithium_ling33_vision)

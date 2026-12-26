@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// B-Line native C++20/SYCL/oneDNN Hy4.1-flash SigLIP2-So400m AnyRes Vision Encoder (up to 2048x2048).
+// B-Line native C++20/SYCL/ESIMD Hy4.1-flash SigLIP2-So400m AnyRes Vision Encoder (up to 2048x2048, zero oneDNN).
 // Architecture (exact port of transformers HYV4VLVisionModel + HYV4VLImageProcessor):
 //   - AnyRes bicubic smart_resize (factor=32, min_pixels=4096, max_pixels=4194304, mean=0.5, std=0.5)
 //   - PatchEmbed Conv2d(3 -> 1152, k=16, s=16) + 128x128 learned pos_embed bilinear interp ((h+0.1)/128, (w+0.1)/128)
@@ -110,7 +110,7 @@ class Hy41VisionEncoder {
   // gpu_q may be nullptr when cpu_offload == true (0.000 GiB GPU VRAM).
   // When cpu_offload == false, constructs a dedicated owned in-order sycl::queue with enable_profiling()
   // in an isolated sycl::context on gpu_q->get_device() so HTTP-thread vision work never races Model queues and
-  // satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute() requirements.
+  // keeps vision queue scheduling & teardown isolated from LLM graph capture on Level Zero v1/v2.
   // pack_dir may be a directory containing hy41_vision.safetensors / vision_siglip2_q8.safetensors /
   // vision_siglip2_bf16.safetensors / vision.safetensors / model.safetensors + config.json/vision_config.json,
   // or a direct path to a single .safetensors file.
