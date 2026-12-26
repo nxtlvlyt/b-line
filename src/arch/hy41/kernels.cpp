@@ -9351,6 +9351,18 @@ void k_moe_route_sigmoid(sycl::queue &q, int rows, int n_experts, int topk,
                          int32_t *out_idx, float *out_w) {
   if (rows <= 0 || n_experts <= 0 || topk <= 0) return;
 
+  // P5-B2a (v1.5.8): Fast ESIMD 64T-WG top-16 router for prefill (rows > 16, n_experts=512, topk=16)
+  if (n_experts == 512 && topk == 16 && rows > 16) {
+    static const bool use_esimd_pf_route = env_flag_on("XEN_HY41_ROUTE_SIGMOID_ESIMD", true);
+    if (use_esimd_pf_route) {
+      void launch_moe_route_sigmoid_512_esimd(sycl::queue &q, int rows, const float *router_logits,
+                                              const float *e_bias, bool norm_topk, float scaling_factor,
+                                              int32_t *out_idx, float *out_w);
+      launch_moe_route_sigmoid_512_esimd(q, rows, router_logits, e_bias, norm_topk, scaling_factor, out_idx, out_w);
+      return;
+    }
+  }
+
   // Fast ZERO-SLM, ZERO-BARRIER 1-SG16-per-row register top-16 router for Hy4.1 (n_experts=512, topk=16):
   // Eliminates 33 group_barrier()s/layer (1,353 barriers/step!) with bit-exact smallest-id tie-break!
   if (n_experts == 512 && topk == 16) {
@@ -10058,6 +10070,11 @@ static_assert(sizeof(Hy41RouteBinArgs) <= 256, "compact ESIMD route_bin payload 
 
 class Hy41RouteBin1EsimdK;
 class Hy41RouteBinMultiEsimdK;
+class Hy41RouteBinMultiWgEsimdK;
+class Hy41MoeRouteSigmoid512EsimdK;
+class Hy41PfRouteHistEsimdK;
+class Hy41PfPrefixJobsEsimdK;
+class Hy41PfScatterJobsEsimdK;
 
 // Extract top-16 from a 128-element chunk [chunk_base .. chunk_base+127] with exact lowest-index tie-break!
 SYCL_ESIMD_FUNCTION inline void esimd_top16_of_128(
@@ -10230,6 +10247,237 @@ void launch_route_bin_silu_1_esimd(sycl::queue &q, const Hy41RouteBinArgs &a) {
                   ijb.n_tok = 1;
                   ijb.pad = 0;
                   a.jobs_dev[j] = ijb;
+                }
+              }
+            }
+          }
+        });
+  });
+}
+
+void launch_route_bin_silu_multi_wg_esimd(sycl::queue &q, const Hy41RouteBinArgs &a) {
+  // P5-B1 (v1.5.8): Multi-WG vectorized ESIMD for rows = 2..16 (ZE-8 / ZE-16 verify & C=2..16 decode!):
+  //   - Grid: (1 + rows) WGs x 64 ESIMD threads (9 Xe cores for ZE-8 in 1 single kernel launch, 0 extra graph nodes!)
+  //   - WGs 1..rows: execute Phase 5 (optional lat_in copy + shared SiLU*Up) 100% concurrently with WG 0 -> 0 us tail!
+  //   - WG 0 (64 threads):
+  //       Phase 1a (4 threads/row): 4x parallel esimd_top16_of_128 into SLM
+  //       Phase 1b (rows threads):  esimd_top16_of_64 -> SIMD-16 slm_atomic_update<bit_or> + slm_scatter weights
+  //       Phase 2  (64 threads):    hardware SIMD-8 esimd::cbit(mask) -> jneed (0 nested scalar loops!)
+  //       Phase 3  (thread 0):      canonical ascending SIMD-32 Hillis-Steele prefix sum -> job_off & n_jobs_dev[0]
+  //       Phase 4  (64 threads):    zero-rescan emit using esimd::fbl(mask) + 1 SLM block load of w16!
+  constexpr uint32_t kOffTmpCh = 0u;      // 16 * 64 * 4 = 4096 B (reused after Phase 1b as kOffMask/kOffNeed)
+  constexpr uint32_t kOffTmpSv = 4096u;   // 16 * 64 * 4 = 4096 B (reused after Phase 1b as kOffJob)
+  constexpr uint32_t kOffTmpId = 8192u;   // 16 * 64 * 4 = 4096 B
+  constexpr uint32_t kOffWt    = 12288u;  // 512 * 16 * 4 = 32768 B (float wt[loc_e][r])
+  constexpr uint32_t kOffMask  = 0u;      // 512 * 4 = 2048 B
+  constexpr uint32_t kOffNeed  = 2048u;   // 512 * 4 = 2048 B
+  constexpr uint32_t kOffJob   = 4096u;   // 512 * 4 = 2048 B
+  constexpr uint32_t kSlmBytes = 45056u;  // 44 KiB << 128 KiB BMG SLM!
+
+  const size_t n_wgs = static_cast<size_t>(1 + a.rows);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RouteBinMultiWgEsimdK>(
+        sycl::nd_range<1>(n_wgs * 64u, 64u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int wg = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int in_stride = a.moe_hidden + 2 * a.si;
+          const int post_stride = a.moe_hidden + a.si;
+
+          // WGs 1..rows: concurrent per-row lat_in copy + shared SiLU*Up across separate Xe cores!
+          if (wg >= 1) {
+            const int r = wg - 1;
+            if (a.lat_in_out != nullptr) {
+              const bf16 *src_r = a.moe_in_out + static_cast<size_t>(r) * static_cast<size_t>(in_stride);
+              bf16 *dst_r = a.lat_in_out + static_cast<size_t>(r) * static_cast<size_t>(a.moe_hidden);
+              for (int c = tid * 32; c + 32 <= a.moe_hidden; c += 64 * 32) {
+                esimd::block_store<bf16, 32>(dst_r + c, esimd::block_load<bf16, 32>(src_r + c));
+              }
+            }
+            const bf16 *g_ptr = a.moe_in_out + static_cast<size_t>(r) * static_cast<size_t>(in_stride) + a.moe_hidden;
+            const bf16 *u_ptr = g_ptr + a.si;
+            bf16 *dst = a.moe_post_in + static_cast<size_t>(r) * static_cast<size_t>(post_stride) + a.moe_hidden;
+            for (int c = tid * 32; c + 32 <= a.si; c += 64 * 32) {
+              esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(g_ptr + c);
+              esimd::simd<float, 32> uv = esimd::block_load<bf16, 32>(u_ptr + c);
+              esimd::simd<float, 32> y = (gv / (1.0f + esimd::exp(-gv))) * uv;
+              esimd::block_store<bf16, 32>(dst + c, esimd::simd<bf16, 32>(y));
+            }
+            if (tid == 0) {
+              for (int c = (a.si & ~31); c < a.si; ++c) {
+                const float gv = static_cast<float>(g_ptr[c]);
+                const float uv = static_cast<float>(u_ptr[c]);
+                const float e = static_cast<float>(esimd::exp(esimd::simd<float, 4>(-gv))[0]);
+                dst[c] = bf16((gv / (1.0f + e)) * uv);
+              }
+            }
+            return;
+          }
+
+          // WG 0 (64 ESIMD threads): 4x parallel top-16 + atomic-bitmask bin + zero-rescan emit!
+          esimd::slm_init<kSlmBytes>();
+          const bool norm_topk = (a.flags & 1) != 0;
+          const bool layer_has_iq = (a.flags & 2) != 0;
+          const bool need_int4 = (a.flags & 4) != 0;
+
+          // Phase 1a: 4 threads per row extract top-16 of each 128-expert chunk in parallel!
+          if (tid < a.rows * 4) {
+            const int r = tid >> 2;
+            const int c = tid & 3;
+            const float *lg_r = a.router_logits + static_cast<size_t>(r) * 512u;
+            const uint32_t base = static_cast<uint32_t>(c) * 128u;
+            esimd::simd<float, 16> c16, s16;
+            esimd::simd<uint32_t, 16> i16;
+            esimd_top16_of_128(lg_r + base, a.e_bias ? (a.e_bias + base) : nullptr, base, c16, s16, i16);
+            const uint32_t off = static_cast<uint32_t>(r * 64 + c * 16) * 4u;
+            esimd::slm_block_store<float, 16>(kOffTmpCh + off, c16);
+            esimd::slm_block_store<float, 16>(kOffTmpSv + off, s16);
+            esimd::slm_block_store<uint32_t, 16>(kOffTmpId + off, i16);
+          }
+          esimd::barrier();
+
+          // Phase 1b: 1 thread per row merges 64 -> exact top-16 (kept in registers across barrier!)
+          esimd::simd<int32_t, 16> top_ids(0);
+          esimd::simd<float, 16> top_w(0.0f);
+          if (tid < a.rows) {
+            const uint32_t off = static_cast<uint32_t>(tid * 64) * 4u;
+            const esimd::simd<float, 64> ch64 = esimd::slm_block_load<float, 64>(kOffTmpCh + off);
+            const esimd::simd<float, 64> sv64 = esimd::slm_block_load<float, 64>(kOffTmpSv + off);
+            const esimd::simd<uint32_t, 64> id64 = esimd::slm_block_load<uint32_t, 64>(kOffTmpId + off);
+            esimd_top16_of_64(ch64, sv64, id64, norm_topk, a.scaling_factor, top_ids, top_w);
+            if (a.out_idx) esimd::block_store<int32_t, 16>(a.out_idx + static_cast<size_t>(tid) * 16u, top_ids);
+            if (a.out_w) esimd::block_store<float, 16>(a.out_w + static_cast<size_t>(tid) * 16u, top_w);
+          }
+          esimd::barrier();
+
+          // Reuse [0..6143] SLM for Mask / Need / Job; zero in 3 single SIMD-8 stores across 64 threads!
+          const uint32_t off8 = static_cast<uint32_t>(tid) * 32u;
+          esimd::slm_block_store<uint32_t, 8>(kOffMask + off8, esimd::simd<uint32_t, 8>(0u));
+          esimd::slm_block_store<int32_t, 8>(kOffNeed + off8, esimd::simd<int32_t, 8>(0));
+          esimd::slm_block_store<int32_t, 8>(kOffJob + off8, esimd::simd<int32_t, 8>(-1));
+          esimd::barrier();
+
+          // Phase 2a: 2-instruction SIMD-16 bitmask & weight scatter per row (eliminates 65,536-pair scan!)
+          if (tid < a.rows) {
+            const esimd::simd<int32_t, 16> loc_s = top_ids - a.e_begin;
+            const esimd::simd_mask<16> live = (loc_s >= 0) & (loc_s < a.hot_experts);
+            esimd::simd<uint32_t, 16> loc_u(0u);
+            loc_u.merge(esimd::simd<uint32_t, 16>(loc_s), live);
+            esimd::slm_atomic_update<esimd::atomic_op::bit_or, uint32_t, 16>(
+                kOffMask + loc_u * 4u, esimd::simd<uint32_t, 16>(1u << static_cast<uint32_t>(tid)), live);
+            esimd::slm_scatter<float, 16>(
+                kOffWt + (loc_u * 16u + static_cast<uint32_t>(tid)) * 4u, top_w, live);
+          }
+          esimd::barrier();
+
+          // Phase 2b: Hardware SIMD-8 popcount (esimd::cbit) -> jobs needed per local expert
+          const int e_start = tid * 8;
+          esimd::simd<uint32_t, 8> m8(0u);
+          if (e_start < a.hot_experts) {
+            m8 = esimd::slm_block_load<uint32_t, 8>(kOffMask + off8);
+            const esimd::simd<uint32_t, 8> cnt8 = esimd::cbit(m8);
+            esimd::simd<int32_t, 8> jneed(0);
+            jneed.merge(esimd::simd<int32_t, 8>(1), cnt8 > 0u);
+            jneed.merge(esimd::simd<int32_t, 8>(2), cnt8 > 8u);
+            esimd::slm_block_store<int32_t, 8>(kOffNeed + off8, jneed);
+          }
+          esimd::barrier();
+
+          // Phase 3: Canonical ascending SIMD-32 Hillis-Steele exclusive prefix sum (bit-exact job order!)
+          if (tid == 0) {
+            int32_t running = 0;
+            int32_t emitted = 0;
+            const int n_chunks32 = (a.hot_experts + 31) / 32;
+            for (int c = 0; c < n_chunks32; ++c) {
+              const uint32_t off = static_cast<uint32_t>(c) * 128u;
+              esimd::simd<int32_t, 32> nd = esimd::slm_block_load<int32_t, 32>(kOffNeed + off);
+              const int valid_n = ((c + 1) * 32 <= a.hot_experts) ? 32 : (a.hot_experts - c * 32);
+              if (valid_n < 32) {
+                const esimd::simd<int32_t, 32> lane_idx(0, 1);
+                nd.merge(esimd::simd<int32_t, 32>(0), lane_idx >= valid_n);
+              }
+              esimd::simd<int32_t, 32> inc = nd;
+              inc.select<31, 1>(1) += inc.select<31, 1>(0);
+              inc.select<30, 1>(2) += inc.select<30, 1>(0);
+              inc.select<28, 1>(4) += inc.select<28, 1>(0);
+              inc.select<24, 1>(8) += inc.select<24, 1>(0);
+              inc.select<16, 1>(16) += inc.select<16, 1>(0);
+              esimd::simd<int32_t, 32> exc = (inc - nd) + running;
+              const esimd::simd_mask<32> ok = (nd > 0) & (exc < a.max_jobs);
+              esimd::simd<int32_t, 32> job_out(-1);
+              job_out.merge(exc, ok);
+              esimd::slm_block_store<int32_t, 32>(kOffJob + off, job_out);
+              esimd::simd<int32_t, 32> end_clamped = exc + nd;
+              end_clamped.merge(esimd::simd<int32_t, 32>(a.max_jobs), end_clamped > a.max_jobs);
+              esimd::simd<int32_t, 32> end_j(0);
+              end_j.merge(end_clamped, ok);
+              const int32_t chunk_max = esimd::hmax<int32_t>(end_j);
+              if (chunk_max > emitted) emitted = chunk_max;
+              running += static_cast<int32_t>(inc[31]);
+            }
+            if (a.n_jobs_dev) a.n_jobs_dev[0] = emitted;
+          }
+          esimd::barrier();
+
+          // Phase 4: Zero-rescan parallel job emission across 64 threads (2 experts/thread on TP4, 4 on TP2!)
+          if (e_start < a.hot_experts) {
+            const esimd::simd<int32_t, 8> job8 = esimd::slm_block_load<int32_t, 8>(kOffJob + off8);
+            if ((job8 >= 0).any()) {
+              const int e_lim = (e_start + 8 < a.hot_experts) ? 8 : (a.hot_experts - e_start);
+              for (int di = 0; di < e_lim; ++di) {
+                const int j_idx0 = job8[di];
+                if (j_idx0 < 0) continue;
+                const int loc_e = e_start + di;
+                uint32_t m = m8[di];
+                const esimd::simd<float, 16> w16 =
+                    esimd::slm_block_load<float, 16>(kOffWt + static_cast<uint32_t>(loc_e) * 64u);
+                int32_t tp[16];
+                float tw[16];
+                int nt_all = 0;
+                while (m != 0u && nt_all < 16) {
+                  const int r = static_cast<int>(esimd::fbl(m));
+                  m &= (m - 1u);
+                  tp[nt_all] = r;
+                  tw[nt_all] = w16[r];
+                  ++nt_all;
+                }
+                const int n_chunks = (nt_all > 8) ? 2 : 1;
+                const size_t le = static_cast<size_t>(loc_e);
+                for (int ch = 0; ch < n_chunks; ++ch) {
+                  const int off = ch * 8;
+                  const int nt = (nt_all - off > 8) ? 8 : (nt_all - off);
+                  const int j_idx = j_idx0 + ch;
+                  if (j_idx >= a.max_jobs) break;
+                  if (!layer_has_iq) {
+                    Hy41Int4BatchedJob jb{};
+                    jb.gu_packed = a.gu_packed_dev + le * a.gu_pk_e;
+                    jb.gu_scale = a.gu_scale_dev + le * a.gu_sc_e;
+                    jb.dn_packed = a.dn_packed_dev + le * a.dn_pk_e;
+                    jb.dn_scale = a.dn_scale_dev + le * a.dn_sc_e;
+                    for (int t = 0; t < nt; ++t) { jb.tok_pos[t] = tp[off + t]; jb.tok_w[t] = tw[off + t]; }
+                    jb.n_tok = nt;
+                    jb.pad = 0;
+                    a.jobs_dev[j_idx] = jb;
+                  } else {
+                    Hy41IqBatchedJob qjb{};
+                    qjb.gu_soa16 = a.gu_iq_soa16_dev ? (a.gu_iq_soa16_dev + le * a.gu_iq_expert_u16) : nullptr;
+                    qjb.dn_soa16 = a.dn_iq_soa16_dev ? (a.dn_iq_soa16_dev + le * a.dn_iq_expert_u16) : nullptr;
+                    for (int t = 0; t < nt; ++t) { qjb.tok_pos[t] = tp[off + t]; qjb.tok_w[t] = tw[off + t]; }
+                    qjb.n_tok = nt;
+                    qjb.pad = 0;
+                    a.iq_jobs_dev[j_idx] = qjb;
+                    if (need_int4 && a.jobs_dev) {
+                      Hy41Int4BatchedJob ijb{};
+                      ijb.gu_packed = a.gu_packed_dev ? (a.gu_packed_dev + le * a.gu_pk_e) : nullptr;
+                      ijb.gu_scale = a.gu_scale_dev ? (a.gu_scale_dev + le * a.gu_sc_e) : nullptr;
+                      ijb.dn_packed = a.dn_packed_dev ? (a.dn_packed_dev + le * a.dn_pk_e) : nullptr;
+                      ijb.dn_scale = a.dn_scale_dev ? (a.dn_scale_dev + le * a.dn_sc_e) : nullptr;
+                      for (int t = 0; t < nt; ++t) { ijb.tok_pos[t] = tp[off + t]; ijb.tok_w[t] = tw[off + t]; }
+                      ijb.n_tok = nt;
+                      ijb.pad = 0;
+                      a.jobs_dev[j_idx] = ijb;
+                    }
+                  }
                 }
               }
             }
@@ -10487,7 +10735,12 @@ void k_hy41_route_bin_silu_fused(
     if (rows == 1) {
       launch_route_bin_silu_1_esimd(q, a);
     } else {
-      launch_route_bin_silu_multi_esimd(q, a);
+      static const bool use_multi_wg = env_flag_on("XEN_HY41_ROUTE_BIN_MULTI_WG", true);
+      if (use_multi_wg) {
+        launch_route_bin_silu_multi_wg_esimd(q, a);
+      } else {
+        launch_route_bin_silu_multi_esimd(q, a);
+      }
     }
     return;
   }
@@ -10498,6 +10751,297 @@ void k_hy41_route_bin_silu_fused(
                     gu_iq_soa16_dev, gu_iq_expert_u16, dn_iq_soa16_dev, dn_iq_expert_u16,
                     gu_packed_dev, gu_scale_dev, dn_packed_dev, dn_scale_dev,
                     moe_inter, jobs_dev, iq_jobs_dev, n_jobs_dev);
+}
+
+void launch_moe_route_sigmoid_512_esimd(sycl::queue &q, int rows, const float *router_logits,
+                                        const float *e_bias, bool norm_topk, float scaling_factor,
+                                        int32_t *out_idx, float *out_w) {
+  if (rows <= 0) return;
+  const size_t n_wgs = static_cast<size_t>((rows + 63) / 64);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MoeRouteSigmoid512EsimdK>(
+        sycl::nd_range<1>(n_wgs * 64u, 64u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int r = static_cast<int>(it.get_global_id(0));
+          if (r >= rows) return;
+          const float *lg_r = router_logits + static_cast<size_t>(r) * 512u;
+          esimd::simd<float, 64> ch64, sv64;
+          esimd::simd<uint32_t, 64> id64;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            esimd::simd<float, 16> c16, s16;
+            esimd::simd<uint32_t, 16> i16;
+            const uint32_t base = static_cast<uint32_t>(c) * 128u;
+            esimd_top16_of_128(lg_r + base, e_bias ? (e_bias + base) : nullptr, base, c16, s16, i16);
+            ch64.select<16, 1>(c * 16) = c16;
+            sv64.select<16, 1>(c * 16) = s16;
+            id64.select<16, 1>(c * 16) = i16;
+          }
+          esimd::simd<int32_t, 16> top_ids;
+          esimd::simd<float, 16> top_w;
+          esimd_top16_of_64(ch64, sv64, id64, norm_topk, scaling_factor, top_ids, top_w);
+          esimd::block_store<int32_t, 16>(out_idx + static_cast<size_t>(r) * 16u, top_ids);
+          esimd::block_store<float, 16>(out_w + static_cast<size_t>(r) * 16u, top_w);
+        });
+  });
+}
+
+void k_hy41_pf_route_hist_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a) {
+  if (a.rows <= 0 || a.rows > 4096 || a.hot_experts <= 0 || a.hot_experts > 512) return;
+  const size_t n_wgs = static_cast<size_t>((a.rows + 63) / 64);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41PfRouteHistEsimdK>(
+        sycl::nd_range<1>(n_wgs * 64u, 64u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<2048u>();
+          const int wg = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int r = static_cast<int>(it.get_global_id(0));
+          const bool norm_topk = (a.flags & 1) != 0;
+
+          esimd::slm_block_store<uint32_t, 8>(static_cast<uint32_t>(tid) * 32u, esimd::simd<uint32_t, 8>(0u));
+          esimd::barrier();
+
+          if (r < a.rows) {
+            const float *lg_r = a.router_logits + static_cast<size_t>(r) * 512u;
+            esimd::simd<float, 64> ch64, sv64;
+            esimd::simd<uint32_t, 64> id64;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              esimd::simd<float, 16> c16, s16;
+              esimd::simd<uint32_t, 16> i16;
+              const uint32_t base = static_cast<uint32_t>(c) * 128u;
+              esimd_top16_of_128(lg_r + base, a.e_bias ? (a.e_bias + base) : nullptr, base, c16, s16, i16);
+              ch64.select<16, 1>(c * 16) = c16;
+              sv64.select<16, 1>(c * 16) = s16;
+              id64.select<16, 1>(c * 16) = i16;
+            }
+            esimd::simd<int32_t, 16> top_ids;
+            esimd::simd<float, 16> top_w;
+            esimd_top16_of_64(ch64, sv64, id64, norm_topk, a.scaling_factor, top_ids, top_w);
+            esimd::block_store<int32_t, 16>(a.topk_idx + static_cast<size_t>(r) * 16u, top_ids);
+            esimd::block_store<float, 16>(a.topk_w + static_cast<size_t>(r) * 16u, top_w);
+
+            const esimd::simd<int32_t, 16> loc_s = top_ids - a.e_begin;
+            const esimd::simd_mask<16> live = (loc_s >= 0) & (loc_s < a.hot_experts);
+            if (live.any()) {
+              esimd::simd<uint32_t, 16> loc_u(0u);
+              loc_u.merge(esimd::simd<uint32_t, 16>(loc_s), live);
+              esimd::slm_atomic_update<esimd::atomic_op::add, uint32_t, 16>(
+                  loc_u * 4u, esimd::simd<uint32_t, 16>(1u), live);
+            }
+          }
+          esimd::barrier();
+
+          // Zero global atomics! Store this WG's per-expert count [0..64] as coalesced u16[8] into wg_tab[wg][e].
+          const int e_start = tid * 8;
+          if (e_start < a.hot_experts) {
+            const esimd::simd<uint32_t, 8> c8 = esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(e_start) * 4u);
+            uint16_t *wg_tab = reinterpret_cast<uint16_t *>(a.meta_dev + 2064);
+            esimd::block_store<uint16_t, 8>(wg_tab + static_cast<size_t>(wg) * 512u + static_cast<size_t>(e_start),
+                                            esimd::simd<uint16_t, 8>(c8));
+          }
+        });
+  });
+}
+
+void k_hy41_pf_prefix_jobs_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a) {
+  if (a.rows <= 0 || a.rows > 4096 || a.hot_experts <= 0 || a.hot_experts > 512 ||
+      (a.m_cap != 64 && a.m_cap != 32)) return;
+  const int n_wgs = (a.rows + 63) / 64;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41PfPrefixJobsEsimdK>(
+        sycl::nd_range<1>(64u, 64u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<4096u>();  // [0..2047] = int32 cnt[512], [2048..4095] = int32 j0[512]
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const bool layer_has_iq = (a.flags & 2) != 0;
+          const bool need_int4 = (a.flags & 4) != 0;
+          const int m_shift = (a.m_cap == 64) ? 6 : 5;
+          const int e_start = tid * 8;
+
+          // Parallel per-expert exclusive prefix across WGs 0..n_wgs-1 -> deterministic block-sorted scatter offsets!
+          if (e_start < a.hot_experts) {
+            uint16_t *wg_tab = reinterpret_cast<uint16_t *>(a.meta_dev + 2064);
+            esimd::simd<uint32_t, 8> run(0u);
+            for (int w = 0; w < n_wgs; ++w) {
+              uint16_t *wp = wg_tab + static_cast<size_t>(w) * 512u + static_cast<size_t>(e_start);
+              const esimd::simd<uint32_t, 8> c8 = esimd::block_load<uint16_t, 8>(wp);
+              esimd::block_store<uint16_t, 8>(wp, esimd::simd<uint16_t, 8>(run));
+              run += c8;
+            }
+            const esimd::simd<int32_t, 8> cnt8 = esimd::simd<int32_t, 8>(run);
+            esimd::slm_block_store<int32_t, 8>(static_cast<uint32_t>(e_start) * 4u, cnt8);
+            esimd::block_store<int32_t, 8>(a.meta_dev + e_start, cnt8);
+          } else {
+            esimd::slm_block_store<int32_t, 8>(static_cast<uint32_t>(e_start) * 4u, esimd::simd<int32_t, 8>(0));
+          }
+          esimd::barrier();
+
+          if (tid == 0) {
+            int32_t running = 0;
+            const int n_chunks32 = (a.hot_experts + 31) / 32;
+            for (int c = 0; c < n_chunks32; ++c) {
+              const int off = c * 32;
+              esimd::simd<int32_t, 32> cnt = esimd::slm_block_load<int32_t, 32>(static_cast<uint32_t>(off) * 4u);
+              const int valid_n = ((c + 1) * 32 <= a.hot_experts) ? 32 : (a.hot_experts - off);
+              if (valid_n < 32) {
+                const esimd::simd<int32_t, 32> lane_idx(0, 1);
+                cnt.merge(esimd::simd<int32_t, 32>(0), lane_idx >= valid_n);
+              }
+              esimd::simd<int32_t, 32> nd = (cnt + (a.m_cap - 1)) >> m_shift;
+              nd.merge(esimd::simd<int32_t, 32>(0), cnt <= 0);
+              esimd::simd<int32_t, 32> inc = nd;
+              inc.select<31, 1>(1) += inc.select<31, 1>(0);
+              inc.select<30, 1>(2) += inc.select<30, 1>(0);
+              inc.select<28, 1>(4) += inc.select<28, 1>(0);
+              inc.select<24, 1>(8) += inc.select<24, 1>(0);
+              inc.select<16, 1>(16) += inc.select<16, 1>(0);
+              esimd::simd<int32_t, 32> exc = (inc - nd) + running;
+              esimd::slm_block_store<int32_t, 32>(2048u + static_cast<uint32_t>(off) * 4u, exc);
+              esimd::block_store<int32_t, 32>(a.meta_dev + 512 + off, exc);
+              running += static_cast<int32_t>(inc[31]);
+            }
+            a.meta_dev[2048] = (running <= a.max_jobs) ? running : a.max_jobs;
+          }
+          esimd::barrier();
+
+          // Initialize active job headers in parallel across 64 threads
+          if (e_start < a.hot_experts) {
+            const esimd::simd<int32_t, 8> cnt8 = esimd::slm_block_load<int32_t, 8>(static_cast<uint32_t>(e_start) * 4u);
+            const esimd::simd<int32_t, 8> off8 = esimd::slm_block_load<int32_t, 8>(2048u + static_cast<uint32_t>(e_start) * 4u);
+            const int e_lim = (e_start + 8 < a.hot_experts) ? 8 : (a.hot_experts - e_start);
+            for (int di = 0; di < e_lim; ++di) {
+              const int cnt = cnt8[di];
+              if (cnt <= 0) continue;
+              const int loc_e = e_start + di;
+              const size_t le = static_cast<size_t>(loc_e);
+              const int j0 = off8[di];
+              const int n_ch = (cnt + a.m_cap - 1) >> m_shift;
+              for (int ch = 0; ch < n_ch; ++ch) {
+                const int j = j0 + ch;
+                if (j >= a.max_jobs) break;
+                const int rem = cnt - (ch << m_shift);
+                const int nt = (rem > a.m_cap) ? a.m_cap : rem;
+                if (a.m_cap == 64) {
+                  if (layer_has_iq && a.iq_jobs_dev) {
+                    auto &qjb = static_cast<Hy41IqPrefill64Job *>(a.iq_jobs_dev)[j];
+                    qjb.gu_soa16 = a.gu_iq_soa16_dev ? (a.gu_iq_soa16_dev + le * a.gu_iq_expert_u16) : nullptr;
+                    qjb.dn_soa16 = a.dn_iq_soa16_dev ? (a.dn_iq_soa16_dev + le * a.dn_iq_expert_u16) : nullptr;
+                    qjb.n_tok = nt;
+                    qjb.pad = 0;
+                  }
+                  if ((!layer_has_iq || need_int4) && a.i4_jobs_dev) {
+                    auto &ijb = static_cast<Hy41Int4Prefill64Job *>(a.i4_jobs_dev)[j];
+                    ijb.gu_packed = a.gu_packed_dev ? (a.gu_packed_dev + le * a.gu_pk_e) : nullptr;
+                    ijb.gu_scale = a.gu_scale_dev ? (a.gu_scale_dev + le * a.gu_sc_e) : nullptr;
+                    ijb.dn_packed = a.dn_packed_dev ? (a.dn_packed_dev + le * a.dn_pk_e) : nullptr;
+                    ijb.dn_scale = a.dn_scale_dev ? (a.dn_scale_dev + le * a.dn_sc_e) : nullptr;
+                    ijb.n_tok = nt;
+                    ijb.pad = 0;
+                  }
+                } else {
+                  if (layer_has_iq && a.iq_jobs_dev) {
+                    auto &qjb = static_cast<Hy41IqPrefill32Job *>(a.iq_jobs_dev)[j];
+                    qjb.gu_soa16 = a.gu_iq_soa16_dev ? (a.gu_iq_soa16_dev + le * a.gu_iq_expert_u16) : nullptr;
+                    qjb.dn_soa16 = a.dn_iq_soa16_dev ? (a.dn_iq_soa16_dev + le * a.dn_iq_expert_u16) : nullptr;
+                    qjb.n_tok = nt;
+                    qjb.pad = 0;
+                  }
+                  if ((!layer_has_iq || need_int4) && a.i4_jobs_dev) {
+                    auto &ijb = static_cast<Hy41Int4Prefill32Job *>(a.i4_jobs_dev)[j];
+                    ijb.gu_packed = a.gu_packed_dev ? (a.gu_packed_dev + le * a.gu_pk_e) : nullptr;
+                    ijb.gu_scale = a.gu_scale_dev ? (a.gu_scale_dev + le * a.gu_sc_e) : nullptr;
+                    ijb.dn_packed = a.dn_packed_dev ? (a.dn_packed_dev + le * a.dn_pk_e) : nullptr;
+                    ijb.dn_scale = a.dn_scale_dev ? (a.dn_scale_dev + le * a.dn_sc_e) : nullptr;
+                    ijb.n_tok = nt;
+                    ijb.pad = 0;
+                  }
+                }
+              }
+            }
+          }
+        });
+  });
+}
+
+void k_hy41_pf_scatter_jobs_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a) {
+  if (a.rows <= 0 || a.rows > 4096 || a.hot_experts <= 0 || a.hot_experts > 512 ||
+      (a.m_cap != 64 && a.m_cap != 32)) return;
+  const size_t n_wgs = static_cast<size_t>((a.rows + 63) / 64);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41PfScatterJobsEsimdK>(
+        sycl::nd_range<1>(n_wgs * 64u, 64u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<4096u>();  // [0..2047] = uint32 wg_cur[512], [2048..4095] = int32 j0[512]
+          const int wg = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int r = static_cast<int>(it.get_global_id(0));
+          const int e_start = tid * 8;
+          if (e_start < a.hot_experts) {
+            const uint16_t *wg_tab = reinterpret_cast<const uint16_t *>(a.meta_dev + 2064);
+            const esimd::simd<uint32_t, 8> off8 =
+                esimd::block_load<uint16_t, 8>(wg_tab + static_cast<size_t>(wg) * 512u + static_cast<size_t>(e_start));
+            const esimd::simd<int32_t, 8> j08 = esimd::block_load<int32_t, 8>(a.meta_dev + 512 + e_start);
+            esimd::slm_block_store<uint32_t, 8>(static_cast<uint32_t>(e_start) * 4u, off8);
+            esimd::slm_block_store<int32_t, 8>(2048u + static_cast<uint32_t>(e_start) * 4u, j08);
+          }
+          esimd::barrier();
+          if (r >= a.rows) return;
+
+          const bool layer_has_iq = (a.flags & 2) != 0;
+          const bool need_int4 = (a.flags & 4) != 0;
+          const int m_shift = (a.m_cap == 64) ? 6 : 5;
+          const int m_mask = a.m_cap - 1;
+
+          const esimd::simd<int32_t, 16> top_ids = esimd::block_load<int32_t, 16>(a.topk_idx + static_cast<size_t>(r) * 16u);
+          const esimd::simd<float, 16> top_w = esimd::block_load<float, 16>(a.topk_w + static_cast<size_t>(r) * 16u);
+          const esimd::simd<int32_t, 16> loc_s = top_ids - a.e_begin;
+          const esimd::simd_mask<16> live = (loc_s >= 0) & (loc_s < a.hot_experts);
+          if (!live.any()) return;
+
+          esimd::simd<uint32_t, 16> loc_u(0u);
+          loc_u.merge(esimd::simd<uint32_t, 16>(loc_s), live);
+          // Zero global atomics! Fast SLM atomic within 64-row block -> strictly block-sorted tok_pos for L2 locality!
+          const esimd::simd<uint32_t, 16> pos = esimd::slm_atomic_update<esimd::atomic_op::inc, uint32_t, 16>(
+              loc_u * 4u, live);
+          const esimd::simd<int32_t, 16> j0 = esimd::slm_gather<int32_t, 16>(2048u + loc_u * 4u, live);
+
+          uint32_t lm = esimd::pack_mask(live);
+          while (lm != 0u) {
+            const int k = static_cast<int>(esimd::fbl(lm));
+            lm &= (lm - 1u);
+            const int p = static_cast<int>(pos[k]);
+            const int j = j0[k] + (p >> m_shift);
+            if (j >= a.max_jobs) continue;
+            const int slot = p & m_mask;
+            const float w = top_w[k];
+            if (a.m_cap == 64) {
+              if (layer_has_iq && a.iq_jobs_dev) {
+                auto &qjb = static_cast<Hy41IqPrefill64Job *>(a.iq_jobs_dev)[j];
+                qjb.tok_pos[slot] = r;
+                qjb.tok_w[slot] = w;
+              }
+              if ((!layer_has_iq || need_int4) && a.i4_jobs_dev) {
+                auto &ijb = static_cast<Hy41Int4Prefill64Job *>(a.i4_jobs_dev)[j];
+                ijb.tok_pos[slot] = r;
+                ijb.tok_w[slot] = w;
+              }
+            } else {
+              if (layer_has_iq && a.iq_jobs_dev) {
+                auto &qjb = static_cast<Hy41IqPrefill32Job *>(a.iq_jobs_dev)[j];
+                qjb.tok_pos[slot] = r;
+                qjb.tok_w[slot] = w;
+              }
+              if ((!layer_has_iq || need_int4) && a.i4_jobs_dev) {
+                auto &ijb = static_cast<Hy41Int4Prefill32Job *>(a.i4_jobs_dev)[j];
+                ijb.tok_pos[slot] = r;
+                ijb.tok_w[slot] = w;
+              }
+            }
+          }
+        });
+  });
 }
 
 // ---------------------------------------------------------------------------

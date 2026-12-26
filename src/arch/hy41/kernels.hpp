@@ -353,6 +353,42 @@ void k_hy41_route_bin_silu_fused(
     int moe_inter, Hy41Int4BatchedJob *jobs_dev, Hy41IqBatchedJob *iq_jobs_dev,
     int32_t *n_jobs_dev);
 
+// P5-B2 (v1.5.8): 100% On-GPU ESIMD prefill router + SLM histogram + prefix + job-header init + SIMD-16 scatter!
+// Eliminates 512 KB D2H, ev_rt host stall, 2.69M-pair single-thread CPU scatter, and 44-88 MB host job pack + H2D!
+struct Hy41PfRouteBuildArgs {
+  const float *router_logits;
+  const float *e_bias;
+  int32_t *topk_idx;          // [rows, 16]
+  float *topk_w;              // [rows, 16]
+  int32_t *meta_dev;          // [2052]: [e_cnt[512] | job_off[512] | e_cur[512] | pad[512] | n_jobs[1] | ...]
+  const uint16_t *gu_iq_soa16_dev;
+  const uint16_t *dn_iq_soa16_dev;
+  const uint32_t *gu_packed_dev;
+  const bf16 *gu_scale_dev;
+  const uint32_t *dn_packed_dev;
+  const bf16 *dn_scale_dev;
+  void *iq_jobs_dev;          // Hy41IqPrefill64Job* (m_cap=64) or Hy41IqPrefill32Job* (m_cap=32)
+  void *i4_jobs_dev;          // Hy41Int4Prefill64Job* (m_cap=64) or Hy41Int4Prefill32Job* (m_cap=32)
+  size_t gu_iq_expert_u16;
+  size_t dn_iq_expert_u16;
+  size_t gu_pk_e;
+  size_t gu_sc_e;
+  size_t dn_pk_e;
+  size_t dn_sc_e;
+  float scaling_factor;
+  int rows;
+  int e_begin;
+  int hot_experts;
+  int max_jobs;
+  int m_cap;                  // 64 or 32
+  int flags;                  // bit0=norm_topk, bit1=layer_has_iq, bit2=need_int4
+};
+static_assert(sizeof(Hy41PfRouteBuildArgs) <= 256, "compact ESIMD pf_route payload << 512 B");
+
+void k_hy41_pf_route_hist_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a);
+void k_hy41_pf_prefix_jobs_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a);
+void k_hy41_pf_scatter_jobs_esimd(sycl::queue &q, const Hy41PfRouteBuildArgs &a);
+
 // 13) ESIMD Vectorized Symmetric Offset-8 INT4-g128 LatentMoE Expert Kernel:
 //     Computes for one active expert `e` over `n_tok` routed tokens:
 //       gu[t, 0..3071] = lat_in[tok_pos[t]] @ gate_up_int4^T

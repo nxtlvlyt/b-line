@@ -429,3 +429,8 @@ xenithium_test(hy41-p4-b2-idx-gpu GPU SOURCE test_hy41_p4_b2_idx_gpu.cpp TIMEOUT
 target_include_directories(xenithium-test-hy41-p4-b2-idx-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(xenithium-test-hy41-p4-b2-idx-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(xenithium-test-hy41-p4-b2-idx-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+
+xenithium_test(hy41-p5b-route-scatter-gpu GPU SOURCE test_hy41_p5b_route_scatter_gpu.cpp TIMEOUT 300 LIBS xenithium_arch xenithium_rt xenithium_model Threads::Threads)
+target_include_directories(xenithium-test-hy41-p5b-route-scatter-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-hy41-p5b-route-scatter-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(xenithium-test-hy41-p5b-route-scatter-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")

@@ -280,8 +280,12 @@ struct CardScratch {
   Hy41IqPrefill32Job *pf_iq_jobs32_host = nullptr;   // [2048] pinned host staging
   Hy41Int4Prefill64Job *pf_i4_jobs64_dev = nullptr;  // [1024] M=64 32-thread weight-reuse INT4 prefill jobs
   Hy41Int4Prefill64Job *pf_i4_jobs64_host = nullptr; // [1024] pinned host staging
-  Hy41IqPrefill64Job *pf_iq_jobs64_dev = nullptr;    // [1024] M=64 32-thread weight-reuse IQ prefill jobs
-  Hy41IqPrefill64Job *pf_iq_jobs64_host = nullptr;   // [1024] pinned host staging
+  Hy41IqPrefill64Job *pf_iq_jobs64_dev = nullptr;    // [2048] M=64 32-thread weight-reuse IQ prefill jobs
+  Hy41IqPrefill64Job *pf_iq_jobs64_host = nullptr;   // [2048] pinned host staging
+  int32_t *pf_route_meta = nullptr;                  // [20480] P5-B2 GPU prefill route hist/prefix/wg_off/n_jobs (+8 KiB slack)
+  int32_t *pf_n_jobs_host = nullptr;                 // [1] pinned 4-byte n_jobs D2H staging
+  sycl::event pf_jobs64_h2d_ev{};
+  bool pf_jobs64_h2d_live = false;
   bf16 *mlp_out = nullptr;          // [max_rows, H] (arena Phase C/D offset 0)
   float *router_lg = nullptr;       // [max_rows, 512]
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
@@ -575,6 +579,8 @@ struct Model::Impl {
   bool use_wire_i8 = true;
   bool use_dense_i8 = true;
   bool use_gpu_route = true;
+  bool use_gpu_pf_moe_route = false;
+  bool all_identity_slots = true;
   bool use_route_moe_v2 = true;
   int single_graph_pref = -1;  // -1=auto (ON if Engram RAM-mlocked, 3-stage async otherwise), 0=off, 1=force on
   bool use_pf_idx_shard = true;
@@ -769,7 +775,7 @@ struct Model::Impl {
     dyn_cfg.use_tinylfu = env_flag_on("XEN_HY41_DYN_TINYLFU", true);
     dyn_cfg.token_weighted_cold = env_flag_on("XEN_HY41_DYN_TOK_WEIGHTED", true);
     dyn_prefill_seed_on = env_flag_on("XEN_HY41_DYN_PREFILL_SEED", false);
-    pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", tp == 1);
+    pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", true);
     if (const char *em = std::getenv("XEN_HY41_PF_STREAM_MIN_ROWS"); em && *em) {
       pf_stream_min_rows = std::max(1, std::atoi(em));
     }
@@ -779,6 +785,7 @@ struct Model::Impl {
     use_wire_i8 = env_flag_on("XEN_HY41_WIRE_I8", true);
     use_dense_i8 = env_flag_on("XEN_HY41_DENSE_I8", true);
     use_gpu_route = env_flag_on("XEN_HY41_GPU_ROUTE", true);
+    use_gpu_pf_moe_route = env_flag_on("XEN_HY41_GPU_PF_MOE_ROUTE", false);
     use_route_moe_v2 = env_flag_on("XEN_HY41_ROUTE_MOE_V2", true);
     if (const char *sg_env = std::getenv("XEN_HY41_SINGLE_GRAPH")) {
       if (sg_env[0] != '\0') single_graph_pref = env_flag_on("XEN_HY41_SINGLE_GRAPH", false) ? 1 : 0;
@@ -1242,10 +1249,12 @@ struct Model::Impl {
       s.pf_i4_jobs32_host = s.alloc_host<Hy41Int4Prefill32Job>(2048u);
       s.pf_iq_jobs32_dev = s.alloc_dev<Hy41IqPrefill32Job>(2048u);
       s.pf_iq_jobs32_host = s.alloc_host<Hy41IqPrefill32Job>(2048u);
-      s.pf_i4_jobs64_dev = s.alloc_dev<Hy41Int4Prefill64Job>(1024u);
-      s.pf_i4_jobs64_host = s.alloc_host<Hy41Int4Prefill64Job>(1024u);
-      s.pf_iq_jobs64_dev = s.alloc_dev<Hy41IqPrefill64Job>(1024u);
-      s.pf_iq_jobs64_host = s.alloc_host<Hy41IqPrefill64Job>(1024u);
+      s.pf_i4_jobs64_dev = s.alloc_dev<Hy41Int4Prefill64Job>(2048u);
+      s.pf_i4_jobs64_host = s.alloc_host<Hy41Int4Prefill64Job>(2048u);
+      s.pf_iq_jobs64_dev = s.alloc_dev<Hy41IqPrefill64Job>(2048u);
+      s.pf_iq_jobs64_host = s.alloc_host<Hy41IqPrefill64Job>(2048u);
+      s.pf_route_meta = s.alloc_dev<int32_t>(20480u);
+      s.pf_n_jobs_host = s.alloc_host<int32_t>(1u);
       s.jobs_dev = s.alloc_dev<Hy41Int4BatchedJob>(kMaxBatchedJobs);
       s.jobs_host = s.alloc_host<Hy41Int4BatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_dev = s.alloc_dev<Hy41IqBatchedJob>(kMaxBatchedJobs);
@@ -1559,6 +1568,19 @@ struct Model::Impl {
                    dyn_cfg.max_promote_per_step, dyn_cfg.min_idle_age,
                    dyn_prefill_seed_on ? dyn_cfg.prefill_max_promote : 0,
                    cs[0].dyn_streamer.active() ? "L0-BCS-async" : "SYCL-queue");
+    }
+    all_identity_slots = true;
+    for (int r = 0; r < tp && all_identity_slots; ++r) {
+      for (int lid = cfg.first_k_dense_replace; lid < cfg.layers && all_identity_slots; ++lid) {
+        const auto &lw = cw[static_cast<size_t>(r)].layers[static_cast<size_t>(lid)];
+        if (lw.hot_experts != lw.e_local || static_cast<int>(lw.local_to_slot.size()) != lw.e_local) {
+          all_identity_slots = false;
+          break;
+        }
+        for (int i = 0; i < lw.e_local; ++i) {
+          if (lw.local_to_slot[static_cast<size_t>(i)] != i) { all_identity_slots = false; break; }
+        }
+      }
     }
     if (cw[0].used_ep_balance) {
       std::fprintf(stderr, "hy41: ep_balance=hy41.xrc (TP=%d mean max/ideal skew %.4fx -> %.4fx)\n",
@@ -2115,8 +2137,26 @@ struct Model::Impl {
         const bool layer_has_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
                                     lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
         if (do_pf_iq64 && !layer_has_iq1 && (!need_int4 || lw.int4_is_soa16)) {
-          pf_iq64_jobs_buf.clear();
-          if (need_int4) pf64_jobs_buf.clear();
+          // Fast zero-double-copy pack directly into 2048-slot pinned host staging when total_jobs <= 2048 (always true for rows <= 4096!)
+          size_t total_nj = 0;
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+            if (slot < 0 || slot >= lw.hot_experts) continue;
+            const int nt = e_cnt[lw.e_begin + loc_e];
+            if (nt > 0) total_nj += static_cast<size_t>((nt + 63) >> 6);
+          }
+          const bool direct_host = (total_nj <= 2048u);
+          if (s.pf_jobs64_h2d_live) {
+            s.pf_jobs64_h2d_ev.wait();
+            s.pf_jobs64_h2d_live = false;
+          }
+          if (!direct_host) {
+            pf_iq64_jobs_buf.resize(total_nj);
+            if (need_int4) pf64_jobs_buf.resize(total_nj);
+          }
+          Hy41IqPrefill64Job *iq_dst = direct_host ? s.pf_iq_jobs64_host : pf_iq64_jobs_buf.data();
+          Hy41Int4Prefill64Job *i4_dst = need_int4 ? (direct_host ? s.pf_i4_jobs64_host : pf64_jobs_buf.data()) : nullptr;
+          size_t ji = 0;
           for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
             const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
             if (slot < 0 || slot >= lw.hot_experts) continue;
@@ -2125,43 +2165,43 @@ struct Model::Impl {
             if (nt <= 0) continue;
             const int32_t *toks = e_tok_flat + e_off[g_e];
             const float *wts = e_wt_flat + e_off[g_e];
+            const uint16_t *gu_p = lw.gu_iq_soa16_dev ? (lw.gu_iq_soa16_dev + static_cast<size_t>(slot) * lw.gu_iq_expert_u16) : nullptr;
+            const uint16_t *dn_p = lw.dn_iq_soa16_dev ? (lw.dn_iq_soa16_dev + static_cast<size_t>(slot) * lw.dn_iq_expert_u16) : nullptr;
             for (int off = 0; off < nt; off += 64) {
               const int cnt = std::min(64, nt - off);
-              Hy41IqPrefill64Job qjb{};
-              qjb.gu_soa16 = lw.gu_iq_soa16_dev ? (lw.gu_iq_soa16_dev + static_cast<size_t>(slot) * lw.gu_iq_expert_u16) : nullptr;
-              qjb.dn_soa16 = lw.dn_iq_soa16_dev ? (lw.dn_iq_soa16_dev + static_cast<size_t>(slot) * lw.dn_iq_expert_u16) : nullptr;
+              auto &qjb = iq_dst[ji];
+              qjb.gu_soa16 = gu_p;
+              qjb.dn_soa16 = dn_p;
               qjb.n_tok = cnt;
-              for (int j = 0; j < cnt; ++j) {
-                qjb.tok_pos[j] = toks[off + j];
-                qjb.tok_w[j] = wts[off + j];
-              }
-              pf_iq64_jobs_buf.push_back(qjb);
+              qjb.pad = 0;
+              std::memcpy(qjb.tok_pos, toks + off, static_cast<size_t>(cnt) * sizeof(int32_t));
+              std::memcpy(qjb.tok_w, wts + off, static_cast<size_t>(cnt) * sizeof(float));
               if (need_int4) {
-                Hy41Int4Prefill64Job ijb{};
+                auto &ijb = i4_dst[ji];
                 ijb.gu_packed = lw.gu_packed_dev ? (lw.gu_packed_dev + static_cast<size_t>(slot) * gu_pk_e) : nullptr;
                 ijb.gu_scale = lw.gu_scale_dev ? (lw.gu_scale_dev + static_cast<size_t>(slot) * gu_sc_e) : nullptr;
                 ijb.dn_packed = lw.dn_packed_dev ? (lw.dn_packed_dev + static_cast<size_t>(slot) * dn_pk_e) : nullptr;
                 ijb.dn_scale = lw.dn_scale_dev ? (lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e) : nullptr;
                 ijb.n_tok = cnt;
-                for (int j = 0; j < cnt; ++j) {
-                  ijb.tok_pos[j] = toks[off + j];
-                  ijb.tok_w[j] = wts[off + j];
-                }
-                pf64_jobs_buf.push_back(ijb);
+                ijb.pad = 0;
+                std::memcpy(ijb.tok_pos, toks + off, static_cast<size_t>(cnt) * sizeof(int32_t));
+                std::memcpy(ijb.tok_w, wts + off, static_cast<size_t>(cnt) * sizeof(float));
               }
+              ++ji;
             }
           }
-          if (moe_pfp && rank == 0) pf_prof.sub_hot_jobs += static_cast<int>(pf_iq64_jobs_buf.size());
+          if (moe_pfp && rank == 0) pf_prof.sub_hot_jobs += static_cast<int>(total_nj);
           const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
           if (all_direct_bf16) {
-            const int nj = static_cast<int>(pf_iq64_jobs_buf.size());
+            const int nj = static_cast<int>(total_nj);
             if (nj > 0) {
-              std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41IqPrefill64Job));
-              q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41IqPrefill64Job));
-              if (need_int4) {
-                std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
-                q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+              if (!direct_host) {
+                std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data(), total_nj * sizeof(Hy41IqPrefill64Job));
+                if (need_int4) std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), total_nj * sizeof(Hy41Int4Prefill64Job));
               }
+              s.pf_jobs64_h2d_ev = q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, total_nj * sizeof(Hy41IqPrefill64Job));
+              if (need_int4) s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, total_nj * sizeof(Hy41Int4Prefill64Job));
+              s.pf_jobs64_h2d_live = true;
             }
             k_hy41_moe_mixed_prefill64_xmx(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
@@ -2169,17 +2209,14 @@ struct Model::Impl {
                 need_int4 ? s.pf_i4_jobs64_dev : nullptr, s.pf_iq_jobs64_dev,
                 cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
                 s.moe_post_in, post_stride, cfg.hadamard_block);
-          } else if (pf_iq64_jobs_buf.empty()) {
+          } else if (total_nj == 0u) {
             q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
-          } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && pf_iq64_jobs_buf.size() <= 1024u) {
-            const int H = static_cast<int>(pf_iq64_jobs_buf.size());
+          } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && total_nj <= 2048u) {
+            const int H = static_cast<int>(total_nj);
             const int K = static_cast<int>(s.pf_groups.size());
-            std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41IqPrefill64Job));
-            q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41IqPrefill64Job));
-            if (need_int4) {
-              std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
-              q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
-            }
+            s.pf_jobs64_h2d_ev = q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, total_nj * sizeof(Hy41IqPrefill64Job));
+            if (need_int4) s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, total_nj * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_live = true;
             const int slice = std::clamp((H + K) / (K + 1), 1, 128);
             const int cnt0 = std::min(slice, H);
             k_hy41_moe_mixed_prefill64_xmx(
@@ -2194,15 +2231,29 @@ struct Model::Impl {
             s.pf_hot_interleave_active = true;
             s.pf_hot_interleave_is_iq = true;
             s.pf_hot_interleave_need_int4 = need_int4;
+          } else if (direct_host) {
+            s.pf_jobs64_h2d_ev = q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, total_nj * sizeof(Hy41IqPrefill64Job));
+            if (need_int4) s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, total_nj * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_live = true;
+            for (size_t w0 = 0; w0 < total_nj; w0 += 128u) {
+              const int nj = static_cast<int>(std::min<size_t>(128u, total_nj - w0));
+              k_hy41_moe_mixed_prefill64_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                  need_int4 ? (s.pf_i4_jobs64_dev + w0) : nullptr, s.pf_iq_jobs64_dev + w0,
+                  cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/(w0 == 0), nullptr, 0, cfg.hadamard_block);
+            }
           } else {
-            for (size_t b0 = 0; b0 < pf_iq64_jobs_buf.size(); b0 += 1024u) {
-              const size_t bn = std::min<size_t>(1024u, pf_iq64_jobs_buf.size() - b0);
+            for (size_t b0 = 0; b0 < total_nj; b0 += 2048u) {
+              const size_t bn = std::min<size_t>(2048u, total_nj - b0);
               std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data() + b0, bn * sizeof(Hy41IqPrefill64Job));
-              q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, bn * sizeof(Hy41IqPrefill64Job));
+              s.pf_jobs64_h2d_ev = q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, bn * sizeof(Hy41IqPrefill64Job));
               if (need_int4) {
                 std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill64Job));
-                q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
+                s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
               }
+              s.pf_jobs64_h2d_live = true;
               for (size_t w0 = 0; w0 < bn; w0 += 128u) {
                 const int nj = static_cast<int>(std::min<size_t>(128u, bn - w0));
                 k_hy41_moe_mixed_prefill64_xmx(
@@ -2212,7 +2263,7 @@ struct Model::Impl {
                     cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
                     /*zero_out=*/(b0 == 0 && w0 == 0), nullptr, 0, cfg.hadamard_block);
               }
-              if (b0 + bn < pf_iq64_jobs_buf.size()) q.wait();
+              if (b0 + bn < total_nj) q.wait();
             }
           }
           continue;
@@ -4947,6 +4998,186 @@ struct Model::Impl {
                                                 can_fuse_next_attn ? &attn_next : nullptr);
           sync_if_prof();
           if (do_prof) prof.moe_ar_ms += now_ms() - tm2;
+        } else if (const int m_cap = [&]() -> int {
+          if (any_cold || !use_gpu_route || !use_gpu_pf_moe_route || !all_identity_slots ||
+              rows <= 16 || rows > 4096 || cfg.n_routed_experts != 512 || cfg.topk != 16 || !is_prefill) return 0;
+          static const bool use_moe_pf_onednn_env = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+          if (use_moe_pf_onednn_env && cfg.hadamard_block == 0 && rows >= 32 && rows <= 512) return 0;
+          static const bool use_moe_pf_m32 = env_flag_on("XEN_HY41_MOE_PF_M32", true);
+          static const bool use_moe_pf_m64 = env_flag_on("XEN_HY41_MOE_PF_M64", true);
+          static const bool use_moe_pf_s8 = env_flag_on("XEN_HY41_MOE_PF_S8", true);
+          static const bool use_moe_iq_pf32 = env_flag_on("XEN_HY41_MOE_IQ_PF32", true);
+          const bool dims_ok = ((cfg.moe_intermediate / 16) % 8 == 0) && ((cfg.moe_hidden / 16) % 8 == 0);
+          const bool do_m32 = (use_moe_pf_m32 && use_moe_pf_s8 && dims_ok);
+          const bool do_m64 = (do_m32 && use_moe_pf_m64 && rows >= 512);
+          const bool do_iq32 = (use_moe_iq_pf32 && dims_ok && (cfg.moe_hidden % 256 == 0) && (cfg.moe_intermediate % 256 == 0));
+          const bool do_iq64 = (do_iq32 && use_moe_pf_m64 && rows >= 512);
+          const auto &lw0 = cw[0].layers[static_cast<size_t>(lid)];
+          const bool l_iq = hy41_fmt_is_iq(lw0.gu_fmt) || hy41_fmt_is_iq(lw0.dn_fmt);
+          const bool need_i4 = (lw0.gu_fmt == Hy41MatrixFmt::int4) || (lw0.dn_fmt == Hy41MatrixFmt::int4);
+          const bool l_iq1 = (lw0.gu_fmt == Hy41MatrixFmt::iq1s || lw0.gu_fmt == Hy41MatrixFmt::iq1m ||
+                              lw0.dn_fmt == Hy41MatrixFmt::iq1s || lw0.dn_fmt == Hy41MatrixFmt::iq1m);
+          int mc = 0;
+          if (l_iq) {
+            if (need_i4 && !lw0.int4_is_soa16) return 0;
+            mc = (do_iq64 && !l_iq1) ? 64 : (do_iq32 ? 32 : 0);
+          } else {
+            if (!lw0.int4_is_soa16) return 0;
+            mc = do_m64 ? 64 : (do_m32 ? 32 : 0);
+          }
+          if (mc == 0 || ((rows * 16) / mc + lw0.e_local) > 2048) return 0;
+          return mc;
+        }(); m_cap > 0) {
+          // P5-B2: 100% On-GPU ESIMD prefill router + SLM histogram + prefix + job scatter!
+          // Zero 512 KB D2H, zero 2.69M-pair single-thread host scatter, zero 44-88 MB host job pack + H2D!
+          const double pm0 = do_pfp ? now_ms() : 0.0;
+          const auto &lw0 = cw[0].layers[static_cast<size_t>(lid)];
+          const bool layer_has_iq = hy41_fmt_is_iq(lw0.gu_fmt) || hy41_fmt_is_iq(lw0.dn_fmt);
+          const bool need_int4 = (lw0.gu_fmt == Hy41MatrixFmt::int4) || (lw0.dn_fmt == Hy41MatrixFmt::int4);
+          const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
+          const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
+          const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
+          const size_t dn_sc_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
+          sycl::event ev_nj[4];
+          for (int rank = 0; rank < tp; ++rank) {
+            auto &q = *qs[static_cast<size_t>(rank)];
+            auto &s = cs[static_cast<size_t>(rank)];
+            const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+            const int si = lw.shared_inter_local;
+            const int post_stride = cfg.moe_hidden + si;
+            if (!mlp_pre_done) {
+              k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
+                                cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
+            }
+            lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
+            Hy41PfRouteBuildArgs pa{};
+            pa.router_logits = s.router_lg;
+            pa.e_bias = lw.router_bias;
+            pa.topk_idx = s.topk_idx;
+            pa.topk_w = s.topk_w;
+            pa.meta_dev = s.pf_route_meta;
+            pa.gu_iq_soa16_dev = lw.gu_iq_soa16_dev;
+            pa.dn_iq_soa16_dev = lw.dn_iq_soa16_dev;
+            pa.gu_packed_dev = lw.gu_packed_dev;
+            pa.gu_scale_dev = lw.gu_scale_dev;
+            pa.dn_packed_dev = lw.dn_packed_dev;
+            pa.dn_scale_dev = lw.dn_scale_dev;
+            pa.iq_jobs_dev = (m_cap == 64) ? static_cast<void *>(s.pf_iq_jobs64_dev) : static_cast<void *>(s.pf_iq_jobs32_dev);
+            pa.i4_jobs_dev = (m_cap == 64) ? static_cast<void *>(s.pf_i4_jobs64_dev) : static_cast<void *>(s.pf_i4_jobs32_dev);
+            pa.gu_iq_expert_u16 = lw.gu_iq_expert_u16;
+            pa.dn_iq_expert_u16 = lw.dn_iq_expert_u16;
+            pa.gu_pk_e = gu_pk_e;
+            pa.gu_sc_e = gu_sc_e;
+            pa.dn_pk_e = dn_pk_e;
+            pa.dn_sc_e = dn_sc_e;
+            pa.scaling_factor = cfg.routed_scaling_factor;
+            pa.rows = rows;
+            pa.e_begin = lw.e_begin;
+            pa.hot_experts = lw.hot_experts;
+            pa.max_jobs = 2048;
+            pa.m_cap = m_cap;
+            pa.flags = (cfg.norm_topk_prob ? 1 : 0) | (layer_has_iq ? 2 : 0) | (need_int4 ? 4 : 0);
+            k_hy41_pf_route_hist_esimd(q, pa);
+            k_hy41_pf_prefix_jobs_esimd(q, pa);
+            ev_nj[rank] = q.memcpy(s.pf_n_jobs_host, s.pf_route_meta + 2048, sizeof(int32_t));
+            k_hy41_pf_scatter_jobs_esimd(q, pa);
+            lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
+            k_split_moe_in_silu_bf16(q, rows, cfg.moe_hidden, si, s.moe_in_out, s.lat_in, s.moe_post_in, post_stride, cfg.moe_hidden);
+            if (cfg.hadamard_block > 0) {
+              kernels::hadamard_transform_bf16(q, s.lat_in, s.lat_in_rot, rows, cfg.moe_hidden, cfg.hadamard_block);
+            }
+          }
+          int nj_r[4] = {0, 0, 0, 0};
+          int max_nj = 0;
+          int min_nj = 2048;
+          for (int rank = 0; rank < tp; ++rank) {
+            ev_nj[rank].wait();
+            nj_r[rank] = std::clamp(*cs[static_cast<size_t>(rank)].pf_n_jobs_host, 0, 2048);
+            if (nj_r[rank] > max_nj) max_nj = nj_r[rank];
+            if (nj_r[rank] < min_nj) min_nj = nj_r[rank];
+          }
+          if (do_prof || do_pfp) for (int rank = 0; rank < tp; ++rank) qs[static_cast<size_t>(rank)]->wait();
+          const double tm1 = (do_prof || do_pfp) ? now_ms() : 0.0;
+          if (do_prof) prof.moe_route_ms += tm1 - tm0;
+          if (do_pfp) pf_prof.moe_route_ms += tm1 - pm0;
+          const double pm1 = do_pfp ? now_ms() : 0.0;
+          const int wave_cap = (m_cap == 64) ? 128 : 256;
+          const bool direct_bf16 = (min_nj > 0 && max_nj <= wave_cap);
+          for (int rank = 0; rank < tp; ++rank) {
+            auto &q = *qs[static_cast<size_t>(rank)];
+            auto &s = cs[static_cast<size_t>(rank)];
+            auto &wcard = cw[static_cast<size_t>(rank)];
+            const auto &lw = wcard.layers[static_cast<size_t>(lid)];
+            const bf16 *lat_in_moe = (cfg.hadamard_block > 0) ? s.lat_in_rot : s.lat_in;
+            const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
+            const int nj_tot = nj_r[rank];
+            if (do_pfp && rank == 0) pf_prof.sub_hot_jobs += nj_tot;
+            if (!direct_bf16 && nj_tot == 0) {
+              q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
+              continue;
+            }
+            if (direct_bf16) {
+              if (layer_has_iq && m_cap == 64) {
+                k_hy41_moe_mixed_prefill64_xmx(q, rows, nj_tot, cfg.moe_hidden, cfg.moe_intermediate,
+                    lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                    need_int4 ? s.pf_i4_jobs64_dev : nullptr, s.pf_iq_jobs64_dev,
+                    cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, false,
+                    s.moe_post_in, post_stride, cfg.hadamard_block);
+              } else if (layer_has_iq) {
+                k_hy41_moe_mixed_prefill32_xmx(q, rows, nj_tot, cfg.moe_hidden, cfg.moe_intermediate,
+                    lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                    need_int4 ? s.pf_i4_jobs32_dev : nullptr, s.pf_iq_jobs32_dev,
+                    cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, false,
+                    s.moe_post_in, post_stride, cfg.hadamard_block);
+              } else if (m_cap == 64) {
+                k_hy41_moe_int4_soa16_prefill64_xmx(q, rows, nj_tot, cfg.moe_hidden, cfg.moe_intermediate,
+                    lat_in_moe, s.pf_i4_jobs64_dev, cfg.swiglu_limit,
+                    s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, false,
+                    s.moe_post_in, post_stride, cfg.hadamard_block);
+              } else {
+                k_hy41_moe_int4_soa16_prefill32_xmx(q, rows, nj_tot, cfg.moe_hidden, cfg.moe_intermediate,
+                    lat_in_moe, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
+                    s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, false,
+                    s.moe_post_in, post_stride, cfg.hadamard_block);
+              }
+            } else {
+              for (int w0 = 0; w0 < nj_tot; w0 += wave_cap) {
+                const int nj = std::min(wave_cap, nj_tot - w0);
+                if (layer_has_iq && m_cap == 64) {
+                  k_hy41_moe_mixed_prefill64_xmx(q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                      lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                      need_int4 ? (s.pf_i4_jobs64_dev + w0) : nullptr, s.pf_iq_jobs64_dev + w0,
+                      cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, (w0 == 0),
+                      nullptr, 0, cfg.hadamard_block);
+                } else if (layer_has_iq) {
+                  k_hy41_moe_mixed_prefill32_xmx(q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                      lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                      need_int4 ? (s.pf_i4_jobs32_dev + w0) : nullptr, s.pf_iq_jobs32_dev + w0,
+                      cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, (w0 == 0),
+                      nullptr, 0, cfg.hadamard_block);
+                } else if (m_cap == 64) {
+                  k_hy41_moe_int4_soa16_prefill64_xmx(q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                      lat_in_moe, s.pf_i4_jobs64_dev + w0, cfg.swiglu_limit,
+                      s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, (w0 == 0),
+                      nullptr, 0, cfg.hadamard_block);
+                } else {
+                  k_hy41_moe_int4_soa16_prefill32_xmx(q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                      lat_in_moe, s.pf_i4_jobs32_dev + w0, cfg.swiglu_limit,
+                      s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, (w0 == 0),
+                      nullptr, 0, cfg.hadamard_block);
+                }
+              }
+            }
+          }
+          if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+          const double tm2 = (do_prof || do_pfp) ? now_ms() : 0.0;
+          if (do_prof) prof.moe_exec_ms += tm2 - tm1;
+          if (do_pfp) { pf_prof.moe_exec_ms += tm2 - pm1; pf_prof.sub_moe_hot_ms += tm2 - pm1; }
+          next_attn_pre_done = enqueue_moe_post(lid, rows, /*lat_already_in_post=*/direct_bf16,
+                                                can_fuse_next_attn ? &attn_next : nullptr);
+          if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+          if (do_prof) prof.moe_ar_ms += now_ms() - tm2;
+          if (do_pfp) pf_prof.moe_post_ms += now_ms() - tm2;
         } else {
           const double pm0 = do_pfp ? now_ms() : 0.0;
           sycl::event ev_rt = enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/true, mlp_pre_done);
