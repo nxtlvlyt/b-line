@@ -6,8 +6,16 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/l2_ahead.hpp"
 
 namespace xenithium::kernels {
+
+// The QAT g256 correction of the matmul whose fp32 output a kernel reads (onednn_qat_g256_repack's: out[r][c] += sum_i rs[r][i] corr[i][c]), added by that kernel
+// instead of a launch of its own. rs [rows][ng_pad], corr [ng_pad][ld] at the reader's first column, ng <= 32 live groups. rs == nullptr: nothing to add.
+struct QatCorrIn {
+  const sycl::ext::oneapi::bfloat16 *rs = nullptr, *corr = nullptr;
+  int ng = 0, ng_pad = 0, ld = 0;
+};
 
 // Fuses up to three Muse sublayer-boundary kernels into one ESIMD launch (ng = n / 256 items per row work-group,
 // each item owning one exact 256-column QAT group):
@@ -38,7 +46,9 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     int8_t *qat_aq,
     float *qat_sa,
     sycl::ext::oneapi::bfloat16 *qat_rs,
-    int ng_pad);
+    int ng_pad,
+    const QatCorrIn &corr = {},           // reduce-scatter wire only; its rs may be qat_rs (same ng_pad)
+    const L2AheadSet *ahead = nullptr);  // from an L2AheadPool; reduce-scatter wire only: prefetched by the items that have no block to exchange
 
 
 // ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
@@ -77,6 +87,7 @@ sycl::event muse_rs_post_norm_rmsnorm_qat(
     int8_t *qat_aq, float *qat_sa, sycl::ext::oneapi::bfloat16 *qat_rs, int ng_pad);
 // The decode form for the drafter: pair_reduce's four-card sum of 6656 columns by one hop to each block's owner card and one back, int8 codes per
 // 32 columns (the slots of the same PairWire, left empty again). Every card writes the same out bits.
-sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out);
+sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out,
+                                const L2AheadSet *ahead = nullptr);  // from an L2AheadPool: prefetched by 64 items of its own
 
 }  // namespace xenithium::kernels
