@@ -19,17 +19,21 @@ enum class DenseFmt : uint8_t {
   q8_g32 = 1,      // [N/16, K/32] * 512B int8 VNNI-2 + 32B BF16 scale (1.0625 B/param)
   i4_g32 = 2,      // [N/16, K/32] * 256B u4 SOA-16 + 32B BF16 scale (0.5625 B/param)
   q6_g32 = 3,      // [N/16, K/32] * (256B lo4 + 128B hi2) SOA-16 + 32B BF16 scale (0.8125 B/param)
-  row_banded = 4,  // Zero-divergence tile-homogeneous row bands (up to 4 bands, each q8/i4/q6)
+  row_banded = 4,  // Zero-divergence tile-homogeneous row bands (up to 4 bands, each q8/i4/q6/nvfp4)
   k_banded = 5,    // Zero-divergence K-group bands (2 bands: [0..k_split_g) + [k_split_g..ng))
+  nvfp4_g16 = 6,   // [N/16, K/16] * 128B E2M1 VNNI-2 + 16B FP8 E4M3fn scale + float gscale (0.5625 B/param)
 };
 
 enum class Hy41DenseQuantMode : uint8_t {
-  q8 = 0,    // All Q8_G32 (default baseline)
-  q6 = 1,    // Pure Q6_G32 on all L1..41 non-locked dense trunk (zero 4-bit anywhere; L0/router/idx/lm_head Q8)
-  a = 2,     // Plan A (Ultra-Safe): I4_G32 ONLY on routed_down/routed_up/eng_kv + Q6_G32 on attn & shared_* + Q8 locked
-  b1 = 3,    // Plan B1 (Safe-First): I4_G32 clean (routed_dn/up, eng_kv, q_a, q_b) + Q6_G32 spiky + Q8 locked
-  c = 4,     // Plan C (Outlier-Gated): I4_G32 if w_out <= 25.0 else Q6_G32 + Q8 locked
-  d_fq = 5,  // Plan D KL-test: I4_G32 clean + NVFP4-g16 fake-quantized spiky (uploaded Q8) + Q8 locked
+  q8 = 0,            // All Q8_G32 (default baseline)
+  q6 = 1,            // Pure Q6_G32 on all L1..41 non-locked dense trunk (zero 4-bit anywhere; L0/router/idx/lm_head Q8)
+  a = 2,             // Plan A (Ultra-Safe): I4_G32 ONLY on routed_down/routed_up/eng_kv + Q6_G32 on attn & shared_* + Q8 locked
+  b1 = 3,            // Plan B1 (Safe-First): I4_G32 clean (routed_dn/up, eng_kv, q_a, q_b) + Q6_G32 spiky + Q8 locked
+  c = 4,             // Plan C (Outlier-Gated): I4_G32 if w_out <= 25.0 else Q6_G32 + Q8 locked
+  d_fq = 5,          // Plan D KL-test: I4_G32 clean + NVFP4-g16 fake-quantized spiky (uploaded Q8) + Q8 locked
+  nvfp4 = 6,         // Recipe A2: NVFP4-g16 on wide Trunk (linear_gate/o_proj/q_b/shared_*/L0 MLP); Q8 on bottlenecks/locked
+  nvfp4_eng_lm = 7,  // Recipe A2 + NVFP4-g16 on eng_kv_proj & lm_head (opt-in ablation)
+  nvfp4_clean = 8,   // Recipe A3 (Residual-Safe NVFP4): L1..41 linear_gate + q_b_proj + shared_{gate,up} NVFP4-g16; all residual writers Q8_G32
 };
 
 inline float dq_bf16_to_f32(uint16_t b) {
@@ -59,6 +63,9 @@ inline Hy41DenseQuantMode parse_hy41_dense_quant_mode() {
   if (sv == "b1" || sv == "B1") return Hy41DenseQuantMode::b1;
   if (sv == "c" || sv == "C") return Hy41DenseQuantMode::c;
   if (sv == "d_fq" || sv == "D_FQ" || sv == "dfq") return Hy41DenseQuantMode::d_fq;
+  if (sv == "nvfp4" || sv == "NVFP4" || sv == "a2" || sv == "A2" || sv == "nvfp4_a2") return Hy41DenseQuantMode::nvfp4;
+  if (sv == "nvfp4_eng_lm" || sv == "NVFP4_ENG_LM" || sv == "nvfp4+eng+lm") return Hy41DenseQuantMode::nvfp4_eng_lm;
+  if (sv == "nvfp4_clean" || sv == "NVFP4_CLEAN" || sv == "a3" || sv == "A3" || sv == "nvfp4_a3" || sv == "nvfp4_safe") return Hy41DenseQuantMode::nvfp4_clean;
   return Hy41DenseQuantMode::q8;
 }
 
@@ -88,9 +95,12 @@ inline const char *hy41_dense_quant_mode_label(Hy41DenseQuantMode m, bool use_de
     case Hy41DenseQuantMode::a:    return "MIX-A(I4moe+Q6+Q8)";
     case Hy41DenseQuantMode::b1:   return "MIX-B1(I4+Q6+Q8)";
     case Hy41DenseQuantMode::c:    return "MIX-C(I4+Q6-w25+Q8)";
-    case Hy41DenseQuantMode::d_fq: return "MIX-D_FQ(I4+NVFP4fq+Q8)";
+    case Hy41DenseQuantMode::d_fq:         return "MIX-D_FQ(I4+NVFP4fq+Q8)";
+    case Hy41DenseQuantMode::nvfp4:        return "NVFP4-A2+Q8";
+    case Hy41DenseQuantMode::nvfp4_eng_lm: return "NVFP4-A2+EngLM+Q8";
+    case Hy41DenseQuantMode::nvfp4_clean: return "NVFP4-A3+Q8";
     case Hy41DenseQuantMode::q8:
-    default:                       return "Q8_G32-VNNI-XMX";
+    default:                               return "Q8_G32-VNNI-XMX";
   }
 }
 
@@ -362,6 +372,169 @@ inline void dequant_dense_q6_g32_soa16(const uint32_t *w_lo, const uint32_t *w_h
               dst[h * 16 + k_loc] = static_cast<float>(iv) * sc;
             }
           }
+        }
+      }
+    }
+  }
+}
+
+// Exact FP8 E4M3fn byte -> FP32 decode (matches Cascade 3 esimd_fp8_e4m3_16 bit-for-bit).
+inline float dq_fp8_e4m3_to_f32(uint8_t b) {
+  const uint32_t u = b;
+  const uint32_t exp = (u >> 3) & 0xFu;
+  const uint32_t mant = u & 0x7u;
+  if (exp == 15u && mant == 7u) return 0.0f;
+  float val = 0.0f;
+  if (exp == 0u) {
+    val = static_cast<float>(mant) * (1.0f / 512.0f);
+  } else {
+    const uint32_t fbits = ((exp + 120u) << 23) | (mant << 20);
+    std::memcpy(&val, &fbits, sizeof(val));
+  }
+  return (u & 0x80u) ? -val : val;
+}
+
+// Exact RNE encode of non-negative FP32 -> unsigned FP8 E4M3fn in [0, 448.0f] (never emits 0x7F NaN).
+inline uint8_t dq_f32_to_fp8_e4m3_pos(float v) {
+  if (!(v > 0.0f)) return 0u;
+  if (v >= 448.0f) return 0x7Eu;
+  if (v < (1.0f / 64.0f)) {
+    const float scaled = v * 512.0f;
+    const int fl = static_cast<int>(scaled);
+    const float rem = scaled - static_cast<float>(fl);
+    const int m = (rem > 0.5f || (rem == 0.5f && ((fl & 1) != 0))) ? (fl + 1) : fl;
+    if (m <= 0) return 0u;
+    if (m >= 8) return 0x08u;  // 1/64 normal
+    return static_cast<uint8_t>(m);
+  }
+  uint32_t u = 0u;
+  std::memcpy(&u, &v, sizeof(u));
+  int e_fp8 = static_cast<int>((u >> 23) & 0xFFu) - 127 + 7;
+  const uint32_t m_f32 = u & 0x7FFFFFu;
+  const uint32_t lsb = (m_f32 >> 20) & 1u;
+  const uint32_t rounded = m_f32 + 0x7FFFFu + lsb;
+  uint32_t m3 = rounded >> 20;
+  if (m3 >= 8u) {
+    m3 = 0u;
+    ++e_fp8;
+  }
+  if (e_fp8 > 15 || (e_fp8 == 15 && m3 > 6u)) return 0x7Eu;
+  if (e_fp8 < 1) return 0u;
+  return static_cast<uint8_t>((static_cast<uint32_t>(e_fp8) << 3) | m3);
+}
+
+// Exact ties-to-even E2M1 4-bit quantizer: codes 0..7 -> {0, 0.5, 1, 1.5, 2, 3, 4, 6}, bit 3 = sign.
+inline uint8_t dq_quant_e2m1_rne(float v) {
+  const float a = std::fabs(v);
+  uint8_t m = 0u;
+  if (a <= 0.25f) {
+    return 0u;  // zero (always +0)
+  } else if (a < 0.75f) {
+    m = 1u;
+  } else if (a <= 1.25f) {
+    m = 2u;
+  } else if (a < 1.75f) {
+    m = 3u;
+  } else if (a <= 2.5f) {
+    m = 4u;
+  } else if (a < 3.5f) {
+    m = 5u;
+  } else if (a <= 5.0f) {
+    m = 6u;
+  } else {
+    m = 7u;
+  }
+  return (v < 0.0f) ? static_cast<uint8_t>(m | 8u) : m;
+}
+
+inline float dq_e2m1_to_f32(uint8_t code) {
+  static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float v = kLut[code & 7u];
+  return (code & 8u) ? -v : v;
+}
+
+// Pack BF16 [N, K] into ModelOpt NVFP4-g16 VNNI-2 (Cascade 3 exact layout):
+//   w_out: [N/16, K/16, 128] uint8_t (for kp=0..7, lane=0..15: lo=k_even, hi=k_odd)
+//   s_out: [N/16, K/16,  16] uint8_t (unsigned FP8 E4M3fn per-16-K scale)
+//   gscale_out: amax / 2688.0f (amax / (6.0f * 448.0f))
+inline void pack_dense_nvfp4_g16_vnni2(const uint16_t *src, int N, int K,
+                                       std::vector<uint8_t> &w_out, std::vector<uint8_t> &s_out,
+                                       float &gscale_out) {
+  if (!src || N <= 0 || K <= 0 || (N % 16) != 0 || (K % 32) != 0) {
+    throw std::invalid_argument("pack_dense_nvfp4_g16_vnni2: requires non-null src, N%16==0, K%32==0");
+  }
+  const int ntiles = N / 16;
+  const int ng16 = K / 16;
+  w_out.assign(static_cast<size_t>(ntiles) * static_cast<size_t>(ng16) * 128u, 0u);
+  s_out.assign(static_cast<size_t>(ntiles) * static_cast<size_t>(ng16) * 16u, 0u);
+
+  const size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+  float amax = 0.0f;
+  for (size_t i = 0; i < total; ++i) {
+    const float a = std::fabs(dq_bf16_to_f32(src[i]));
+    if (a > amax) amax = a;
+  }
+  if (!(amax > 1e-12f)) {
+    gscale_out = 1.0f;
+    return;
+  }
+  const float gscale = amax / 2688.0f;
+  gscale_out = gscale;
+  const float inv_g6 = 1.0f / (6.0f * gscale);
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int nt = 0; nt < ntiles; ++nt) {
+    uint8_t *dw_t = w_out.data() + static_cast<size_t>(nt) * static_cast<size_t>(ng16) * 128u;
+    uint8_t *ds_t = s_out.data() + static_cast<size_t>(nt) * static_cast<size_t>(ng16) * 16u;
+    for (int g = 0; g < ng16; ++g) {
+      uint8_t *dw_g = dw_t + static_cast<size_t>(g) * 128u;
+      uint8_t *ds_g = ds_t + static_cast<size_t>(g) * 16u;
+      for (int lane = 0; lane < 16; ++lane) {
+        const int r = nt * 16 + lane;
+        const uint16_t *sr = src + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 16u;
+        float vals[16];
+        float bmax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+          const float v = dq_bf16_to_f32(sr[j]);
+          vals[j] = v;
+          const float av = std::fabs(v);
+          if (av > bmax) bmax = av;
+        }
+        const uint8_t sb = dq_f32_to_fp8_e4m3_pos(bmax * inv_g6);
+        ds_g[lane] = sb;
+        const float sc = dq_fp8_e4m3_to_f32(sb) * gscale;
+        const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        for (int kp = 0; kp < 8; ++kp) {
+          const uint8_t c0 = dq_quant_e2m1_rne(vals[2 * kp + 0] * inv_sc);
+          const uint8_t c1 = dq_quant_e2m1_rne(vals[2 * kp + 1] * inv_sc);
+          dw_g[kp * 16 + lane] = static_cast<uint8_t>((c0 & 0xFu) | ((c1 & 0xFu) << 4));
+        }
+      }
+    }
+  }
+}
+
+// Bit-exact host dequant oracle for ModelOpt NVFP4-g16 VNNI-2.
+inline void dequant_dense_nvfp4_g16_vnni2(const uint8_t *w_in, const uint8_t *s_in, float gscale,
+                                          int N, int K, std::vector<float> &out) {
+  out.assign(static_cast<size_t>(N) * static_cast<size_t>(K), 0.0f);
+  const int ntiles = N / 16;
+  const int ng16 = K / 16;
+  for (int nt = 0; nt < ntiles; ++nt) {
+    for (int g = 0; g < ng16; ++g) {
+      const size_t blk = static_cast<size_t>(nt) * static_cast<size_t>(ng16) + static_cast<size_t>(g);
+      const uint8_t *sw = w_in + blk * 128u;
+      const uint8_t *ss = s_in + blk * 16u;
+      for (int lane = 0; lane < 16; ++lane) {
+        const int r = nt * 16 + lane;
+        const float sc = dq_fp8_e4m3_to_f32(ss[lane]) * gscale;
+        float *dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 16u;
+        for (int kp = 0; kp < 8; ++kp) {
+          const uint8_t b = sw[kp * 16 + lane];
+          dst[2 * kp + 0] = dq_e2m1_to_f32(b & 0xFu) * sc;
+          dst[2 * kp + 1] = dq_e2m1_to_f32((b >> 4) & 0xFu) * sc;
         }
       }
     }

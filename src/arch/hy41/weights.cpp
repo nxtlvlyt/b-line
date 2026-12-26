@@ -247,6 +247,19 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       out.upload_pinned(lw.w_sc, w_sc.data(), w_sc.size() * sizeof(uint16_t));
       return lw;
     }
+    if (req_fmt == DenseFmt::nvfp4_g16) {
+      std::vector<uint8_t> w_nv, s_nv;
+      float gscale = 1.0f;
+      pack_dense_nvfp4_g16_vnni2(v.data(), N, K, w_nv, s_nv, gscale);
+      lw.w_lo = out.alloc_dev<uint32_t>(w_nv.size() / sizeof(uint32_t));
+      lw.w_hi = out.alloc_dev<uint32_t>(s_nv.size() / sizeof(uint32_t));
+      lw.w_sc = nullptr;
+      lw.gscale = gscale;
+      lw.fmt = DenseFmt::nvfp4_g16;
+      out.upload_pinned(lw.w_lo, w_nv.data(), w_nv.size());
+      out.upload_pinned(lw.w_hi, s_nv.data(), s_nv.size());
+      return lw;
+    }
     std::vector<int8_t> q8_vnni;
     std::vector<uint16_t> sc_vnni;
     pack_dense_q8_g32_vnni(v.data(), N, K, q8_vnni, sc_vnni);
@@ -267,13 +280,15 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     DenseFmt fmt;
   };
   auto make_band_from_lw = [](const LinearW &sub, int start, int end) -> DenseBand {
-    if (sub.fmt != DenseFmt::q8_g32 && sub.fmt != DenseFmt::i4_g32 && sub.fmt != DenseFmt::q6_g32) {
-      throw std::invalid_argument("hy41: make_band_from_lw requires quantized band format (q8/i4/q6)");
+    if (sub.fmt != DenseFmt::q8_g32 && sub.fmt != DenseFmt::i4_g32 &&
+        sub.fmt != DenseFmt::q6_g32 && sub.fmt != DenseFmt::nvfp4_g16) {
+      throw std::invalid_argument("hy41: make_band_from_lw requires quantized band format (q8/i4/q6/nvfp4)");
     }
     DenseBand b;
     b.fmt = sub.fmt;
     b.start = start;
     b.end = end;
+    b.gscale = sub.gscale;
     if (sub.fmt == DenseFmt::q8_g32) {
       b.w_lo = sub.i8_w;
       b.w_hi = nullptr;
@@ -324,9 +339,26 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     lw.bands[1] = make_band_from_lw(s1, ng0, ng0 + ng1);
     return lw;
   };
-  // Decide target format for an L1..41 matrix (with optional NVFP4-g16 fake-quant in d_fq mode).
-  // clean_tier: 0 = spiky (o_proj/linear_gate/kv_a/shared_*), 1 = attn-clean (q_a/q_b), 2 = moe-clean (routed_dn/up, eng_kv)
-  auto pick_spiky_fmt = [&](int lid, std::vector<uint16_t> &full_mat, int full_n, int full_k, int clean_tier) -> DenseFmt {
+  // Recipe A2 structural role for NVFP4 modes:
+  //   0 = Trunk (linear_gate, o_proj, q_b_proj, shared_{g,u,d}, L0 dense MLP) -> NVFP4-g16 in nvfp4 & nvfp4_eng_lm
+  //   1 = Sensitive bottleneck (q_a, kv_a, routed_down, routed_up)            -> ALWAYS Q8_G32 in nvfp4 & nvfp4_eng_lm!
+  //   2 = Engram projection (eng_kv_proj)                                     -> Q8_G32 in nvfp4, NVFP4-g16 in nvfp4_eng_lm
+  const bool is_nvfp4_l0 = (dq_mode == Hy41DenseQuantMode::nvfp4 || dq_mode == Hy41DenseQuantMode::nvfp4_eng_lm);
+  // a2_role: 0=Non-residual Trunk (linear_gate, q_b_proj, shared_gate, shared_up),
+  //          3=Residual-writing Trunk (o_proj, shared_down),
+  //          1=Bottleneck (q_a, kv_a, routed_down, routed_up), 2=Engram (eng_kv_proj)
+  auto pick_spiky_fmt = [&](int lid, std::vector<uint16_t> &full_mat, int full_n, int full_k, int clean_tier,
+                            int a2_role = 1) -> DenseFmt {
+    if (dq_mode == Hy41DenseQuantMode::nvfp4_clean) {
+      if (lid == 0) return DenseFmt::q8_g32;
+      return (a2_role == 0) ? DenseFmt::nvfp4_g16 : DenseFmt::q8_g32;
+    }
+    if (dq_mode == Hy41DenseQuantMode::nvfp4) {
+      return (a2_role == 0 || a2_role == 3) ? DenseFmt::nvfp4_g16 : DenseFmt::q8_g32;
+    }
+    if (dq_mode == Hy41DenseQuantMode::nvfp4_eng_lm) {
+      return (a2_role == 0 || a2_role == 3 || a2_role == 2) ? DenseFmt::nvfp4_g16 : DenseFmt::q8_g32;
+    }
     if (lid == 0 || dq_mode == Hy41DenseQuantMode::q8) return DenseFmt::q8_g32;
     if (dq_mode == Hy41DenseQuantMode::q6) return DenseFmt::q6_g32;
     if (dq_mode == Hy41DenseQuantMode::a) {
@@ -363,10 +395,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     out.lm_head_vpc = vpc;
     auto full_lm = read_bf16_vec(ck, "lm_head.weight");
     // LM_STREAM=0 per B-Line cookbook: keep lm_head cached cleanly without L2 streaming penalty!
+    const DenseFmt lm_fmt = (dq_mode == Hy41DenseQuantMode::nvfp4_eng_lm) ? DenseFmt::nvfp4_g16 : DenseFmt::q8_g32;
     if (shard_lm) {
-      out.lm_head_w = up_linear(slice_rows_bf16(full_lm, cfg.hidden, v0, vpc), vpc, cfg.hidden, /*stream_l2=*/false);
+      out.lm_head_w = up_linear_fmt(slice_rows_bf16(full_lm, cfg.hidden, v0, vpc), vpc, cfg.hidden, lm_fmt, /*stream_l2=*/false);
     } else {
-      out.lm_head_w = up_linear(full_lm, cfg.vocab, cfg.hidden, /*stream_l2=*/false);
+      out.lm_head_w = up_linear_fmt(full_lm, cfg.vocab, cfg.hidden, lm_fmt, /*stream_l2=*/false);
     }
     out.final_norm = up_bf16(read_bf16_vec(ck, "model.norm.weight"));
     out.hc_head_fn = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_fn"));
@@ -480,11 +513,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         idx_wk_mat = read_bf16_linear(ck, ap + ".compressed_indexer.token_key_projection");
         lw.qkvg_has_idx_wk = true;
       }
-      const DenseFmt fmt_lg = pick_spiky_fmt(lid, full_lg, tot_heads * cfg.v_head_dim, cfg.hidden, /*clean_tier=*/0);
-      const DenseFmt fmt_qa = pick_spiky_fmt(lid, qa_mat, cfg.q_lora_rank, cfg.hidden, /*clean_tier=*/1);
-      const DenseFmt fmt_kva = pick_spiky_fmt(lid, kva_mat, 576, cfg.hidden, /*clean_tier=*/0);
+      const DenseFmt fmt_lg = pick_spiky_fmt(lid, full_lg, tot_heads * cfg.v_head_dim, cfg.hidden, /*clean_tier=*/0, /*a2_role=*/0);
+      const DenseFmt fmt_qa = pick_spiky_fmt(lid, qa_mat, cfg.q_lora_rank, cfg.hidden, /*clean_tier=*/1, /*a2_role=*/1);
+      const DenseFmt fmt_kva = pick_spiky_fmt(lid, kva_mat, 576, cfg.hidden, /*clean_tier=*/0, /*a2_role=*/1);
       const auto lg_slice = slice_rows_bf16(full_lg, cfg.hidden, hr.begin * cfg.v_head_dim, hr.count * cfg.v_head_dim);
-      if (lid == 0 || dq_mode == Hy41DenseQuantMode::q8 || !use_dense_i8 || (cfg.hidden % 32) != 0) {
+      if ((lid == 0 && !is_nvfp4_l0) || dq_mode == Hy41DenseQuantMode::q8 || !use_dense_i8 || (cfg.hidden % 32) != 0) {
         std::vector<uint16_t> qkvg;
         qkvg.reserve(lg_slice.size() + qa_mat.size() + kva_mat.size() + idx_wk_mat.size());
         qkvg.insert(qkvg.end(), lg_slice.begin(), lg_slice.end());
@@ -505,7 +538,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     lw.q_a_ln = up_bf16(read_bf16_vec(ck, ap + ".q_a_layernorm.weight"));
     {
       auto full_qb = read_bf16_linear(ck, ap + ".q_b_proj");
-      const DenseFmt fmt_qb = pick_spiky_fmt(lid, full_qb, tot_heads * cfg.qk_head_dim(), cfg.q_lora_rank, /*clean_tier=*/1);
+      const DenseFmt fmt_qb = pick_spiky_fmt(lid, full_qb, tot_heads * cfg.qk_head_dim(), cfg.q_lora_rank, /*clean_tier=*/1, /*a2_role=*/0);
       lw.q_b_proj = up_linear_fmt(
           slice_rows_bf16(full_qb, cfg.q_lora_rank, hr.begin * cfg.qk_head_dim(), hr.count * cfg.qk_head_dim()),
           hr.count * cfg.qk_head_dim(), cfg.q_lora_rank, fmt_qb);
@@ -558,7 +591,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     }
     {
       auto full_o = read_bf16_linear(ck, ap + ".o_proj");
-      const DenseFmt fmt_o = pick_spiky_fmt(lid, full_o, cfg.hidden, tot_heads * cfg.v_head_dim, /*clean_tier=*/0);
+      const DenseFmt fmt_o = pick_spiky_fmt(lid, full_o, cfg.hidden, tot_heads * cfg.v_head_dim, /*clean_tier=*/0, /*a2_role=*/3);
       lw.o_proj = up_linear_fmt(
           slice_cols_bf16(full_o, cfg.hidden, tot_heads * cfg.v_head_dim, hr.begin * cfg.v_head_dim, hr.count * cfg.v_head_dim),
           cfg.hidden, hr.count * cfg.v_head_dim, fmt_o);
@@ -615,7 +648,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         eng_w_cat.insert(eng_w_cat.end(), vw.begin(), vw.end());
         eng_b_cat.insert(eng_b_cat.end(), vb.begin(), vb.end());
       }
-      const DenseFmt fmt_eng = pick_spiky_fmt(lid, eng_w_cat, 5 * cfg.hidden, 1536, /*clean_tier=*/2);
+      const DenseFmt fmt_eng = pick_spiky_fmt(lid, eng_w_cat, 5 * cfg.hidden, 1536, /*clean_tier=*/2, /*a2_role=*/2);
       lw.eng_kv_proj = up_linear_fmt(eng_w_cat, 5 * cfg.hidden, 1536, fmt_eng);
       lw.eng_kv_bias = up_bf16(eng_b_cat);
       lw.eng_norm_key = up_bf16(nk);
@@ -630,10 +663,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       const int di = cfg.dense_intermediate / tp;
       const int d0 = rank * di;
       lw.dense_inter_local = di;
-      lw.dense_gate = up_linear(slice_rows_bf16(read_bf16_linear(ck, mp + ".gate_proj"), cfg.hidden, d0, di), di, cfg.hidden);
-      lw.dense_up = up_linear(slice_rows_bf16(read_bf16_linear(ck, mp + ".up_proj"), cfg.hidden, d0, di), di, cfg.hidden);
-      lw.dense_down = up_linear(slice_cols_bf16(read_bf16_linear(ck, mp + ".down_proj"), cfg.hidden, cfg.dense_intermediate, d0, di),
-                                cfg.hidden, di);
+      const DenseFmt l0_mlp_fmt = is_nvfp4_l0 ? DenseFmt::nvfp4_g16 : DenseFmt::q8_g32;
+      lw.dense_gate = up_linear_fmt(slice_rows_bf16(read_bf16_linear(ck, mp + ".gate_proj"), cfg.hidden, d0, di), di, cfg.hidden, l0_mlp_fmt);
+      lw.dense_up = up_linear_fmt(slice_rows_bf16(read_bf16_linear(ck, mp + ".up_proj"), cfg.hidden, d0, di), di, cfg.hidden, l0_mlp_fmt);
+      lw.dense_down = up_linear_fmt(slice_cols_bf16(read_bf16_linear(ck, mp + ".down_proj"), cfg.hidden, cfg.dense_intermediate, d0, di),
+                                    cfg.hidden, di, l0_mlp_fmt);
       lw.post_fc2_norm = up_bf16(read_bf16_vec(ck, mp + ".post_fc2_norm.weight"));
     } else {
       const int moe_lid = lid - cfg.first_k_dense_replace;
@@ -685,9 +719,9 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         auto rd_mat = read_bf16_linear(ck, mp + ".routed_expert_down_proj");
         auto full_sg = read_bf16_linear(ck, mp + ".shared_experts.gate_proj");
         auto full_su = read_bf16_linear(ck, mp + ".shared_experts.up_proj");
-        const DenseFmt fmt_rd = pick_spiky_fmt(lid, rd_mat, cfg.moe_hidden, cfg.hidden, /*clean_tier=*/2);
-        const DenseFmt fmt_sg = pick_spiky_fmt(lid, full_sg, cfg.moe_intermediate, cfg.hidden, /*clean_tier=*/0);
-        const DenseFmt fmt_su = pick_spiky_fmt(lid, full_su, cfg.moe_intermediate, cfg.hidden, /*clean_tier=*/0);
+        const DenseFmt fmt_rd = pick_spiky_fmt(lid, rd_mat, cfg.moe_hidden, cfg.hidden, /*clean_tier=*/2, /*a2_role=*/1);
+        const DenseFmt fmt_sg = pick_spiky_fmt(lid, full_sg, cfg.moe_intermediate, cfg.hidden, /*clean_tier=*/0, /*a2_role=*/0);
+        const DenseFmt fmt_su = pick_spiky_fmt(lid, full_su, cfg.moe_intermediate, cfg.hidden, /*clean_tier=*/0, /*a2_role=*/0);
         const auto sg_slice = slice_rows_bf16(full_sg, cfg.hidden, s0, si);
         const auto su_slice = slice_rows_bf16(full_su, cfg.hidden, s0, si);
         if ((cfg.n_routed_experts % 16) == 0 && (cfg.hidden % 32) == 0) {
@@ -750,8 +784,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
 
         auto ru_mat = read_bf16_linear(ck, mp + ".routed_expert_up_proj");
         auto full_sd = read_bf16_linear(ck, mp + ".shared_experts.down_proj");
-        const DenseFmt fmt_ru = pick_spiky_fmt(lid, ru_mat, cfg.hidden, cfg.moe_hidden, /*clean_tier=*/2);
-        const DenseFmt fmt_sd = pick_spiky_fmt(lid, full_sd, cfg.hidden, cfg.moe_intermediate, /*clean_tier=*/0);
+        const DenseFmt fmt_ru = pick_spiky_fmt(lid, ru_mat, cfg.hidden, cfg.moe_hidden, /*clean_tier=*/2, /*a2_role=*/1);
+        const DenseFmt fmt_sd = pick_spiky_fmt(lid, full_sd, cfg.hidden, cfg.moe_intermediate, /*clean_tier=*/0, /*a2_role=*/3);
         const auto sd_slice = slice_cols_bf16(full_sd, cfg.hidden, cfg.moe_intermediate, s0, si);
         const int k_tot = cfg.moe_hidden + si;
         if (dq_mode == Hy41DenseQuantMode::q8 || !use_dense_i8 || (cfg.moe_hidden % 32) != 0 || (si % 32) != 0) {

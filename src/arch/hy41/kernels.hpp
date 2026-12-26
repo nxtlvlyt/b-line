@@ -39,6 +39,7 @@ inline void k_linear(sycl::queue &q, int rows, int N, int K,
                      const bf16 *X, const LinearW &W, const bf16 *bias,
                      bf16 *out_bf16, float *out_f32 = nullptr, bool add_to_out = false) {
   if (W.fmt == DenseFmt::i4_g32 || W.fmt == DenseFmt::q6_g32 ||
+      W.fmt == DenseFmt::nvfp4_g16 ||
       W.fmt == DenseFmt::row_banded || W.fmt == DenseFmt::k_banded) {
     k_hy41_dense_mixed_linear(q, rows, N, K, X, W, bias, out_bf16, out_f32, add_to_out);
   } else if (W.vnni && W.i8_w) {

@@ -125,14 +125,59 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<bf16, 256> unpack_q8_half_bf16(const int8
   return esimd::simd<bf16, 256>(esimd::simd<float, 256>(q));
 }
 
+// Cascade 3 branchless FP8 E4M3fn -> FP32 16-lane scale decoder (src/arch/nemotron_h/moe_kernels.cpp).
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> esimd_fp8_e4m3_16(esimd::simd<uint8_t, 16> b) {
+  esimd::simd<uint32_t, 16> u = b;
+  esimd::simd<uint32_t, 16> sign = (u & 0x80u) << 24;
+  esimd::simd<uint32_t, 16> exp = (u >> 3) & 0xFu;
+  esimd::simd<uint32_t, 16> mant = u & 0x7u;
+  esimd::simd<uint32_t, 16> fbits = sign | ((exp + 120u) << 23) | (mant << 20);
+  esimd::simd<float, 16> norm = fbits.bit_cast_view<float>();
+  esimd::simd<float, 16> sub = esimd::convert<float>(mant) * (1.0f / 512.0f);
+  sub.merge(-sub, (u & 0x80u) != 0u);
+  norm.merge(sub, exp == 0u);
+  norm.merge(0.0f, (exp == 15u) & (mant == 7u));
+  return norm;
+}
+
+// Cascade 3 branchless zero-LUT 6-op E2M1 -> BF16 VNNI-2 B-matrix widen (97.7% B70 BW, 0 spills!).
+SYCL_ESIMD_FUNCTION inline esimd::simd<bf16, 256> widen_e2m1_256(esimd::simd<uint8_t, 128> bytes) {
+  esimd::simd<uint16_t, 256> n;
+  n.select<128, 2>(0) = esimd::simd<uint16_t, 128>(bytes & uint8_t(15));
+  n.select<128, 2>(1) = esimd::simd<uint16_t, 128>(bytes >> 4);
+  const esimd::simd<uint16_t, 256> m = n & uint16_t(7);
+  esimd::simd<uint16_t, 256> bits = (m << 6) + uint16_t(0x3F00);
+  bits.merge(esimd::simd<uint16_t, 256>(uint16_t(0)), m == uint16_t(0));
+  bits.merge(esimd::simd<uint16_t, 256>(uint16_t(0x3F00)), m == uint16_t(1));
+  bits |= (n & uint16_t(8)) << 12;
+  return bits.bit_cast_view<bf16>().read();
+}
+
+// Prefill helper: unpack 16x16 NVFP4 half-block AND pre-multiply by FP8 E4M3 micro-scale in BF16.
+// Mathematically 100% bit-exact: E2M1 (2-bit sig) * E4M3 (4-bit sig) <= 6-bit sig <= BF16 8-bit sig!
+template <int CACHE_MODE>
+SYCL_ESIMD_FUNCTION inline esimd::simd<bf16, 256> unpack_nvfp4_half_scaled_bf16(
+    const uint8_t *wp, const uint8_t *sp8) {
+  esimd::simd<bf16, 256> b = widen_e2m1_256(dense_load<uint8_t, 128, CACHE_MODE>(wp));
+  const esimd::simd<float, 16> sc = esimd_fp8_e4m3_16(dense_load<uint8_t, 16, CACHE_MODE>(sp8));
+#pragma unroll
+  for (int kp = 0; kp < 8; ++kp) {
+    esimd::simd<float, 16> ve = esimd::convert<float>(b.select<16, 2>(kp * 32 + 0).read()) * sc;
+    esimd::simd<float, 16> vo = esimd::convert<float>(b.select<16, 2>(kp * 32 + 1).read()) * sc;
+    b.select<16, 2>(kp * 32 + 0) = esimd::convert<bf16>(ve);
+    b.select<16, 2>(kp * 32 + 1) = esimd::convert<bf16>(vo);
+  }
+  return b;
+}
+
 struct DenseBandGpu {
   const void *w_lo;
   const void *w_hi;
   const bf16 *w_sc;
-  int start;  // tile_start (row_banded) or g_start (k_banded)
-  int end;    // tile_end   (row_banded) or g_end   (k_banded)
-  int fmt;    // static_cast<int>(DenseFmt): 1=q8, 2=i4, 3=q6
-  int pad;
+  int start;    // tile_start (row_banded) or g_start (k_banded)
+  int end;      // tile_end   (row_banded) or g_end   (k_banded)
+  int fmt;      // static_cast<int>(DenseFmt): 1=q8, 2=i4, 3=q6, 6=nvfp4
+  float gscale; // NVFP4-g16 tensor amax/2688 scale (replaces unused pad; 40B unchanged!)
 };
 static_assert(sizeof(DenseBandGpu) == 40, "compact DenseBandGpu");
 
@@ -223,10 +268,34 @@ SYCL_ESIMD_FUNCTION inline void run_band_kloop_m1_fma(
   const int n_steps = g_end_local - g_begin_local;
   const size_t blk0 = static_cast<size_t>(local_tile) * static_cast<size_t>(ng_band) +
                       static_cast<size_t>(g_begin_local);
-  const bf16 *sp = b.w_sc + blk0 * 16u;
+  const bf16 *sp = b.w_sc ? (b.w_sc + blk0 * 16u) : nullptr;
   const bf16 *xp = x + static_cast<size_t>(x_g_offset + g_begin_local) * 32u;
 
-  if (b.fmt == static_cast<int>(DenseFmt::i4_g32)) {
+  if (b.fmt == static_cast<int>(DenseFmt::nvfp4_g16)) {
+    const uint8_t *wp = static_cast<const uint8_t *>(b.w_lo) + blk0 * 256u;
+    const uint8_t *sp8 = static_cast<const uint8_t *>(b.w_hi) + blk0 * 32u;
+    const float gs = b.gscale;
+    esimd::simd<float, 16> nv_acc(0.0f);
+    for (int s = 0; s < n_steps; ++s) {
+      esimd::simd<uint8_t, 256> raw2 = dense_load<uint8_t, 256, CACHE_MODE>(wp);
+      esimd::simd<uint8_t, 32> sc2 = dense_load<uint8_t, 32, CACHE_MODE>(sp8);
+      esimd::simd<bf16, 32> x32 = esimd::block_load<bf16, 32>(xp);
+      wp += 256;
+      sp8 += 32;
+      xp += 32;
+      nv_acc += xmx::dpas<8, 1, float, float, bf16, bf16>(
+                    esimd::simd<float, 16>(0.0f),
+                    widen_e2m1_256(raw2.select<128, 1>(0).read()),
+                    x32.select<16, 1>(0).read()) *
+                esimd_fp8_e4m3_16(sc2.select<16, 1>(0).read());
+      nv_acc += xmx::dpas<8, 1, float, float, bf16, bf16>(
+                    esimd::simd<float, 16>(0.0f),
+                    widen_e2m1_256(raw2.select<128, 1>(128).read()),
+                    x32.select<16, 1>(16).read()) *
+                esimd_fp8_e4m3_16(sc2.select<16, 1>(16).read());
+    }
+    acc += nv_acc * gs;
+  } else if (b.fmt == static_cast<int>(DenseFmt::i4_g32)) {
     const uint32_t *wp = static_cast<const uint32_t *>(b.w_lo) + blk0 * 64u;
     for (int s = 0; s < n_steps; ++s) {
       esimd::simd<uint32_t, 64> w64 = dense_load<uint32_t, 64, CACHE_MODE>(wp);
@@ -478,7 +547,7 @@ SYCL_ESIMD_FUNCTION inline void run_band_kloop_small(
   const int n_steps = g_end_local - g_begin_local;
   const size_t blk0 = static_cast<size_t>(local_tile) * static_cast<size_t>(ng_band) +
                       static_cast<size_t>(g_begin_local);
-  const bf16 *sp = b.w_sc + blk0 * 16u;
+  const bf16 *sp = b.w_sc ? (b.w_sc + blk0 * 16u) : nullptr;
   const bf16 *xp_r[kM];
   const size_t x_off0 = static_cast<size_t>(x_g_offset + g_begin_local) * 32u;
 #pragma unroll
@@ -487,7 +556,44 @@ SYCL_ESIMD_FUNCTION inline void run_band_kloop_small(
     xp_r[r] = x + static_cast<size_t>(rs) * static_cast<size_t>(K) + x_off0;
   }
 
-  if (b.fmt == static_cast<int>(DenseFmt::i4_g32)) {
+  if (b.fmt == static_cast<int>(DenseFmt::nvfp4_g16)) {
+    const uint8_t *wp = static_cast<const uint8_t *>(b.w_lo) + blk0 * 256u;
+    const uint8_t *sp8 = static_cast<const uint8_t *>(b.w_hi) + blk0 * 32u;
+    const float gs = b.gscale;
+    for (int s = 0; s < n_steps; ++s) {
+      esimd::simd<bf16, kM * 16> a0, a1;
+#pragma unroll
+      for (int r = 0; r < kM; ++r) {
+        a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(xp_r[r]);
+        a1.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(xp_r[r] + 16);
+        xp_r[r] += 32;
+      }
+      esimd::simd<uint8_t, 256> raw2 = dense_load<uint8_t, 256, CACHE_MODE>(wp);
+      esimd::simd<uint8_t, 32> sc2 = dense_load<uint8_t, 32, CACHE_MODE>(sp8);
+      wp += 256;
+      sp8 += 32;
+      {
+        const esimd::simd<bf16, 256> b0 = widen_e2m1_256(raw2.select<128, 1>(0).read());
+        esimd::simd<float, kM * 16> g0 = xmx::dpas<8, kM, float, float, bf16, bf16>(
+            esimd::simd<float, kM * 16>(0.0f), b0, a0);
+        const esimd::simd<float, 16> sc0 = esimd_fp8_e4m3_16(sc2.select<16, 1>(0).read()) * gs;
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+          acc.template select<16, 1>(r * 16) += g0.template select<16, 1>(r * 16) * sc0;
+        }
+      }
+      {
+        const esimd::simd<bf16, 256> b1 = widen_e2m1_256(raw2.select<128, 1>(128).read());
+        esimd::simd<float, kM * 16> g1 = xmx::dpas<8, kM, float, float, bf16, bf16>(
+            esimd::simd<float, kM * 16>(0.0f), b1, a1);
+        const esimd::simd<float, 16> sc1 = esimd_fp8_e4m3_16(sc2.select<16, 1>(16).read()) * gs;
+#pragma unroll
+        for (int r = 0; r < kM; ++r) {
+          acc.template select<16, 1>(r * 16) += g1.template select<16, 1>(r * 16) * sc1;
+        }
+      }
+    }
+  } else if (b.fmt == static_cast<int>(DenseFmt::i4_g32)) {
     const uint32_t *wp = static_cast<const uint32_t *>(b.w_lo) + blk0 * 64u;
     for (int s = 0; s < n_steps; ++s) {
       esimd::simd<bf16, kM * 16> a0, a1;
@@ -812,13 +918,19 @@ void launch_row_band_prefill(sycl::queue &q, const Hy41DenseRowBandArgs &args) {
 
           const uint32_t *wp = do_load_b ? (static_cast<const uint32_t *>(lb.w_lo) + blk_base * 64u + my_half * 32) : nullptr;
           const uint32_t *hp = (do_load_b && lb.w_hi) ? (static_cast<const uint32_t *>(lb.w_hi) + blk_base * 32u + my_half * 16) : nullptr;
+          const uint8_t *nv_w = do_load_b ? (static_cast<const uint8_t *>(lb.w_lo) + blk_base * 256u + my_half * 128) : nullptr;
+          const uint8_t *nv_s = (do_load_b && lb.w_hi) ? (static_cast<const uint8_t *>(lb.w_hi) + blk_base * 32u + my_half * 16) : nullptr;
           const int8_t *q8p = do_load_b ? (static_cast<const int8_t *>(lb.w_lo) + blk_base * 512u + my_half * 256) : nullptr;
-          const bf16 *sp = do_load_b ? (lb.w_sc + blk_base * 16u) : nullptr;
+          const bf16 *sp = (do_load_b && lb.w_sc) ? (lb.w_sc + blk_base * 16u) : nullptr;
 
           for (int g = 0; g < args.ng; ++g) {
             if (do_load_b) {
               esimd::simd<bf16, 256> bh;
-              if (lb.fmt == static_cast<int>(DenseFmt::i4_g32)) {
+              if (lb.fmt == static_cast<int>(DenseFmt::nvfp4_g16)) {
+                bh = unpack_nvfp4_half_scaled_bf16<0>(nv_w, nv_s);
+                nv_w += 256;
+                nv_s += 32;
+              } else if (lb.fmt == static_cast<int>(DenseFmt::i4_g32)) {
                 bh = unpack_i4_half_bf16<0>(wp);
                 wp += 64;
               } else if (lb.fmt == static_cast<int>(DenseFmt::q6_g32)) {
@@ -831,10 +943,12 @@ void launch_row_band_prefill(sycl::queue &q, const Hy41DenseRowBandArgs &args) {
               }
               esimd::slm_block_store<bf16, 256>(slm_b_col + static_cast<uint32_t>(my_lt * 1024 + my_half * 512), bh);
               if (my_half == 0) {
-                esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(sp);
+                esimd::simd<float, 16> sc = (lb.fmt == static_cast<int>(DenseFmt::nvfp4_g16))
+                                                ? esimd::simd<float, 16>(lb.gscale)
+                                                : esimd::simd<float, 16>(esimd::block_load<bf16, 16>(sp));
                 esimd::slm_block_store<float, 16>(slm_sc_col + static_cast<uint32_t>(my_lt * 64), sc);
               }
-              sp += 16;
+              if (sp) sp += 16;
             }
             esimd::barrier();
 
@@ -971,13 +1085,19 @@ void launch_k_band_prefill(sycl::queue &q, const Hy41DenseKBandArgs &args) {
             const size_t blk_base = do_load_b ? (static_cast<size_t>(load_tile) * static_cast<size_t>(ng_b)) : 0u;
             const uint32_t *wp = do_load_b ? (static_cast<const uint32_t *>(lb.w_lo) + blk_base * 64u + my_half * 32) : nullptr;
             const uint32_t *hp = (do_load_b && lb.w_hi) ? (static_cast<const uint32_t *>(lb.w_hi) + blk_base * 32u + my_half * 16) : nullptr;
+            const uint8_t *nv_w = do_load_b ? (static_cast<const uint8_t *>(lb.w_lo) + blk_base * 256u + my_half * 128) : nullptr;
+            const uint8_t *nv_s = (do_load_b && lb.w_hi) ? (static_cast<const uint8_t *>(lb.w_hi) + blk_base * 32u + my_half * 16) : nullptr;
             const int8_t *q8p = do_load_b ? (static_cast<const int8_t *>(lb.w_lo) + blk_base * 512u + my_half * 256) : nullptr;
-            const bf16 *sp = do_load_b ? (lb.w_sc + blk_base * 16u) : nullptr;
+            const bf16 *sp = (do_load_b && lb.w_sc) ? (lb.w_sc + blk_base * 16u) : nullptr;
 
             for (int gl = 0; gl < ng_b; ++gl) {
               if (do_load_b) {
                 esimd::simd<bf16, 256> bh;
-                if (lb.fmt == static_cast<int>(DenseFmt::i4_g32)) {
+                if (lb.fmt == static_cast<int>(DenseFmt::nvfp4_g16)) {
+                  bh = unpack_nvfp4_half_scaled_bf16<0>(nv_w, nv_s);
+                  nv_w += 256;
+                  nv_s += 32;
+                } else if (lb.fmt == static_cast<int>(DenseFmt::i4_g32)) {
                   bh = unpack_i4_half_bf16<0>(wp);
                   wp += 64;
                 } else if (lb.fmt == static_cast<int>(DenseFmt::q6_g32)) {
@@ -990,10 +1110,12 @@ void launch_k_band_prefill(sycl::queue &q, const Hy41DenseKBandArgs &args) {
                 }
                 esimd::slm_block_store<bf16, 256>(slm_b_col + static_cast<uint32_t>(my_lt * 1024 + my_half * 512), bh);
                 if (my_half == 0) {
-                  esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(sp);
+                  esimd::simd<float, 16> sc = (lb.fmt == static_cast<int>(DenseFmt::nvfp4_g16))
+                                                  ? esimd::simd<float, 16>(lb.gscale)
+                                                  : esimd::simd<float, 16>(esimd::block_load<bf16, 16>(sp));
                   esimd::slm_block_store<float, 16>(slm_sc_col + static_cast<uint32_t>(my_lt * 64), sc);
                 }
-                sp += 16;
+                if (sp) sp += 16;
               }
               esimd::barrier();
 
@@ -1216,13 +1338,18 @@ inline bool resolve_m1_fma() {
 }
 
 inline DenseBandGpu to_gpu_band(const DenseBand &b) {
-  if (b.fmt != DenseFmt::q8_g32 && b.fmt != DenseFmt::i4_g32 && b.fmt != DenseFmt::q6_g32) {
-    throw std::invalid_argument("hy41: DenseBand requires q8_g32/i4_g32/q6_g32 format");
+  if (b.fmt != DenseFmt::q8_g32 && b.fmt != DenseFmt::i4_g32 &&
+      b.fmt != DenseFmt::q6_g32 && b.fmt != DenseFmt::nvfp4_g16) {
+    throw std::invalid_argument("hy41: DenseBand requires q8_g32/i4_g32/q6_g32/nvfp4_g16 format");
   }
-  if (!b.w_lo || !b.w_sc || (b.fmt == DenseFmt::q6_g32 && !b.w_hi)) {
+  if (b.fmt == DenseFmt::nvfp4_g16) {
+    if (!b.w_lo || !b.w_hi) {
+      throw std::invalid_argument("hy41: DenseBand nvfp4_g16 has null device weight/scale pointer");
+    }
+  } else if (!b.w_lo || !b.w_sc || (b.fmt == DenseFmt::q6_g32 && !b.w_hi)) {
     throw std::invalid_argument("hy41: DenseBand has null device weight/scale pointer");
   }
-  return DenseBandGpu{b.w_lo, b.w_hi, b.w_sc, b.start, b.end, static_cast<int>(b.fmt), 0};
+  return DenseBandGpu{b.w_lo, b.w_hi, b.w_sc, b.start, b.end, static_cast<int>(b.fmt), b.gscale};
 }
 
 }  // namespace
@@ -1292,16 +1419,21 @@ void k_hy41_dense_mixed_linear(sycl::queue &q, int rows, int N, int K,
       }
       a.n_bands = W.n_bands;
     } else {
-      if (W.fmt != DenseFmt::i4_g32 && W.fmt != DenseFmt::q6_g32 && W.fmt != DenseFmt::q8_g32) {
+      if (W.fmt != DenseFmt::i4_g32 && W.fmt != DenseFmt::q6_g32 &&
+          W.fmt != DenseFmt::q8_g32 && W.fmt != DenseFmt::nvfp4_g16) {
         throw std::invalid_argument("k_hy41_dense_mixed_linear: unsupported standalone DenseFmt");
       }
       const void *lo = (W.fmt == DenseFmt::q8_g32) ? static_cast<const void *>(W.i8_w) : W.w_lo;
       const bf16 *sc = (W.fmt == DenseFmt::q8_g32) ? W.i8_sc : W.w_sc;
-      if (!lo || !sc || (W.fmt == DenseFmt::q6_g32 && !W.w_hi)) {
+      if (W.fmt == DenseFmt::nvfp4_g16) {
+        if (!lo || !W.w_hi) {
+          throw std::invalid_argument("k_hy41_dense_mixed_linear: null standalone nvfp4_g16 pointer");
+        }
+      } else if (!lo || !sc || (W.fmt == DenseFmt::q6_g32 && !W.w_hi)) {
         throw std::invalid_argument("k_hy41_dense_mixed_linear: null standalone weight/scale pointer");
       }
       a.n_bands = 1;
-      a.bands[0] = DenseBandGpu{lo, W.w_hi, sc, 0, ntiles, static_cast<int>(W.fmt), 0};
+      a.bands[0] = DenseBandGpu{lo, W.w_hi, sc, 0, ntiles, static_cast<int>(W.fmt), W.gscale};
     }
     a.bias = bias;
     a.x = X;

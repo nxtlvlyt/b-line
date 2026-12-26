@@ -170,6 +170,15 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
     dq_save_est = static_cast<size_t>(0.90 * (0.35e9 + 1.92e9 / tp));
   } else if (dq_mode == Hy41DenseQuantMode::d_fq) {
     dq_save_est = static_cast<size_t>(0.90 * (0.31e9 + 0.30e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::nvfp4) {
+    // Exact Recipe A2 linear savings vs Q8_G32: 2.468 GB / tp (all Trunk matrices are TP-sharded!)
+    dq_save_est = static_cast<size_t>(0.90 * (2.46e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::nvfp4_eng_lm) {
+    // Recipe A2 + eng_kv (47.2 MB replicated) + lm_head (185.6 MB / tp when sharded, 185.6 MB on TP=1)
+    dq_save_est = static_cast<size_t>(0.90 * (0.047e9 + 2.65e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::nvfp4_clean) {
+    // Recipe A3 (Residual-Safe NVFP4): L1..41 linear_gate + q_b_proj + shared_{gate,up} (~1.38 GB / tp)
+    dq_save_est = static_cast<size_t>(0.90 * (1.38e9 / tp));
   }
   if (!pack_fmts.has_any_iq) {
     // Exact Wave 1E INT4-Main formula using exact planned CardScratch bytes above 550 MiB baseline!
@@ -861,7 +870,8 @@ struct Model::Impl {
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
     std::vector<uint16_t> lm_head_ref_rows;
     bool can_share_dfly_lm = false;
-    if (dfly_gpu && tp == 1 && use_dense_i8 && (cfg.vocab % 16) == 0 && (cfg.hidden % 128) == 0) {
+    if (dfly_gpu && tp == 1 && use_dense_i8 && (cfg.vocab % 16) == 0 && (cfg.hidden % 128) == 0 &&
+        parse_hy41_dense_quant_mode() != Hy41DenseQuantMode::nvfp4_eng_lm) {
       lm_head_ref_rows = read_lm_head_ref_rows_bf16(ck, cfg.vocab, cfg.hidden, 64);
       if (!lm_head_ref_rows.empty()) {
         can_share_dfly_lm = Hy41Dfly21Drafter::probe_can_share_base_lm_head(

@@ -29,16 +29,18 @@ struct DenseBand {
   const void *w_lo = nullptr;
   const void *w_hi = nullptr;
   const bf16 *w_sc = nullptr;
+  float gscale = 1.0f;  // NVFP4-g16 per-tensor amax/2688 scale (1.0f for other formats)
 };
 
-// Runtime dense linear weight: Q8_G32 VNNI-2 (default), SOA-16 I4_G32 / Q6_G32, or tile-homogeneous row/K banded!
+// Runtime dense linear weight: Q8_G32 VNNI-2 (default), SOA-16 I4_G32 / Q6_G32, NVFP4-g16 VNNI-2, or tile-homogeneous row/K banded!
 struct LinearW {
   bf16 *bf16_w = nullptr;   // [N, K] when XEN_HY41_DENSE_I8=0
   int8_t *i8_w = nullptr;   // [N/16, K/32] * 512B int8 VNNI-2 when fmt == q8_g32
   bf16 *i8_sc = nullptr;    // [N/16, K/32] * 16 BF16 scales when fmt == q8_g32
-  uint32_t *w_lo = nullptr; // [N/16, K/32] * 64 u32 (256B) for i4_g32 / q6_g32
-  uint32_t *w_hi = nullptr; // [N/16, K/32] * 32 u32 (128B) for q6_g32
-  bf16 *w_sc = nullptr;     // [N/16, K/32] * 16 BF16 scales for i4_g32 / q6_g32
+  uint32_t *w_lo = nullptr; // [N/16, K/32] * 64 u32 (256B) for i4_g32 / q6_g32 / nvfp4_g16
+  uint32_t *w_hi = nullptr; // [N/16, K/32] * 32 u32 (128B) for q6_g32, or [N/16, K/16, 16] FP8 E4M3 scales for nvfp4_g16
+  bf16 *w_sc = nullptr;     // [N/16, K/32] * 16 BF16 scales for i4_g32 / q6_g32 (nullptr for nvfp4_g16)
+  float gscale = 1.0f;      // NVFP4-g16 per-tensor amax/2688 scale
   DenseFmt fmt = DenseFmt::bf16;
   int n_bands = 0;
   DenseBand bands[4];

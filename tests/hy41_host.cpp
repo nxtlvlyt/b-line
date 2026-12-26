@@ -440,6 +440,52 @@ void test_dense_quant_and_banding() {
     }
   }
 
+  // 1b) Bit-exact NVFP4-g16 E4M3fn encode/decode, Cascade 3 widen_e2m1 ALU formula, bf16(E2M1*E4M3) exactness & pack/dequant SNR!
+  {
+    for (uint32_t c = 0; c <= 0x7Eu; ++c) {
+      const float fv = dq_fp8_e4m3_to_f32(static_cast<uint8_t>(c));
+      const uint8_t re = dq_f32_to_fp8_e4m3_pos(fv);
+      CHECK(re == static_cast<uint8_t>(c), "FP8 E4M3fn positive code exact roundtrip");
+    }
+    CHECK(dq_fp8_e4m3_to_f32(0x7Fu) == 0.0f && dq_fp8_e4m3_to_f32(0xFFu) == 0.0f, "FP8 E4M3fn NaN -> 0");
+    CHECK(dq_f32_to_fp8_e4m3_pos(1000.0f) == 0x7Eu && dq_f32_to_fp8_e4m3_pos(-1.0f) == 0u, "FP8 E4M3fn clamp");
+
+    for (uint16_t n = 0; n < 16u; ++n) {
+      const uint16_t m = n & 7u;
+      uint16_t bits = static_cast<uint16_t>((m << 6) + 0x3F00u);
+      if (m == 0u) bits = 0u;
+      if (m == 1u) bits = 0x3F00u;
+      bits = static_cast<uint16_t>(bits | ((n & 8u) << 12));
+      const float got = dq_bf16_to_f32(bits);
+      const float ref = dq_e2m1_to_f32(static_cast<uint8_t>(n));
+      CHECK(got == ref, "Cascade 3 widen_e2m1_256 ALU bit-exact vs E2M1 LUT");
+    }
+
+    for (uint8_t c4 = 0; c4 < 16u; ++c4) {
+      const float v4 = dq_e2m1_to_f32(c4);
+      for (uint8_t c8 = 0; c8 <= 0x7Eu; ++c8) {
+        const float prod = v4 * dq_fp8_e4m3_to_f32(c8);
+        const float rt = dq_bf16_to_f32(dq_f32_to_bf16_rne(prod));
+        CHECK(rt == prod, "bf16(E2M1 * FP8_E4M3) bit-exact lossless theorem");
+      }
+    }
+
+    std::vector<uint8_t> nv_wg, nv_sg, nv_wo, nv_so;
+    float gsg = 0.0f, gso = 0.0f;
+    std::vector<float> dq_g, dq_o;
+    pack_dense_nvfp4_g16_vnni2(w_gauss.data(), N, K, nv_wg, nv_sg, gsg);
+    CHECK(nv_wg.size() == static_cast<size_t>((N / 16) * (K / 16) * 128), "NVFP4 VNNI-2 weight byte size");
+    CHECK(nv_sg.size() == static_cast<size_t>((N / 16) * (K / 16) * 16), "NVFP4 VNNI-2 scale byte size");
+    dequant_dense_nvfp4_g16_vnni2(nv_wg.data(), nv_sg.data(), gsg, N, K, dq_g);
+    pack_dense_nvfp4_g16_vnni2(w_out.data(), N, K, nv_wo, nv_so, gso);
+    dequant_dense_nvfp4_g16_vnni2(nv_wo.data(), nv_so.data(), gso, N, K, dq_o);
+    const double snr_g = calc_snr(w_gauss, dq_g);
+    const double snr_o = calc_snr(w_out, dq_o);
+    std::printf("  [diag] NVFP4_G16_gauss=%.2f dB | NVFP4_G16_100x_out=%.2f dB\n", snr_g, snr_o);
+    CHECK(snr_g > 19.5, "NVFP4_G16 VNNI-2 Gaussian SNR > 19.5 dB");
+    CHECK(snr_o > 19.5, "NVFP4_G16 VNNI-2 100x outlier SNR > 19.5 dB");
+  }
+
   // 2) TP=1, 2, 3, 4 exact tile-band & K-band divisibility oracle!
   Config cfg;
   for (int tp = 1; tp <= 4; ++tp) {
@@ -1014,7 +1060,31 @@ int main() {
   test_quant_and_ihc_ops();
   test_dense_quant_and_banding();
   if (g_fail == 0) {
-    std::printf("hy41-host: ALL CHECKS PASSED!\n");
+    // Verify XEN_HY41_DENSE_QUANT parser & labels for all NVFP4 modes
+  {
+    const auto check_mode = [](const char *val, xenithium::arch::hy41::Hy41DenseQuantMode exp, const char *exp_lbl) {
+      setenv("XEN_HY41_DENSE_QUANT", val, 1);
+      if (xenithium::arch::hy41::parse_hy41_dense_quant_mode() != exp) {
+        std::fprintf(stderr, "FAIL parse_hy41_dense_quant_mode(%s)\n", val);
+        std::exit(1);
+      }
+      if (std::string(xenithium::arch::hy41::hy41_dense_quant_mode_label(exp, true)) != exp_lbl) {
+        std::fprintf(stderr, "FAIL hy41_dense_quant_mode_label(%s)\n", val);
+        std::exit(1);
+      }
+    };
+    check_mode("nvfp4", xenithium::arch::hy41::Hy41DenseQuantMode::nvfp4, "NVFP4-A2+Q8");
+    check_mode("a2", xenithium::arch::hy41::Hy41DenseQuantMode::nvfp4, "NVFP4-A2+Q8");
+    check_mode("nvfp4_eng_lm", xenithium::arch::hy41::Hy41DenseQuantMode::nvfp4_eng_lm, "NVFP4-A2+EngLM+Q8");
+    check_mode("nvfp4_clean", xenithium::arch::hy41::Hy41DenseQuantMode::nvfp4_clean, "NVFP4-A3+Q8");
+    check_mode("a3", xenithium::arch::hy41::Hy41DenseQuantMode::nvfp4_clean, "NVFP4-A3+Q8");
+    unsetenv("XEN_HY41_DENSE_QUANT");
+    if (xenithium::arch::hy41::parse_hy41_dense_quant_mode() != xenithium::arch::hy41::Hy41DenseQuantMode::q8) {
+      std::fprintf(stderr, "FAIL default dense quant mode != q8\n");
+      std::exit(1);
+    }
+  }
+  std::printf("hy41-host: ALL CHECKS PASSED!\n");
     return 0;
   }
   std::fprintf(stderr, "hy41-host: %d FAILURES\n", g_fail);
