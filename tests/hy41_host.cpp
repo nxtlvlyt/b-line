@@ -18,7 +18,9 @@
 #include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/dense_quant.hpp"
 #include "xenithium/arch/hy41/host_ops.hpp"
+#include "xenithium/arch/hy41/pack_format.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 
 using namespace xenithium::arch::hy41;
@@ -728,11 +730,270 @@ void test_engram_pread_row_cache() {
   fs::remove_all(tmpdir, ec);
 }
 
+void test_carbon_audit_p1_fixes() {
+  // ---- P1-1: Fail-closed cold-expert policy on IQ / Hadamard packs ----
+  auto expect_throw = [](auto fn, const char *msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    CHECK(threw, msg);
+  };
+  auto expect_no_throw = [](auto fn, const char *msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (...) {
+      threw = true;
+    }
+    CHECK(!threw, msg);
+  };
+  expect_throw([]() { validate_hy41_cold_moe_policy(/*any_cold=*/true, /*use_cpu_moe=*/false, /*has_any_iq=*/true, 0); },
+               "P1-1: cold IQ experts with cpu_moe=0 must fail closed");
+  expect_throw([]() { validate_hy41_cold_moe_policy(/*any_cold=*/true, /*use_cpu_moe=*/false, /*has_any_iq=*/false, 128); },
+               "P1-1: cold Hadamard experts with cpu_moe=0 must fail closed");
+  expect_no_throw([]() { validate_hy41_cold_moe_policy(true, true, true, 128); },
+                  "P1-1: cold IQ+Hadamard with cpu_moe=1 allowed");
+  expect_no_throw([]() { validate_hy41_cold_moe_policy(false, false, true, 128); },
+                  "P1-1: pure-VRAM IQ+Hadamard with cpu_moe=0 allowed");
+  expect_no_throw([]() { validate_hy41_cold_moe_policy(true, false, false, 0); },
+                  "P1-1: cold pure-INT4 non-Hadamard with cpu_moe=0 allowed (legacy INT4 bounce)");
+
+  // ---- P1-2: Hy41Arch::validate() & budget() across Wave-1 INT4, Wave-2 pure IQ2_XXS, and mixed IQ+INT4 ----
+  namespace fs = std::filesystem;
+  const fs::path base_dir = fs::temp_directory_path() / ("hy41_p12_validate_" + std::to_string(::getpid()));
+  fs::create_directories(base_dir);
+
+  struct SynthTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    size_t elem_bytes;
+  };
+  auto write_synth_pack = [&](const fs::path &dir, const std::string &gu_mode, const std::string &dn_mode,
+                              bool corrupt_dn_bytes = false, bool omit_dn = false) {
+    fs::create_directories(dir);
+    // Minimal 2-layer Hy4.1 config (L0 dense, L1 MoE+Engram, 4 routed experts, 256 hidden/inter)
+    const std::string cfg_json = R"({
+      "model_type": "hy_v4_flash",
+      "architectures": ["HYV4FlashForConditionalGeneration"],
+      "text_config": {
+        "hidden_size": 256,
+        "num_hidden_layers": 2,
+        "vocab_size": 64,
+        "intermediate_size": 256,
+        "first_k_dense_replace": 1,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "routed_expert_hidden_size": 256,
+        "moe_intermediate_size": 256,
+        "num_attention_heads": 4,
+        "swa_num_attention_heads": 4,
+        "q_lora_rank": 1024,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 64,
+        "sliding_window": 512,
+        "hc_mult": 4,
+        "engram_layer_ids": [2]
+      }
+    })";
+    { std::ofstream cf(dir / "config.json"); cf << cfg_json; }
+
+    std::vector<SynthTensor> ts;
+    auto add1 = [&](const std::string &n) { ts.push_back({n, "BF16", {1}, 2}); };
+    add1("model.embed_tokens.weight");
+    add1("model.norm.weight");
+    add1("lm_head.weight");
+    add1("model.hc_head.hc_head_fn");
+    add1("model.hc_head.hc_head_base");
+    add1("model.hc_head.hc_head_scale");
+    for (int i = 0; i < 2; ++i) {
+      const std::string p = "model.layers." + std::to_string(i);
+      for (const char *suf : {
+               ".input_layernorm.weight", ".post_attention_layernorm.weight",
+               ".hc_attn_layer.hc_pre.hc_fn", ".hc_attn_layer.hc_pre.hc_base", ".hc_attn_layer.hc_pre.hc_scale",
+               ".hc_mlp_layer.hc_pre.hc_fn", ".hc_mlp_layer.hc_pre.hc_base", ".hc_mlp_layer.hc_pre.hc_scale",
+               ".self_attn.q_a_proj.weight", ".self_attn.q_a_layernorm.weight", ".self_attn.q_b_proj.weight",
+               ".self_attn.kv_a_proj_with_mqa.weight", ".self_attn.kv_a_layernorm.weight", ".self_attn.kv_b_proj.weight",
+               ".self_attn.linear_gate.weight", ".self_attn.o_proj.weight", ".self_attn.post_proj_norm.weight",
+               ".self_attn.learnable_sink_param"}) {
+        add1(p + suf);
+      }
+      if (i == 0) {
+        for (const char *suf : {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight", ".mlp.post_fc2_norm.weight"}) {
+          add1(p + suf);
+        }
+      } else {
+        for (const char *suf : {
+                 ".mlp.gate.weight", ".mlp.gate.e_score_correction_bias",
+                 ".mlp.routed_expert_down_proj.weight", ".mlp.routed_expert_up_proj.weight",
+                 ".mlp.combine_output_norm.weight",
+                 ".mlp.shared_experts.gate_proj.weight", ".mlp.shared_experts.up_proj.weight",
+                 ".mlp.shared_experts.down_proj.weight",
+                 ".engram_layer.value_proj.weight", ".engram_layer.value_proj.bias",
+                 ".engram_layer.key_projs.0.weight", ".engram_layer.key_projs.0.bias",
+                 ".engram_layer.norm_key.0.weight", ".engram_layer.norm_query.0.weight",
+                 ".engram_layer.lookup_per_head_norms.0.weight",
+                 ".engram_layer.unified_pre_gamma", ".engram_layer.unified_per_hc_scales.0"}) {
+          add1(p + suf);
+        }
+        auto add_proj = [&](const std::string &base, const std::string &mode, int out_dim, int cols, bool corrupt) {
+          if (mode == "int4") {
+            ts.push_back({base + "_packed", "U32", {4, out_dim, cols / 8}, 4});
+            ts.push_back({base + "_scale", "BF16", {4, out_dim, cols / 128}, 2});
+          } else {
+            const Hy41MatrixFmt f = (mode == "iq3_s") ? Hy41MatrixFmt::iq3s
+                                  : (mode == "iq2_s") ? Hy41MatrixFmt::iq2s
+                                                      : Hy41MatrixFmt::iq2xxs;
+            const int64_t row_b = static_cast<int64_t>(hy41_matrix_expert_bytes(out_dim, cols, f) / static_cast<size_t>(out_dim));
+            const int64_t actual_row_b = corrupt ? (row_b - 2) : row_b;
+            ts.push_back({base + "_" + mode, "U8", {4, out_dim, actual_row_b}, 1});
+          }
+        };
+        add_proj(p + ".mlp.experts.gate_up_proj", gu_mode, 512, 256, false);
+        if (!omit_dn) add_proj(p + ".mlp.experts.down_proj", dn_mode, 256, 256, corrupt_dn_bytes);
+      }
+    }
+
+    // Build minimal safetensors file
+    std::string hdr = "{";
+    uint64_t cur = 0;
+    for (size_t idx = 0; idx < ts.size(); ++idx) {
+      const auto &t = ts[idx];
+      uint64_t n = 1;
+      for (int64_t d : t.shape) n *= static_cast<uint64_t>(d);
+      const uint64_t b = n * t.elem_bytes;
+      if (idx > 0) hdr += ",";
+      hdr += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+      for (size_t j = 0; j < t.shape.size(); ++j) {
+        if (j > 0) hdr += ",";
+        hdr += std::to_string(t.shape[j]);
+      }
+      hdr += "],\"data_offsets\":[" + std::to_string(cur) + "," + std::to_string(cur + b) + "]}";
+      cur += b;
+    }
+    hdr += "}";
+    const uint64_t hlen = hdr.size();
+    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+    sf.write(reinterpret_cast<const char *>(&hlen), 8);
+    sf.write(hdr.data(), static_cast<std::streamsize>(hlen));
+    std::vector<char> zeros(static_cast<size_t>(cur), 0);
+    sf.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  };
+
+  const fs::path d_int4 = base_dir / "pack_int4";
+  const fs::path d_iq2xxs = base_dir / "pack_iq2xxs";
+  const fs::path d_mixed = base_dir / "pack_mixed";
+  const fs::path d_corrupt = base_dir / "pack_corrupt";
+  const fs::path d_missing = base_dir / "pack_missing";
+  write_synth_pack(d_int4, "int4", "int4");
+  write_synth_pack(d_iq2xxs, "iq2_xxs", "iq2_xxs");
+  write_synth_pack(d_mixed, "iq3_s", "int4");
+  write_synth_pack(d_corrupt, "iq2_xxs", "iq2_xxs", /*corrupt_dn_bytes=*/true);
+  write_synth_pack(d_missing, "iq2_xxs", "iq2_xxs", false, /*omit_dn=*/true);
+
+  auto open_arch_and_ck = [](const fs::path &d) {
+    auto mc = xenithium::model::ModelConfig::load(d.string());
+    auto arch = xenithium::model::open_arch(mc);
+    auto ck = xenithium::model::Checkpoint::open(d.string(), false);
+    return std::make_pair(std::move(arch), std::move(ck));
+  };
+  xenithium::model::DeployParams dp;
+  dp.cards = 1;
+  dp.kv_bytes = 1;
+
+  auto [a_i4, ck_i4] = open_arch_and_ck(d_int4);
+  auto [a_iq, ck_iq] = open_arch_and_ck(d_iq2xxs);
+  auto [a_mx, ck_mx] = open_arch_and_ck(d_mixed);
+  auto [a_bd, ck_bd] = open_arch_and_ck(d_corrupt);
+  auto [a_ms, ck_ms] = open_arch_and_ck(d_missing);
+
+  CHECK(a_i4->validate(ck_i4, nullptr).empty(), "P1-2: Wave-1 INT4 pack validates with 0 errors");
+  CHECK(a_iq->validate(ck_iq, nullptr).empty(), "P1-2: Wave-2 pure IQ2_XXS pack validates with 0 errors");
+  CHECK(a_mx->validate(ck_mx, nullptr).empty(), "P1-2: Wave-2 mixed (iq3_s + int4) pack validates with 0 errors");
+  CHECK(!a_bd->validate(ck_bd, nullptr).empty(), "P1-2: corrupted IQ2_XXS byte size caught by validate()");
+  CHECK(!a_ms->validate(ck_ms, nullptr).empty(), "P1-2: missing down_proj caught by validate()");
+
+  const auto ps_i4 = detect_hy41_pack_summary(ck_i4, 2, 1, 4, 256, 256);
+  const auto ps_iq = detect_hy41_pack_summary(ck_iq, 2, 1, 4, 256, 256);
+  const auto ps_mx = detect_hy41_pack_summary(ck_mx, 2, 1, 4, 256, 256);
+  CHECK(!ps_i4.has_any_iq && ps_i4.has_any_int4, "P1-2: INT4 summary flags");
+  CHECK(ps_iq.has_any_iq && !ps_iq.has_any_int4, "P1-2: pure IQ2_XXS summary flags (saves 4.69 MiB bounce)");
+  CHECK(ps_mx.has_any_iq && ps_mx.has_any_int4, "P1-2: mixed IQ+INT4 summary flags");
+
+  const auto b_i4 = a_i4->budget(ck_i4, dp);
+  const auto b_iq = a_iq->budget(ck_iq, dp);
+  const auto b_mx = a_mx->budget(ck_mx, dp);
+  CHECK(b_i4.expert_bytes == static_cast<int64_t>(ps_i4.routed_bytes_all_experts), "P1-2: INT4 budget exact");
+  CHECK(b_iq.expert_bytes == static_cast<int64_t>(ps_iq.routed_bytes_all_experts), "P1-2: IQ2_XXS budget exact");
+  CHECK(b_mx.expert_bytes == static_cast<int64_t>(ps_mx.routed_bytes_all_experts), "P1-2: mixed budget exact");
+  CHECK(b_iq.expert_bytes * 2 == b_i4.expert_bytes, "P1-2: IQ2_XXS (66B/256) == 0.5x INT4 (132B/256)");
+  CHECK(b_iq.expert_step_bytes == b_iq.expert_bytes / 2, "P1-2: IQ2_XXS step bytes = topk/E * expert_bytes");
+
+  // ---- P1-3: K=1024 fused q_a RMSNorm + Q8_G32 q_b_proj Split-K=8 math parity ----
+  {
+    constexpr int K = 1024;
+    constexpr int ntiles = 4;  // N = 64 output rows
+    constexpr int N = ntiles * 16;
+    constexpr int G = K / 32;  // 32 groups
+    std::mt19937 rng(0x1024BEEFu);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> id(-127, 127);
+    std::vector<float> qa_in(K), qa_w(K), qb_sc(static_cast<size_t>(ntiles) * G * 16u);
+    std::vector<int8_t> qb_w(static_cast<size_t>(ntiles) * G * 512u);
+    for (int i = 0; i < K; ++i) { qa_in[static_cast<size_t>(i)] = ud(rng); qa_w[static_cast<size_t>(i)] = 0.5f + 0.5f * ud(rng); }
+    for (auto &v : qb_w) v = static_cast<int8_t>(id(rng));
+    for (auto &v : qb_sc) v = 0.01f + 0.05f * std::fabs(ud(rng));
+
+    std::vector<float> got_norm(K, 0.0f), got_q(N, 0.0f);
+    hy41_qb_qa_m1_k1024_splitk8_ref(ntiles, qa_in.data(), qa_w.data(), qb_w.data(), qb_sc.data(),
+                                    1e-5f, got_norm.data(), got_q.data());
+
+    // Naive full-K FP64 oracle
+    double ss = 0.0;
+    for (int i = 0; i < K; ++i) ss += static_cast<double>(qa_in[static_cast<size_t>(i)]) * qa_in[static_cast<size_t>(i)];
+    const double inv = 1.0 / std::sqrt(ss / static_cast<double>(K) + 1e-5);
+    std::vector<double> ref_norm(K);
+    double max_norm_err = 0.0;
+    for (int i = 0; i < K; ++i) {
+      ref_norm[static_cast<size_t>(i)] = static_cast<double>(qa_in[static_cast<size_t>(i)]) * inv * qa_w[static_cast<size_t>(i)];
+      max_norm_err = std::max(max_norm_err, std::fabs(ref_norm[static_cast<size_t>(i)] - got_norm[static_cast<size_t>(i)]));
+    }
+    double max_q_err = 0.0;
+    for (int wg = 0; wg < ntiles; ++wg) {
+      for (int r = 0; r < 16; ++r) {
+        double acc = 0.0;
+        for (int g = 0; g < G; ++g) {
+          const size_t blk = static_cast<size_t>(wg) * G + static_cast<size_t>(g);
+          const int8_t *wb = qb_w.data() + blk * 512u + static_cast<size_t>(r) * 32u;
+          const double sc = qb_sc[blk * 16u + static_cast<size_t>(r)];
+          double dot = 0.0;
+          for (int c = 0; c < 32; ++c) dot += static_cast<double>(wb[c]) * ref_norm[static_cast<size_t>(g * 32 + c)];
+          acc += dot * sc;
+        }
+        max_q_err = std::max(max_q_err, std::fabs(acc - got_q[static_cast<size_t>(wg * 16 + r)]));
+      }
+    }
+    CHECK(max_norm_err < 1e-5 && max_q_err < 1e-3, "P1-3: K=1024 Split-K=8 (8x4 groups, pr<2) matches FP64 oracle");
+    std::printf("[PASS] Carbon Audit P1 fixes: P1-1 fail-closed OK, P1-2 INT4/IQ2_XXS/Mixed validate+budget OK, P1-3 K=1024 max_q_err=%.2e\n",
+                max_q_err);
+  }
+
+  std::error_code ec;
+  fs::remove_all(base_dir, ec);
+}
+
 int main() {
   test_config_and_sharding();
   test_engram_fp8_and_store();
   test_engram_nf4_g32();
   test_engram_pread_row_cache();
+  test_carbon_audit_p1_fixes();
   test_quant_and_ihc_ops();
   test_dense_quant_and_banding();
   if (g_fail == 0) {

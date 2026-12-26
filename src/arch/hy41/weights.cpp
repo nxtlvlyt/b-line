@@ -433,8 +433,9 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
   const int hot_e = std::clamp(hot_experts_per_layer, 0, e_local);
   const int cold_e = e_local - hot_e;
 
-  // Allocate reusable cold-expert bounce buffer if any expert lives in host RAM!
-  if (cold_e > 0) {
+  // Allocate reusable INT4 cold-expert bounce buffer only when cold INT4 experts actually exist
+  // (saves 4.69 MiB/card VRAM on pure-IQ hybrid 1x B70 / B580 loads).
+  if (cold_e > 0 && pack_fmts.has_any_int4) {
     const size_t gu_pk_elems = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
     const size_t gu_sc_elems = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
     const size_t dn_pk_elems = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);

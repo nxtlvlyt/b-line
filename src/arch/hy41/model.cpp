@@ -543,8 +543,6 @@ struct Model::Impl {
     std::vector<ExecGraph> stage2_all;   // [tp] L11..L41 + final head (all rows)
     std::vector<ExecGraph> single_last;  // [tp] P4-C: single 42L + final head (last row)
     std::vector<ExecGraph> single_all;   // [tp] P4-C: single 42L + final head (all rows)
-    uint64_t p2p_after_stage0 = 0;
-    uint64_t p2p_after_stage1 = 0;
   };
 
   // Per-layer persistent graphs for hybrid TP=1/2 tiers (graphs 95% of every layer around CPU cold MoE!)
@@ -994,6 +992,7 @@ struct Model::Impl {
     for (int r = 0; r < tp; ++r) {
       if (cw[static_cast<size_t>(r)].host_cold_expert_bytes > 0) any_cold = true;
     }
+    validate_hy41_cold_moe_policy(any_cold, use_cpu_moe, pack_fmts.has_any_iq, cfg.hadamard_block);
     if (any_cold && use_cpu_moe) {
       cpu_moe = std::make_unique<Hy41CpuMoePool>(0);
     }
@@ -2109,6 +2108,9 @@ struct Model::Impl {
       s.pf_hot_interleave_next = 0;
       s.pf_hot_interleave_slice = 0;
       if (layer_has_iq) {
+        if (!cpu_moe && !use_pf_pcie_stream && lw.hot_experts < lw.e_local) {
+          throw std::runtime_error("hy41: IQ cold experts require cpu_moe or pf_pcie_stream");
+        }
         const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
         const bool layer_has_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
                                     lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
@@ -2675,6 +2677,9 @@ struct Model::Impl {
           const int ce = lw.host_all_experts ? loc_e : (slot - lw.hot_experts);
           q.memcpy(s.e_tok_pos, toks, static_cast<size_t>(nt) * 4);
           q.memcpy(s.e_tok_w, wts, static_cast<size_t>(nt) * 4);
+          if (!wcard.bounce_gu_packed || !wcard.bounce_gu_scale || !wcard.bounce_dn_packed || !wcard.bounce_dn_scale) {
+            throw std::runtime_error("hy41: INT4 cold-expert bounce buffer unallocated");
+          }
           q.memcpy(wcard.bounce_gu_packed, lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e, gu_pk_e * 4);
           q.memcpy(wcard.bounce_gu_scale, lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e, gu_sc_e * 2);
           q.memcpy(wcard.bounce_dn_packed, lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e, dn_pk_e * 4);
@@ -3846,7 +3851,7 @@ struct Model::Impl {
         if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qkvg_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
         // Fused M=1 q_a RMSNorm + q_b_proj Q8_G32 + kv_a store (+ DSA idx_update_groups): -54 launches/tok!
-        const bool can_fuse_qb_kv = use_fuse_qb_kv_idx && (tr == 1) && (cfg.q_lora_rank == 1536) &&
+        const bool can_fuse_qb_kv = use_fuse_qb_kv_idx && (tr == 1) && (cfg.q_lora_rank == 1024) &&
                                     (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
                                     lw.q_b_proj.vnni && (lw.q_b_proj.i8_w != nullptr) && ((qb_n & 15) == 0) &&
                                     (qa_ptr != s.q_a);
@@ -4294,12 +4299,11 @@ struct Model::Impl {
       }
     };
 
-    // Preserve exact P2P 3-parity phase so recording multiple gkeys can NEVER drift p2p_seq!
-    const uint64_t saved_p2p_seq = p2p_seq;
+    // All graph-recorded P2P ARs use explicit collision-free fixed_parity (L0 attn=2, L0 dense=1,
+    // L1..41 attn=0, L1..41 moe=1), so p2p_seq is never mutated during graph capture.
     try {
       if (single_mode) {
         if (sg.empty()) {
-          p2p_seq = 0;
           sg = rec_stage([&]() {
             enqueue_full_layer_range(0, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx,
                                      /*use_dec_eng_slab=*/true);
@@ -4308,24 +4312,18 @@ struct Model::Impl {
         }
       } else {
         if (entry.stage0.empty()) {
-          p2p_seq = 0;
           entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
-          entry.p2p_after_stage0 = p2p_seq;
         }
         if (entry.stage1.empty()) {
-          p2p_seq = entry.p2p_after_stage0;
           entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree, reuse_idx, /*use_dec_eng_slab=*/true); });
-          entry.p2p_after_stage1 = p2p_seq;
         }
         if (s2.empty()) {
-          p2p_seq = entry.p2p_after_stage1;
           s2 = rec_stage([&]() {
             enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx, /*use_dec_eng_slab=*/true);
             enqueue_final_head(rows, compute_logits_all);
           });
         }
       }
-      p2p_seq = saved_p2p_seq;
       if (!graphs_logged) {
         graphs_logged = true;
         std::fprintf(stderr,
@@ -4335,7 +4333,6 @@ struct Model::Impl {
       }
       return &entry;
     } catch (const std::exception &ex) {
-      p2p_seq = saved_p2p_seq;
       entry.stage0.clear();
       entry.stage1.clear();
       entry.stage2_last.clear();
@@ -5658,6 +5655,7 @@ void Model::snap_restore(int slot, int id) {
   if (slot < 0 || slot >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return;
   const auto &sn = m_->snaps[static_cast<size_t>(id)];
   if (!sn.used) return;
+  m_->slot_tree_parents[static_cast<size_t>(slot)].clear();
   m_->slot_pos[static_cast<size_t>(slot)] = sn.pos;
   m_->slot_prev1[static_cast<size_t>(slot)] = sn.prev1;
   m_->slot_prev2[static_cast<size_t>(slot)] = sn.prev2;
@@ -6118,6 +6116,7 @@ bool Model::snap_restore_disk(int slot, uint64_t key) {
   p += n_hn * sizeof(uint16_t);
   const uint16_t *dr_ptr = reinterpret_cast<const uint16_t *>(p);
 
+  m_->slot_tree_parents[static_cast<size_t>(slot)].clear();
   m_->slot_pos[static_cast<size_t>(slot)] = pos;
   m_->slot_prev1[static_cast<size_t>(slot)] = prev1;
   m_->slot_prev2[static_cast<size_t>(slot)] = prev2;
@@ -6140,14 +6139,26 @@ bool Model::snap_restore_disk(int slot, uint64_t key) {
     }
   }
   for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
-  if (m_->dfly21 && !m_->dfly21->stats().cpu_mode) {
-    if (n_hn == static_cast<size_t>(m_->cfg.hidden)) {
-      m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * n_hn,
-                        hn_ptr, n_hn * sizeof(uint16_t)).wait();
-    }
-    if (n_dr > 0) {
-      std::vector<uint16_t> dr_vec(dr_ptr, dr_ptr + n_dr);
-      m_->dfly21->restore_kv_ring_slot(slot, dr_vec);
+  if (m_->dfly21) {
+    if (!m_->dfly21->stats().cpu_mode) {
+      if (n_hn == static_cast<size_t>(m_->cfg.hidden)) {
+        m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * n_hn,
+                          hn_ptr, n_hn * sizeof(uint16_t)).wait();
+      }
+      if (n_dr > 0) {
+        std::vector<uint16_t> dr_vec(dr_ptr, dr_ptr + n_dr);
+        m_->dfly21->restore_kv_ring_slot(slot, dr_vec);
+      }
+    } else {
+      // CPU-mode DFly2.1 KV is not serialized in disk snapshots; clear slot state so stale KV
+      // from a prior unrelated request can never be drafted against after restore.
+      if (static_cast<size_t>(slot) < m_->slot_dfly_kv.size()) {
+        for (auto &v : m_->slot_dfly_kv[static_cast<size_t>(slot)]) v.clear();
+      }
+      if (static_cast<size_t>(slot) < m_->slot_h_final.size()) {
+        std::fill(m_->slot_h_final[static_cast<size_t>(slot)].begin(),
+                  m_->slot_h_final[static_cast<size_t>(slot)].end(), 0.0f);
+      }
     }
   }
   return true;

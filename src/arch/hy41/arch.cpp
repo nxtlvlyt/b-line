@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/arch/hy41/pack_format.hpp"
 
 namespace xenithium::arch::hy41 {
 
@@ -106,10 +107,42 @@ class Hy41Arch final : public model::Arch {
         req(p + ".mlp.shared_experts.gate_proj.weight");
         req(p + ".mlp.shared_experts.up_proj.weight");
         req(p + ".mlp.shared_experts.down_proj.weight");
-        req(p + ".mlp.experts.gate_up_proj_packed");
-        req(p + ".mlp.experts.gate_up_proj_scale");
-        req(p + ".mlp.experts.down_proj_packed");
-        req(p + ".mlp.experts.down_proj_scale");
+        auto check_expert_proj = [&](const std::string &base, int out_dim, int cols) {
+          Hy41MatrixFmt fmt = Hy41MatrixFmt::int4;
+          if (!try_detect_hy41_matrix_fmt(ck, base, fmt)) {
+            errs.push_back("hy41: missing expert tensor " + base +
+                           " (expected _packed+_scale or _iq3_s/_iq2_s/_iq2_xxs/_iq1_m/_iq1_s)");
+            return;
+          }
+          const uint64_t n_exp = static_cast<uint64_t>(c_.n_routed_experts);
+          if (fmt == Hy41MatrixFmt::int4) {
+            const auto *pk = ck.find(base + "_packed");
+            const auto *sc = ck.find(base + "_scale");
+            const int grp = (c_.moe_int4_group > 0) ? c_.moe_int4_group : 128;
+            if ((cols % 8) != 0 || (cols % grp) != 0) {
+              errs.push_back("hy41: invalid INT4 dims for " + base);
+              return;
+            }
+            const uint64_t exp_pk_b = n_exp * static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(cols / 8) * 4u;
+            const uint64_t exp_sc_b =
+                n_exp * static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(cols / grp) * 2u;
+            if (!pk || pk->shape.empty() || pk->shape[0] != c_.n_routed_experts || pk->bytes != exp_pk_b) {
+              errs.push_back("hy41: shape/byte mismatch on " + base + "_packed");
+            }
+            if (!sc || sc->shape.empty() || sc->shape[0] != c_.n_routed_experts || sc->bytes != exp_sc_b) {
+              errs.push_back("hy41: shape/byte mismatch on " + base + "_scale");
+            }
+          } else {
+            const std::string tname = base + "_" + hy41_matrix_fmt_name(fmt);
+            const auto *ti = ck.find(tname);
+            const uint64_t exp_b = n_exp * static_cast<uint64_t>(hy41_matrix_expert_bytes(out_dim, cols, fmt));
+            if (!ti || ti->shape.empty() || ti->shape[0] != c_.n_routed_experts || ti->bytes != exp_b) {
+              errs.push_back("hy41: shape/byte mismatch on " + tname);
+            }
+          }
+        };
+        check_expert_proj(p + ".mlp.experts.gate_up_proj", 2 * c_.moe_intermediate, c_.moe_hidden);
+        check_expert_proj(p + ".mlp.experts.down_proj", c_.moe_hidden, c_.moe_intermediate);
       } else {
         req(p + ".mlp.gate_proj.weight");
         req(p + ".mlp.up_proj.weight");
@@ -135,7 +168,7 @@ class Hy41Arch final : public model::Arch {
     return {};
   }
 
-  model::Budget budget(const model::Checkpoint &, const model::DeployParams &p) const override {
+  model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     model::Budget b;
     // Matrix-absorbed MLA KV: only 576 elements/tok on 12 global DSA layers!
     const int64_t kv_dim = static_cast<int64_t>(c_.kv_lora_rank + c_.qk_rope_head_dim);
@@ -143,13 +176,38 @@ class Hy41Arch final : public model::Arch {
                                 ? (kv_dim / 2 + (kv_dim / 32) * 2)  // int4 g32: 324 B/tok/layer
                                 : (p.kv_bytes == 2 ? kv_dim * 2 : kv_dim + 4);
     b.kv_bytes_per_token = static_cast<int64_t>(c_.n_dsa_layers()) * dsa_bpt;
-    const int64_t e_bytes = static_cast<int64_t>(3) * c_.moe_intermediate *
-                            (c_.moe_hidden / 2 + (c_.moe_hidden / c_.moe_int4_group) * 2);
-    const int64_t n_moe = c_.layers - c_.first_k_dense_replace;
-    b.expert_bytes = n_moe * c_.n_routed_experts * e_bytes;
     b.experts_per_card = c_.expert_range(0, std::max(1, p.cards)).count;
     b.unique_experts = c_.n_routed_experts;
-    b.expert_step_bytes = n_moe * c_.topk * e_bytes;
+
+    bool used_pack = false;
+    if (ck.size() > 0) {
+      try {
+        const auto pack = detect_hy41_pack_summary(
+            ck, c_.layers, c_.first_k_dense_replace, c_.n_routed_experts, c_.moe_hidden, c_.moe_intermediate,
+            c_.moe_int4_group);
+        b.expert_bytes = static_cast<int64_t>(pack.routed_bytes_all_experts);
+        if (c_.n_routed_experts > 0) {
+          const uint64_t total = static_cast<uint64_t>(pack.routed_bytes_all_experts);
+          const uint64_t n_exp = static_cast<uint64_t>(c_.n_routed_experts);
+          const uint64_t topk = static_cast<uint64_t>(std::max(0, c_.topk));
+          const uint64_t q = total / n_exp;
+          const uint64_t rem = total % n_exp;
+          b.expert_step_bytes = static_cast<int64_t>(q * topk + (rem * topk) / n_exp);
+        } else {
+          b.expert_step_bytes = 0;
+        }
+        used_pack = true;
+      } catch (...) {
+        // Incomplete/synthetic checkpoint: fall back to Wave-1 INT4 byte formula below.
+      }
+    }
+    if (!used_pack) {
+      const int64_t e_bytes = static_cast<int64_t>(3) * c_.moe_intermediate *
+                              (c_.moe_hidden / 2 + (c_.moe_hidden / c_.moe_int4_group) * 2);
+      const int64_t n_moe = c_.layers - c_.first_k_dense_replace;
+      b.expert_bytes = n_moe * c_.n_routed_experts * e_bytes;
+      b.expert_step_bytes = n_moe * c_.topk * e_bytes;
+    }
     return b;
   }
 

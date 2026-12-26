@@ -42,17 +42,6 @@ struct ScopedFd {
   ScopedFd &operator=(const ScopedFd &) = delete;
 };
 
-Hy41MatrixFmt detect_one_matrix(const model::Checkpoint &ck, const std::string &base_name) {
-  if (ck.find(base_name + "_iq3_s")) return Hy41MatrixFmt::iq3s;
-  if (ck.find(base_name + "_iq2_s")) return Hy41MatrixFmt::iq2s;
-  if (ck.find(base_name + "_iq2_xxs")) return Hy41MatrixFmt::iq2xxs;
-  if (ck.find(base_name + "_iq1_m")) return Hy41MatrixFmt::iq1m;
-  if (ck.find(base_name + "_iq1_s")) return Hy41MatrixFmt::iq1s;
-  if (ck.find(base_name + "_packed") && ck.find(base_name + "_scale")) return Hy41MatrixFmt::int4;
-  throw std::runtime_error("hy41_iq_loader: missing expert tensor for " + base_name +
-                           " (expected _packed+_scale or _iq3_s/_iq2_s/_iq2_xxs/_iq1_m/_iq1_s)");
-}
-
 std::string iq_tensor_name(const std::string &base_name, Hy41MatrixFmt fmt) {
   return base_name + "_" + hy41_matrix_fmt_name(fmt);
 }
@@ -82,42 +71,7 @@ void read_expert_slices(const model::Checkpoint &ck, const std::string &tensor_n
 
 }  // namespace
 
-size_t hy41_matrix_expert_bytes(int out_dim, int cols, Hy41MatrixFmt fmt) {
-  if (out_dim <= 0 || cols <= 0) return 0;
-  if (fmt == Hy41MatrixFmt::int4) {
-    return static_cast<size_t>(out_dim) *
-           (static_cast<size_t>(cols / 8) * 4u + static_cast<size_t>(cols / 128) * 2u);
-  }
-  return static_cast<size_t>(out_dim) * static_cast<size_t>(cols / 256) * hy41_iq_block_bytes(hy41_to_iq_fmt(fmt));
-}
-
-Hy41LayerFormat detect_hy41_layer_formats(const model::Checkpoint &ck, int lid) {
-  const std::string pfx = "model.layers." + std::to_string(lid) + ".mlp.experts.";
-  Hy41LayerFormat lf;
-  lf.layer_id = lid;
-  lf.gu_fmt = detect_one_matrix(ck, pfx + "gate_up_proj");
-  lf.dn_fmt = detect_one_matrix(ck, pfx + "down_proj");
-  return lf;
-}
-
-Hy41PackSummary detect_hy41_pack_summary(const model::Checkpoint &ck, int n_layers, int first_k_dense,
-                                         int n_experts, int moe_hidden, int moe_inter) {
-  Hy41PackSummary sum;
-  sum.n_moe_layers = std::max(0, n_layers - first_k_dense);
-  sum.layers.reserve(static_cast<size_t>(sum.n_moe_layers));
-  for (int lid = first_k_dense; lid < n_layers; ++lid) {
-    const Hy41LayerFormat lf = detect_hy41_layer_formats(ck, lid);
-    sum.layers.push_back(lf);
-    if (lf.has_iq()) sum.has_any_iq = true;
-    sum.gu_counts[static_cast<size_t>(lf.gu_fmt)] += 1;
-    sum.dn_counts[static_cast<size_t>(lf.dn_fmt)] += 1;
-    sum.routed_bytes_all_experts +=
-        static_cast<size_t>(n_experts) *
-        (hy41_matrix_expert_bytes(2 * moe_inter, moe_hidden, lf.gu_fmt) +
-         hy41_matrix_expert_bytes(moe_hidden, moe_inter, lf.dn_fmt));
-  }
-  return sum;
-}
+// hy41_matrix_expert_bytes, detect_hy41_layer_formats, detect_hy41_pack_summary live inline in pack_format.hpp.
 
 Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, int lid,
                                                   const std::vector<int32_t> &slot_to_global,

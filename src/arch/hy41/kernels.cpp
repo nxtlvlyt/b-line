@@ -3548,13 +3548,13 @@ static void launch_hy41_qb_qa_kv_idx_m1(sycl::queue &q, const Hy41QbQaKvIdxArgs 
           const int part = static_cast<int>(it.get_local_id(0));  // 0..7
 
           if (wg < a.ntiles) {
-            // 1) 1-Pass register-resident q_a RMSNorm (K=1536 -> 48 groups / 8 threads = 6 groups = 192 elems/thread = 6 GRFs!)
-            const int g_begin = part * 6;
+            // 1) 1-Pass register-resident q_a RMSNorm (K=1024 -> 32 groups / 8 threads = 4 groups = 128 elems/thread = 4 GRFs!)
+            const int g_begin = part * 4;
             const size_t x_off = static_cast<size_t>(g_begin) * 32u;
-            esimd::simd<bf16, 32> qb[6];
+            esimd::simd<bf16, 32> qb[4];
             esimd::simd<float, 32> ss_v(0.0f);
 #pragma unroll
-            for (int k = 0; k < 6; ++k) {
+            for (int k = 0; k < 4; ++k) {
               qb[k] = esimd::block_load<bf16, 32>(a.qa_in + x_off + static_cast<size_t>(k) * 32u);
               const esimd::simd<float, 32> vf = qb[k];
               ss_v += vf * vf;
@@ -3563,10 +3563,10 @@ static void launch_hy41_qb_qa_kv_idx_m1(sycl::queue &q, const Hy41QbQaKvIdxArgs 
                                          esimd::simd<float, 1>(esimd_hsum32_top(ss_v)));
             esimd::barrier();
             const float tot_ss = esimd_hsum8_top(esimd::slm_block_load<float, 8>(0u));
-            const float inv = 1.0f / esimd::sqrt(esimd::simd<float, 1>(tot_ss / 1536.0f + a.rms_eps))[0];
+            const float inv = 1.0f / esimd::sqrt(esimd::simd<float, 1>(tot_ss / 1024.0f + a.rms_eps))[0];
 
 #pragma unroll
-            for (int k = 0; k < 6; ++k) {
+            for (int k = 0; k < 4; ++k) {
               esimd::simd<float, 32> vf = esimd::simd<float, 32>(qb[k]) * inv;
               if (a.qa_norm_w) {
                 vf *= esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.qa_norm_w + x_off + static_cast<size_t>(k) * 32u));
@@ -3577,13 +3577,13 @@ static void launch_hy41_qb_qa_kv_idx_m1(sycl::queue &q, const Hy41QbQaKvIdxArgs 
               }
             }
 
-            // 2) Direct Q8_G32 FMA q_b_proj consuming register-resident qb[0..5] (3 pairs of 2x-unrolled .st.uc loads!)
-            const size_t blk0 = static_cast<size_t>(wg) * 48u + static_cast<size_t>(g_begin);
+            // 2) Direct Q8_G32 FMA q_b_proj consuming register-resident qb[0..3] (2 pairs of 2x-unrolled .st.uc loads!)
+            const size_t blk0 = static_cast<size_t>(wg) * 32u + static_cast<size_t>(g_begin);
             const int8_t *wp = a.qb_w + blk0 * 512u;
             const bf16 *scp = a.qb_sc + blk0 * 16u;
             esimd::simd<float, 16> acc(0.0f);
 #pragma unroll
-            for (int pr = 0; pr < 3; ++pr) {
+            for (int pr = 0; pr < 2; ++pr) {
               esimd::simd<int8_t, 256> q0a, q1a, q0b, q1b;
               q8_m1_load_blk2<CacheMode>(wp, q0a, q1a);
               q8_m1_load_blk2<CacheMode>(wp + 512u, q0b, q1b);
@@ -11522,27 +11522,7 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
             esimd::block_store<uint32_t, 2>(sp2, esimd::simd<uint32_t, 2>(kP2pEmptyWord), kP2pUc8);
           };
 
-          if (a.tp == 4 && false) {  // 1-hop direct all-to-all (PR #100): 1 quant + 1 PCIe RTT + canonical p=0..3!
-            esimd::simd<uint32_t, 32> md, gd;
-            esimd::simd<uint32_t, 2> ms, gs;
-            quant128_i8_g32(a0, a1, a2, a3, md, ms);
-            uint32_t *dst0 = p2p_mb_of_ni(a, a.rank ^ 1) + a.par_off;
-            esimd::block_store<uint32_t, 32>(dst0 + d_off, md, kP2pUc);
-            esimd::block_store<uint32_t, 2>(dst0 + s_off, ms, kP2pUc8);
-            recv_slot(my_base, gd, gs);
-            a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
-            dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
-            dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
-
-            quant128_i8_g32(a0, a1, a2, a3, md, ms);
-            uint32_t *dst1 = p2p_mb_of_ni(a, a.rank ^ 2) + a.par_off + a.slot_words;
-            esimd::block_store<uint32_t, 32>(dst1 + d_off, md, kP2pUc);
-            esimd::block_store<uint32_t, 2>(dst1 + s_off, ms, kP2pUc8);
-            recv_slot(my_base + a.slot_words, gd, gs);
-            a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
-            dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
-            dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
-          } else {
+          {
             esimd::simd<uint32_t, 32> md, gd;
             esimd::simd<uint32_t, 2> ms, gs;
             quant128_i8_g32(a0, a1, a2, a3, md, ms);
@@ -12206,7 +12186,7 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
 
   static const bool use_ar_48t = env_flag_on("XEN_HY41_AR_48T", true);
   if (rows == 1 && use_ar_48t) {
-    if (hy41_use_st_uc()) launch_48t(std::true_type{});
+    if (hy41_use_st_uc() && !hy41_q_is_igpu(q)) launch_48t(std::true_type{});
     else launch_48t(std::false_type{});
   } else {
     if (cm == 3) launch_24t(std::integral_constant<int, 3>{});
