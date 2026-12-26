@@ -277,7 +277,13 @@ void k_idx_score_and_select(
     const bf16 *q_idx, const float *head_w, const bf16 *group_keys_cache,
     const int32_t *slot_ids, const int32_t *positions,
     float *scores_tile_scratch, int32_t *out_indices_2048,
-    int q_tile = 8);
+    int q_tile = 8, int32_t *out_groups_512 = nullptr);
+
+// v1.5.8 P4-E: Expand compact 512-group IDs (after TP BCS AllGather) -> 2048 token indices bit-identically!
+void k_idx_expand_groups_to_2048(
+    sycl::queue &q, int rows, int max_ctx,
+    const int32_t *in_groups_512, const int32_t *positions,
+    int32_t *out_indices_2048);
 
 // 11d) Opt-in verify-block sparse index reuse (--drafter-sparse-reuse 1):
 //      Broadcasts anchor row-0 sorted historical top-K indices to rows 0..rows-1, unioning each

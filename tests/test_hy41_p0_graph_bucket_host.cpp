@@ -130,6 +130,41 @@ int main() {
     CHECK(!s_draft_noreuse[3].reuse_idx && !s_draft_noreuse[5].reuse_idx);
   }
 
+  // 6) P4-C single-graph policy & P4-E row-sharding partition exactness (TP=2 & TP=4, prime & power-of-2 tr!)
+  {
+    CHECK(hy41_use_single_full_graph(-1, 1, true, true, true, false, true));   // auto + mlocked + rows=1 -> single graph
+    CHECK(!hy41_use_single_full_graph(-1, 8, true, true, true, false, true));  // auto + mlocked + rows=8 -> 3-stage async+slab
+    CHECK(!hy41_use_single_full_graph(-1, 1, true, false, true, false, true)); // auto + non-mlocked mmap -> 3-stage async
+    CHECK(hy41_use_single_full_graph(1, 8, true, false, true, false, true));   // force ON + mmap -> single graph
+    CHECK(!hy41_use_single_full_graph(0, 1, true, true, true, false, true));   // force OFF
+    CHECK(!hy41_use_single_full_graph(1, 1, false, true, true, false, true));  // pread -> 3-stage fallback
+    CHECK(!hy41_use_single_full_graph(1, 1, true, true, true, true, true));    // hybrid cold experts -> hybrid graphs
+    CHECK(!hy41_use_single_full_graph(1, 17, true, true, true, false, true));  // rows>16 -> never single graph
+
+    for (int tp : {2, 4}) {
+      for (int tr : {1, 2, 3, 4, 17, 33, 255, 1021, 1024, 4096}) {
+        int covered = 0;
+        int prev_end = 0;
+        for (int r = 0; r < tp; ++r) {
+          const auto sh = hy41_idx_row_shard(tr, r, tp);
+          CHECK(sh.begin == prev_end);
+          CHECK(sh.end >= sh.begin);
+          covered += sh.count();
+          prev_end = sh.end;
+        }
+        CHECK(covered == tr && prev_end == tr);
+        if (tp == 4) {
+          const auto h0 = hy41_idx_pair_half(tr, 0, 4);
+          const auto h1 = hy41_idx_pair_half(tr, 1, 4);
+          const auto h2 = hy41_idx_pair_half(tr, 2, 4);
+          const auto h3 = hy41_idx_pair_half(tr, 3, 4);
+          CHECK(h0.begin == 0 && h0.begin == h1.begin && h0.end == h1.end);
+          CHECK(h2.begin == h0.end && h2.begin == h3.begin && h2.end == h3.end && h2.end == tr);
+        }
+      }
+    }
+  }
+
   std::printf("PASS: test_hy41_p0_graph_bucket_host (all bucketing, mask isolation, boundary & prewarm checks)\n");
   return 0;
 }

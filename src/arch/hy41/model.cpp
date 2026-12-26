@@ -328,15 +328,20 @@ struct CardScratch {
 
   // Engram scratch (all 4 slots pre-uploaded before L0 -> 0 host stalls mid-graph!)
   bf16 *eng_embs_all[4] = {nullptr, nullptr, nullptr, nullptr};  // each [max_rows, 16 * 96]
+  bf16 *eng_embs_dec_slab = nullptr;  // P4-C: contiguous [4, 16, 1536] (192 KiB) for 1-memcpy single-graph H2D!
   bf16 *eng_flat = nullptr;         // [max_rows, 1536]
   bf16 *eng_kv_out = nullptr;       // [max_rows, 5, H] (fused 4 keys + 1 val!)
   uint8_t *eng_mask = nullptr;      // [max_rows]
+  // P4-C: Coalesced 192 B tree-metadata device block ([16 rope_pos | 16 idx_hist | 16 tree_mask] -> 1 pinned H2D!)
+  uint8_t *tree_meta_dev = nullptr;
   // Double-buffered pinned H2D staging on rank 0 (eliminates pageable bounce & 4x pre-graph wait()!)
   uint16_t *streams_host[2] = {nullptr, nullptr};
   int32_t *slots_host[2] = {nullptr, nullptr};
   int32_t *pos_host[2] = {nullptr, nullptr};
   uint8_t *mask_host[2] = {nullptr, nullptr};
+  uint8_t *tree_meta_host[2] = {nullptr, nullptr};  // P4-C: 192 B pinned tree metadata!
   uint16_t *eng_host_pinned[2][4] = {};
+  uint16_t *eng_host_dec_slab[2] = {nullptr, nullptr};  // P4-C: contiguous [4, 16, 1536] pinned!
 
   // Rank 0 logits, picks, h_norm & DFly2.1 5-layer latent staging
   float *logits_f32 = nullptr;       // [max_rows, lm_head_vpc]
@@ -364,6 +369,7 @@ struct CardScratch {
   bf16 *bcs_recv[2] = {nullptr, nullptr};  // [kMaxP2pRows * H] peer receive staging for BCS DMA
   uint32_t *bcs_i8_send = nullptr;         // [p2p_max_rows * 24 * 34] peer-resident packed INT8-g32 send staging
   uint32_t *bcs_i8_recv = nullptr;         // [p2p_max_rows * 24 * 34] peer-resident packed INT8-g32 recv staging
+  size_t bcs_i8_bytes = 0;                 // Allocated byte size of bcs_i8_send/recv
   ze_command_list_handle_t bcs_list = nullptr;
   ze_event_pool_handle_t bcs_epool = nullptr;
   ze_event_handle_t bcs_ev[2] = {nullptr, nullptr};
@@ -535,6 +541,8 @@ struct Model::Impl {
     std::vector<ExecGraph> stage1;       // [tp] L1..L10 (uses L1 Engram)
     std::vector<ExecGraph> stage2_last;  // [tp] L11..L41 + final head (last row)
     std::vector<ExecGraph> stage2_all;   // [tp] L11..L41 + final head (all rows)
+    std::vector<ExecGraph> single_last;  // [tp] P4-C: single 42L + final head (last row)
+    std::vector<ExecGraph> single_all;   // [tp] P4-C: single 42L + final head (all rows)
     uint64_t p2p_after_stage0 = 0;
     uint64_t p2p_after_stage1 = 0;
   };
@@ -570,6 +578,9 @@ struct Model::Impl {
   bool use_dense_i8 = true;
   bool use_gpu_route = true;
   bool use_route_moe_v2 = true;
+  int single_graph_pref = -1;  // -1=auto (ON if Engram RAM-mlocked, 3-stage async otherwise), 0=off, 1=force on
+  bool use_pf_idx_shard = true;
+  bool pf_idx_shard_tp2_force = false;
   bool use_graphs = false;
   bool any_cold = false;
   bool graphs_logged = false;
@@ -771,6 +782,11 @@ struct Model::Impl {
     use_dense_i8 = env_flag_on("XEN_HY41_DENSE_I8", true);
     use_gpu_route = env_flag_on("XEN_HY41_GPU_ROUTE", true);
     use_route_moe_v2 = env_flag_on("XEN_HY41_ROUTE_MOE_V2", true);
+    if (const char *sg_env = std::getenv("XEN_HY41_SINGLE_GRAPH")) {
+      if (sg_env[0] != '\0') single_graph_pref = env_flag_on("XEN_HY41_SINGLE_GRAPH", false) ? 1 : 0;
+    }
+    use_pf_idx_shard = env_flag_on("XEN_HY41_PF_IDX_SHARD", true);
+    pf_idx_shard_tp2_force = env_flag_on("XEN_HY41_PF_IDX_SHARD_TP2", false);
 
     // Load optional Hy41HotRanker (hy41.xrc) for optimal VRAM hot-expert placement on 1x/2x/3x!
     bool has_hot_ranker = false;
@@ -1062,6 +1078,7 @@ struct Model::Impl {
           s.bcs_i8_send = static_cast<uint32_t *>(fab->alloc_mailbox(static_cast<size_t>(r), i8_bytes));
           s.bcs_i8_recv = static_cast<uint32_t *>(fab->alloc_mailbox(static_cast<size_t>(r), i8_bytes));
           if (!s.bcs_i8_send || !s.bcs_i8_recv) bcs_init_ok = false;
+          else s.bcs_i8_bytes = i8_bytes;
         }
       }
       if (!bcs_init_ok) {
@@ -1076,6 +1093,7 @@ struct Model::Impl {
           if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
           if (s.bcs_i8_send) { fab->release(s.bcs_i8_send); s.bcs_i8_send = nullptr; }
           if (s.bcs_i8_recv) { fab->release(s.bcs_i8_recv); s.bcs_i8_recv = nullptr; }
+          s.bcs_i8_bytes = 0;
         }
       }
     }
@@ -1162,14 +1180,17 @@ struct Model::Impl {
       s.qkvg_m1 = s.alloc_dev<bf16>(8u * static_cast<size_t>(max_h * cfg.v_head_dim + cfg.q_lora_rank + 576 + 128));
       s.d_slots = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
       s.d_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
-      s.d_rope_pos = s.alloc_dev<int32_t>(16u);
-      s.d_tree_mask = s.alloc_dev<uint16_t>(16u);
-      s.d_idx_hist_pos = s.alloc_dev<int32_t>(16u);
+      // P4-C: Coalesce d_rope_pos[16] (+0) | d_idx_hist_pos[16] (+64) | d_tree_mask[16] (+128) into ONE 192 B block!
+      s.tree_meta_dev = s.alloc_dev<uint8_t>(192u);
+      s.d_rope_pos = reinterpret_cast<int32_t *>(s.tree_meta_dev + 0u);
+      s.d_idx_hist_pos = reinterpret_cast<int32_t *>(s.tree_meta_dev + 64u);
+      s.d_tree_mask = reinterpret_cast<uint16_t *>(s.tree_meta_dev + 128u);
       s.d_tree_path = s.alloc_dev<int32_t>(16u);
       s.ihc_part = s.alloc_dev<float>(8u * 9u * 32u);
       for (int es = 0; es < 4; ++es) {
         s.eng_embs_all[es] = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 16u * 96u);
       }
+      s.eng_embs_dec_slab = s.alloc_dev<bf16>(4u * 16u * 16u * 96u);
       s.eng_mask = s.alloc_dev<uint8_t>(static_cast<size_t>(mr));
 
       // Slice Phase A..E non-overlapping views from s.scratch_arena
@@ -1240,9 +1261,11 @@ struct Model::Impl {
           s.slots_host[b] = s.alloc_host<int32_t>(static_cast<size_t>(mr));
           s.pos_host[b] = s.alloc_host<int32_t>(static_cast<size_t>(mr));
           s.mask_host[b] = s.alloc_host<uint8_t>(static_cast<size_t>(mr));
+          s.tree_meta_host[b] = s.alloc_host<uint8_t>(192u);
           for (int es = 0; es < 4; ++es) {
             s.eng_host_pinned[b][es] = s.alloc_host<uint16_t>(static_cast<size_t>(mr) * 16u * 96u);
           }
+          s.eng_host_dec_slab[b] = s.alloc_host<uint16_t>(4u * 16u * 16u * 96u);
         }
       }
 
@@ -1577,8 +1600,9 @@ struct Model::Impl {
         }
       }
       const double wsecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
-      std::fprintf(stderr, "hy41: pre-warmed %d persistent L0 3-stage graphs (TP=%d, rows=%s) in %.2fs\n",
-                   n_warm, tp, has_gpu_draft ? (bucket_pad ? "1,4,8-pad" : "1..8-exact") : "1", wsecs);
+      std::fprintf(stderr, "hy41: pre-warmed %d persistent L0 %s graphs (TP=%d, rows=%s) in %.2fs\n",
+                   n_warm, single_graph_mode(1) ? (has_gpu_draft && !single_graph_mode(4) ? "single1+3st-slab" : "1-stage-SINGLE") : "3-stage-slab", tp,
+                   has_gpu_draft ? (bucket_pad ? "1,4,8-pad" : "1..8-exact") : "1", wsecs);
     }
   }
 
@@ -3467,14 +3491,17 @@ struct Model::Impl {
     return false;
   }
 
-  bool enqueue_engram_gpu(int lid, int eslot, int rows) {
+  bool enqueue_engram_gpu(int lid, int eslot, int rows, bool use_dec_slab = false) {
     const int H = cfg.hidden;
     const bool fuse_ihc = use_fuse_engram_ihc && (rows <= 8) && (H == 3072);
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
       const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-      k_engram_head_norm(q, rows, s.eng_embs_all[eslot], lw.eng_head_norms, s.eng_flat);
+      const bf16 *eng_src = (use_dec_slab && rows <= 16 && s.eng_embs_dec_slab != nullptr)
+                                ? (s.eng_embs_dec_slab + static_cast<size_t>(eslot) * static_cast<size_t>(rows) * 1536u)
+                                : s.eng_embs_all[eslot];
+      k_engram_head_norm(q, rows, eng_src, lw.eng_head_norms, s.eng_flat);
       // Fused 5-projection [key[0..3] ; val] in ONE XMX launch (-16 launches/tok!)
       lin(q, s, rows, 5 * H, 1536, s.eng_flat, lw.eng_kv_proj, lw.eng_kv_bias, s.eng_kv_out);
       if (fuse_ihc) {
@@ -3491,7 +3518,8 @@ struct Model::Impl {
   }
 
   void enqueue_attn_compute(int lid, int rows, bool skip_idx_select = false, bool is_tree = false,
-                            bool ihc_pre_done = false, bool reuse_idx = false) {
+                            bool ihc_pre_done = false, bool reuse_idx = false,
+                            const int32_t *pos_host_ptr = nullptr) {
     const int H = cfg.hidden;
     const bool is_swa = cfg.is_swa_layer(lid);
     const float rope_theta = is_swa ? cfg.swa_rope_theta : cfg.dsa_rope_theta;
@@ -3505,6 +3533,235 @@ struct Model::Impl {
       if (pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
     };
     double t_p0 = pfp ? (pf_sync(), pf_now()) : 0.0;
+
+    // v1.5.8 P4-E: Tile-level pos<2048 skip + Row-Sharded Prefill DSA Indexer + Compact 512-Group BCS AllGather!
+    const bool has_idx_l0 = !is_swa && cw[0].layers[static_cast<size_t>(lid)].has_indexer &&
+                            use_sparse_indexer && !cs[0].idx_group_keys.empty();
+    int pf_batch_max_p = 0;
+    if (pos_host_ptr != nullptr && rows > 16) {
+      for (int i = 0; i < rows; ++i) {
+        if (pos_host_ptr[i] > pf_batch_max_p) pf_batch_max_p = pos_host_ptr[i];
+      }
+    }
+    const bool tp_wants_idx_shard = (tp == 4) || (tp == 2 && (pf_idx_shard_tp2_force || pf_batch_max_p >= 8192 || rows > 4096));
+    const size_t pf_idx_need_bytes = static_cast<size_t>(std::max(1, attn_mr)) * 512u * sizeof(int32_t);
+    const bool do_pf_idx_shard = use_pf_idx_shard && has_idx_l0 && !skip_idx_select && !is_tree && !reuse_idx &&
+                                 (rows > 16) && (std::max(1, attn_mr) <= p2p_max_rows) && tp_wants_idx_shard &&
+                                 (cs[0].bcs_list != nullptr) && (cs[0].bcs_i8_send != nullptr) &&
+                                 (cs[0].bcs_i8_bytes >= pf_idx_need_bytes);
+    if (do_pf_idx_shard) {
+      if (!ihc_pre_done) {
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+          k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale,
+                            cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.input_ln, s.hc_post, s.h_norm, s.ihc_part);
+        }
+      }
+      if (pfp) { pf_sync(); double t1 = pf_now(); pf_prof.ihc_ms += t1 - t_p0; t_p0 = t1; }
+
+      const int tile_step = std::max(1, attn_mr);
+      for (int r0 = 0; r0 < rows; ) {
+        int tr = std::min(tile_step, rows - r0);
+        const int rem_after = rows - (r0 + tr);
+        if (rem_after > 0 && rem_after <= 16 && tr > 32) tr -= 16;
+
+        bool tile_needs_idx = true;
+        if (pos_host_ptr != nullptr) {
+          int tile_max_p = 0;
+          for (int i = 0; i < tr; ++i) {
+            if (pos_host_ptr[r0 + i] > tile_max_p) tile_max_p = pos_host_ptr[r0 + i];
+          }
+          tile_needs_idx = (tile_max_p >= 2048);
+        }
+
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+          const int nh = lw.local_heads;
+          const int lg_dim = nh * cfg.v_head_dim;
+          const int n_qkvg = lg_dim + cfg.q_lora_rank + 576 + (lw.qkvg_has_idx_wk ? 128 : 0);
+          const int qb_n = nh * cfg.qk_head_dim();
+          const bf16 *h_norm_tile = s.h_norm + static_cast<size_t>(r0) * static_cast<size_t>(H);
+          const int32_t *slots_tile = s.d_slots + r0;
+          const int32_t *pos_tile = s.d_pos + r0;
+          float *dfly_tap = (rank == 0 && dslot >= 0) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
+          bf16 *idx_ktok_ptr = s.idx_k_tok;
+
+          lin(q, s, tr, n_qkvg, H, h_norm_tile, lw.qkvg_proj, nullptr, s.qkvg_out);
+          if (lw.qkvg_has_idx_wk) {
+            k_split4_rows_bf16(q, tr, lg_dim, cfg.q_lora_rank, 576, 128,
+                               s.qkvg_out, s.gate_raw, s.q_a, s.kv_a, idx_ktok_ptr);
+          } else {
+            k_split3_rows_bf16(q, tr, lg_dim, cfg.q_lora_rank, 576, s.qkvg_out, s.gate_raw, s.q_a, s.kv_a);
+          }
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qkvg_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+
+          k_mla_qa_norm_and_kv_store(
+              q, tr, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+              s.q_a, lw.q_a_ln, s.kv_a, lw.kv_a_ln, cfg.rms_eps, rope_theta,
+              slots_tile, pos_tile, false, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
+              nullptr,
+              (opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+              dfly_tap, nullptr, nullptr, 0, nullptr, nullptr);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qa_kv_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+
+          lin(q, s, tr, qb_n, cfg.q_lora_rank, s.q_a, lw.q_b_proj, nullptr, s.q_full);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+
+          if (lw.kv_b_uk_i8) {
+            k_mla_absorb_q_q8(q, tr, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, pos_tile, rope_theta);
+          } else {
+            k_mla_absorb_q(q, tr, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                           s.q_full, lw.kv_b_proj, s.q_abs, s.legacy_scratch_a, s.legacy_scratch_b, pos_tile, rope_theta);
+          }
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_abs_q_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
+        }
+        if (pfp) { pf_sync(); t_p0 = pf_now(); }
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+          const bf16 *h_norm_tile = s.h_norm + static_cast<size_t>(r0) * static_cast<size_t>(H);
+          const int32_t *slots_tile = s.d_slots + r0;
+          const int32_t *pos_tile = s.d_pos + r0;
+          bf16 *idx_ktok_ptr = s.idx_k_tok;
+          if (!lw.qkvg_has_idx_wk) {
+            lin(q, s, tr, 128, H, h_norm_tile, lw.idx_wk, nullptr, idx_ktok_ptr);
+          }
+          k_idx_update_groups(
+              q, tr, max_groups, idx_ktok_ptr, lw.idx_k_norm,
+              lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+              cfg.rms_eps, rope_theta, slots_tile, pos_tile,
+              s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
+              s.idx_group_keys[static_cast<size_t>(cache_slot)]);
+
+          if (tile_needs_idx) {
+            const IdxRowShard sh = hy41_idx_row_shard(tr, rank, tp);
+            const int sh_n = sh.count();
+            if (sh_n > 0) {
+              const bf16 *qa_sh = s.q_a + static_cast<size_t>(sh.begin) * static_cast<size_t>(cfg.q_lora_rank);
+              const bf16 *hn_sh = h_norm_tile + static_cast<size_t>(sh.begin) * static_cast<size_t>(H);
+              const int32_t *sl_sh = slots_tile + sh.begin;
+              const int32_t *po_sh = pos_tile + sh.begin;
+              int32_t *g512_dst = reinterpret_cast<int32_t *>(s.bcs_i8_send) + static_cast<size_t>(sh.begin) * 512u;
+              lin(q, s, sh_n, 2048, cfg.q_lora_rank, qa_sh, lw.idx_wq_b, nullptr, s.idx_q);
+              k_idx_rope_q_tail64(q, sh_n, s.idx_q, po_sh, rope_theta);
+              lin(q, s, sh_n, 16, H, hn_sh, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+              k_idx_score_and_select(
+                  q, sh_n, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+                  s.idx_group_keys[static_cast<size_t>(cache_slot)],
+                  sl_sh, po_sh, s.idx_scores, nullptr, s.idx_q_tile, g512_dst);
+            }
+          }
+        }
+
+        if (tile_needs_idx) {
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+          if (tp == 2) {
+            for (int r = 0; r < 2; ++r) {
+              const IdxRowShard sh = hy41_idx_row_shard(tr, r, 2);
+              if (sh.count() <= 0) continue;
+              auto &s = cs[static_cast<size_t>(r)];
+              auto &p = cs[static_cast<size_t>(r ^ 1)];
+              const size_t off_u32 = static_cast<size_t>(sh.begin) * 512u;
+              const size_t nbytes = static_cast<size_t>(sh.count()) * 512u * sizeof(int32_t);
+              zeEventHostReset(s.bcs_ev[0]);
+              zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_send + off_u32, s.bcs_i8_send + off_u32,
+                                            nbytes, s.bcs_ev[0], 0, nullptr);
+            }
+            for (int r = 0; r < 2; ++r) {
+              if (hy41_idx_row_shard(tr, r, 2).count() > 0) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+            }
+          } else {
+            for (int r = 0; r < 4; ++r) {
+              const IdxRowShard sh = hy41_idx_row_shard(tr, r, 4);
+              if (sh.count() <= 0) continue;
+              auto &s = cs[static_cast<size_t>(r)];
+              auto &p = cs[static_cast<size_t>(r ^ 1)];
+              const size_t off_u32 = static_cast<size_t>(sh.begin) * 512u;
+              const size_t nbytes = static_cast<size_t>(sh.count()) * 512u * sizeof(int32_t);
+              zeEventHostReset(s.bcs_ev[0]);
+              zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_send + off_u32, s.bcs_i8_send + off_u32,
+                                            nbytes, s.bcs_ev[0], 0, nullptr);
+            }
+            for (int r = 0; r < 4; ++r) {
+              if (hy41_idx_row_shard(tr, r, 4).count() > 0) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+            }
+            for (int r = 0; r < 4; ++r) {
+              const IdxRowShard hh = hy41_idx_pair_half(tr, r, 4);
+              if (hh.count() <= 0) continue;
+              auto &s = cs[static_cast<size_t>(r)];
+              auto &p = cs[static_cast<size_t>(r ^ 2)];
+              const size_t off_u32 = static_cast<size_t>(hh.begin) * 512u;
+              const size_t nbytes = static_cast<size_t>(hh.count()) * 512u * sizeof(int32_t);
+              zeEventHostReset(s.bcs_ev[1]);
+              zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_send + off_u32, s.bcs_i8_send + off_u32,
+                                            nbytes, s.bcs_ev[1], 0, nullptr);
+            }
+            for (int r = 0; r < 4; ++r) {
+              if (hy41_idx_pair_half(tr, r, 4).count() > 0) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[1], UINT64_MAX);
+            }
+          }
+        }
+
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          const int32_t *pos_tile = s.d_pos + r0;
+          if (tile_needs_idx) {
+            k_idx_expand_groups_to_2048(q, tr, opt.max_ctx,
+                                        reinterpret_cast<const int32_t *>(s.bcs_i8_send),
+                                        pos_tile, s.idx_topk_out);
+          }
+        }
+        if (pfp) { pf_sync(); double t1 = pf_now(); pf_prof.sub_idx_only_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+          const int nh = lw.local_heads;
+          const int lg_dim = nh * cfg.v_head_dim;
+          const int32_t *slots_tile = s.d_slots + r0;
+          const int32_t *pos_tile = s.d_pos + r0;
+          bf16 *attn_out_tile = s.attn_out + static_cast<size_t>(r0) * static_cast<size_t>(H);
+          const int32_t *sparse_ptr = tile_needs_idx ? s.idx_topk_out : nullptr;
+          const int sparse_k = tile_needs_idx ? 2048 : 0;
+
+          k_mla_attend_latent_sinks(
+              q, tr, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
+              slots_tile, pos_tile, false, cfg.sliding_window, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
+              nullptr,
+              (opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+              (opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+              sparse_ptr, sparse_k, s.o_lat, nullptr, nullptr, nullptr, nullptr, false);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.mla_ms += t1 - t_p0; t_p0 = t1; }
+
+          if (lw.kv_b_uv_i8) {
+            k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, s.gate_raw, s.o_gated,
+                                        nullptr, nullptr, nullptr, 0, 16, lg_dim);
+          } else {
+            k_mla_project_v_and_gate(q, tr, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                                     s.o_lat, lw.kv_b_proj, s.gate_raw, s.o_gated, s.legacy_scratch_a, s.legacy_scratch_b);
+          }
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_projv_only_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
+
+          lin(q, s, tr, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, attn_out_tile);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_oproj_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
+        }
+        r0 += tr;
+      }
+      if (pfp) pf_sync();
+      return;
+    }
+
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -3658,7 +3915,15 @@ struct Model::Impl {
                 s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
                 s.idx_group_keys[static_cast<size_t>(cache_slot)]);
           }
-          if (!skip_idx_select) {
+          bool legacy_tile_needs_idx = !skip_idx_select;
+          if (legacy_tile_needs_idx && !is_tree && pos_host_ptr != nullptr && rows > 16) {
+            int tm_p = 0;
+            for (int i = 0; i < tr; ++i) {
+              if (pos_host_ptr[r0 + i] > tm_p) tm_p = pos_host_ptr[r0 + i];
+            }
+            legacy_tile_needs_idx = (tm_p >= 2048);
+          }
+          if (legacy_tile_needs_idx) {
             if (reuse_idx && tr > 1 && s.idx_anchor_2048 != nullptr) {
               lin(q, s, 1, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
               k_idx_rope_q_tail64(q, 1, s.idx_q, rope_pos_tile, rope_theta);
@@ -3960,7 +4225,8 @@ struct Model::Impl {
   }
 
   void enqueue_full_layer_range(int l_begin, int l_end, int rows, int max_jobs,
-                                bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
+                                bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false,
+                                bool use_dec_eng_slab = false) {
     bool next_attn_pre_done = false;
     for (int lid = l_begin; lid < l_end; ++lid) {
       const bool can_fuse_next_attn = (lid + 1 < l_end) && (cfg.engram_slot(lid + 1) < 0);
@@ -3973,7 +4239,7 @@ struct Model::Impl {
       } else {
         const int eslot = cfg.engram_slot(lid);
         if (eslot >= 0) {
-          next_attn_pre_done = enqueue_engram_gpu(lid, eslot, rows);
+          next_attn_pre_done = enqueue_engram_gpu(lid, eslot, rows, use_dec_eng_slab);
         }
         enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done, reuse_idx);
         const bool mlp_pre_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
@@ -3985,12 +4251,23 @@ struct Model::Impl {
     }
   }
 
+  bool single_graph_mode(int rows) const {
+    return hy41_use_single_full_graph(single_graph_pref, rows, engram.backend() == EngramBackend::mmap,
+                                      engram.all_mlocked(), use_graphs, any_cold, use_gpu_route);
+  }
+
   FullStepGraphs *ensure_full_stage_graphs(int rows, bool compute_logits_all,
                                            bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
-    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
+    const bool single_mode = single_graph_mode(rows);
+    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0) + (single_mode ? 8000 : 0);
     auto &entry = full_graphs[gkey];
+    auto &sg = compute_logits_all ? entry.single_all : entry.single_last;
     auto &s2 = compute_logits_all ? entry.stage2_all : entry.stage2_last;
-    if (!entry.stage0.empty() && !entry.stage1.empty() && !s2.empty()) return &entry;
+    if (single_mode) {
+      if (!sg.empty()) return &entry;
+    } else {
+      if (!entry.stage0.empty() && !entry.stage1.empty() && !s2.empty()) return &entry;
+    }
 
     namespace sx = sycl::ext::oneapi::experimental;
     const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
@@ -4017,33 +4294,44 @@ struct Model::Impl {
       }
     };
 
-    // Preserve exact P2P 3-parity phase (stage0 starts at parity 0, stage1 at p2p_after_stage0, stage2 at p2p_after_stage1)
-    // so recording multiple gkeys or stage2_all after stage2_last can NEVER drift p2p_seq!
+    // Preserve exact P2P 3-parity phase so recording multiple gkeys can NEVER drift p2p_seq!
     const uint64_t saved_p2p_seq = p2p_seq;
     try {
-      if (entry.stage0.empty()) {
-        p2p_seq = 0;
-        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
-        entry.p2p_after_stage0 = p2p_seq;
-      }
-      if (entry.stage1.empty()) {
-        p2p_seq = entry.p2p_after_stage0;
-        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
-        entry.p2p_after_stage1 = p2p_seq;
-      }
-      if (s2.empty()) {
-        p2p_seq = entry.p2p_after_stage1;
-        s2 = rec_stage([&]() {
-          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx);
-          enqueue_final_head(rows, compute_logits_all);
-        });
+      if (single_mode) {
+        if (sg.empty()) {
+          p2p_seq = 0;
+          sg = rec_stage([&]() {
+            enqueue_full_layer_range(0, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx,
+                                     /*use_dec_eng_slab=*/true);
+            enqueue_final_head(rows, compute_logits_all);
+          });
+        }
+      } else {
+        if (entry.stage0.empty()) {
+          p2p_seq = 0;
+          entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
+          entry.p2p_after_stage0 = p2p_seq;
+        }
+        if (entry.stage1.empty()) {
+          p2p_seq = entry.p2p_after_stage0;
+          entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree, reuse_idx, /*use_dec_eng_slab=*/true); });
+          entry.p2p_after_stage1 = p2p_seq;
+        }
+        if (s2.empty()) {
+          p2p_seq = entry.p2p_after_stage1;
+          s2 = rec_stage([&]() {
+            enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx, /*use_dec_eng_slab=*/true);
+            enqueue_final_head(rows, compute_logits_all);
+          });
+        }
       }
       p2p_seq = saved_p2p_seq;
       if (!graphs_logged) {
         graphs_logged = true;
         std::fprintf(stderr,
-                     "hy41: recorded persistent L0 3-stage 42-layer SYCL graphs (TP=%d, rows=%d, wire=%s, async_engram=1)\n",
-                     tp, rows, use_wire_i8 ? "WIRE_I8" : "BF16");
+                     "hy41: recorded persistent L0 %s 42-layer SYCL graphs (TP=%d, rows=%d, wire=%s, async_engram=%d)\n",
+                     single_mode ? "1-stage-SINGLE" : "3-stage", tp, rows, use_wire_i8 ? "WIRE_I8" : "BF16",
+                     single_mode ? 0 : 1);
       }
       return &entry;
     } catch (const std::exception &ex) {
@@ -4052,6 +4340,8 @@ struct Model::Impl {
       entry.stage1.clear();
       entry.stage2_last.clear();
       entry.stage2_all.clear();
+      entry.single_last.clear();
+      entry.single_all.clear();
       use_graphs = false;
       std::fprintf(stderr, "hy41: warn: SYCL 3-stage graph recording failed (%s); falling back to direct execution\n",
                    ex.what());
@@ -4366,21 +4656,60 @@ struct Model::Impl {
       }
     } engram_guard{engram};
 
+    const bool want_single_graph = single_graph_mode(rows) && !do_prof && dump_taps_path.empty() && (rows <= 16);
     const size_t streams_bytes = static_cast<size_t>(rows) * 4u * static_cast<size_t>(H) * 2u;
     const size_t eng_bytes = static_cast<size_t>(rows) * 16u * 96u * 2u;
+    const bool use_tree_meta_slab = is_tree && (rows <= 16) && (cs[0].tree_meta_host[sb] != nullptr);
+    if (use_tree_meta_slab) {
+      uint8_t *tm_h = cs[0].tree_meta_host[sb];
+      std::memcpy(tm_h + 0u, rope_pos_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+      std::memcpy(tm_h + 64u, idx_hist_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+      std::memcpy(tm_h + 128u, tree_mask_h.data(), static_cast<size_t>(rows) * sizeof(uint16_t));
+    }
+    if (want_single_graph) {
+      uint16_t *dec_ptrs[4];
+      for (int es = 0; es < 4; ++es) {
+        dec_ptrs[es] = cs[0].eng_host_dec_slab[sb] + static_cast<size_t>(es) * static_cast<size_t>(rows) * 1536u;
+      }
+      engram.lookup_slots_bf16(0, 4, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), dec_ptrs);
+    }
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
       q.memcpy(s.streams, streams_p, streams_bytes);
       q.memcpy(s.d_slots, slots_p, static_cast<size_t>(rows) * 4);
       q.memcpy(s.d_pos, pos_p, static_cast<size_t>(rows) * 4);
-      h2d_ev[sb][rank] = q.memcpy(s.eng_mask, mask_p, static_cast<size_t>(rows));
+      if (use_tree_meta_slab) {
+        q.memcpy(s.eng_mask, mask_p, static_cast<size_t>(rows));
+        h2d_ev[sb][rank] = q.memcpy(s.tree_meta_dev, cs[0].tree_meta_host[sb], 192u);
+      } else {
+        h2d_ev[sb][rank] = q.memcpy(s.eng_mask, mask_p, static_cast<size_t>(rows));
+        if (is_tree) {
+          q.memcpy(s.d_rope_pos, rope_pos_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+          q.memcpy(s.d_idx_hist_pos, idx_hist_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+          q.memcpy(s.d_tree_mask, tree_mask_h.data(), static_cast<size_t>(rows) * sizeof(uint16_t));
+        }
+      }
+      if (want_single_graph) {
+        h2d_ev[sb][rank] = q.memcpy(s.eng_embs_dec_slab, cs[0].eng_host_dec_slab[sb], 4u * eng_bytes);
+      }
       h2d_ev_valid[sb][rank] = true;
     }
-    engram.start_async_slots(0, 1, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), cs[0].eng_host_pinned[sb]);
+    const bool use_3stage_dec_slab = !want_single_graph && use_graphs && !do_prof && dump_taps_path.empty() &&
+                                     !any_cold && use_gpu_route && (rows <= 16) && (cs[0].eng_host_dec_slab[sb] != nullptr);
+    uint16_t *dec_slab_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+    if (use_3stage_dec_slab) {
+      for (int es = 0; es < 4; ++es) {
+        dec_slab_ptrs[es] = cs[0].eng_host_dec_slab[sb] + static_cast<size_t>(es) * static_cast<size_t>(rows) * 1536u;
+      }
+    }
+    uint16_t *const *eng_stage_ptrs = use_3stage_dec_slab ? dec_slab_ptrs : cs[0].eng_host_pinned[sb];
+    if (!want_single_graph) {
+      engram.start_async_slots(0, 1, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), eng_stage_ptrs);
+    }
 
-    bool eng_l1_flushed = false;
-    bool eng_rest_flushed = false;
+    bool eng_l1_flushed = want_single_graph;
+    bool eng_rest_flushed = want_single_graph;
     auto flush_l1_and_prefetch_rest = [&]() {
       if (eng_l1_flushed) return;
       const double te0 = do_prof ? now_ms() : 0.0;
@@ -4388,12 +4717,16 @@ struct Model::Impl {
       for (int rank = 0; rank < tp; ++rank) {
         auto &q = *qs[static_cast<size_t>(rank)];
         auto &s = cs[static_cast<size_t>(rank)];
-        h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[0], cs[0].eng_host_pinned[sb][0], eng_bytes);
+        if (use_3stage_dec_slab) {
+          h2d_ev[sb][rank] = q.memcpy(s.eng_embs_dec_slab, dec_slab_ptrs[0], eng_bytes);
+        } else {
+          h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[0], cs[0].eng_host_pinned[sb][0], eng_bytes);
+        }
         h2d_ev_valid[sb][rank] = true;
       }
       eng_l1_flushed = true;
       if (do_prof) prof.engram_ms += now_ms() - te0;
-      engram.start_async_slots(1, 4, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), cs[0].eng_host_pinned[sb]);
+      engram.start_async_slots(1, 4, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), eng_stage_ptrs);
     };
     auto flush_rest = [&]() {
       if (eng_rest_flushed) return;
@@ -4403,8 +4736,14 @@ struct Model::Impl {
       for (int rank = 0; rank < tp; ++rank) {
         auto &q = *qs[static_cast<size_t>(rank)];
         auto &s = cs[static_cast<size_t>(rank)];
-        for (int es = 1; es < 4; ++es) {
-          h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[es], cs[0].eng_host_pinned[sb][es], eng_bytes);
+        if (use_3stage_dec_slab) {
+          // Coalesce L11/L21/L31 into 1 single pinned H2D per rank (-8 H2D submits/step on TP=4!)
+          h2d_ev[sb][rank] = q.memcpy(s.eng_embs_dec_slab + static_cast<size_t>(rows) * 1536u,
+                                      dec_slab_ptrs[1], 3u * eng_bytes);
+        } else {
+          for (int es = 1; es < 4; ++es) {
+            h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[es], cs[0].eng_host_pinned[sb][es], eng_bytes);
+          }
         }
         h2d_ev_valid[sb][rank] = true;
       }
@@ -4416,16 +4755,6 @@ struct Model::Impl {
     auto &q0 = *qs[0];
     auto &s0 = cs[0];
 
-    if (is_tree) {
-      for (int rank = 0; rank < tp; ++rank) {
-        auto &q = *qs[static_cast<size_t>(rank)];
-        auto &s = cs[static_cast<size_t>(rank)];
-        q.memcpy(s.d_rope_pos, rope_pos_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
-        q.memcpy(s.d_tree_mask, tree_mask_h.data(), static_cast<size_t>(rows) * sizeof(uint16_t));
-        q.memcpy(s.d_idx_hist_pos, idx_hist_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
-      }
-    }
-
     int max_pos_batch = 0;
     for (int i = 0; i < rows; ++i) {
       const int p_chk = is_tree ? rope_pos_h[static_cast<size_t>(i)] : pos_h[static_cast<size_t>(i)];
@@ -4434,17 +4763,37 @@ struct Model::Impl {
     const bool skip_idx_sel = (max_pos_batch < 2048);
     const bool reuse_idx = !skip_idx_sel && can_reuse_verify_sparse_indices(opt.drafter_sparse_reuse, rows, is_tree, slots_h, pos_h.data());
 
-    // Fast Path A: Pure-VRAM (TP=3/4) 3-STAGE PERSISTENT SYCL GRAPHS (0 GPU waits + overlapped Engram + ZE-16!)
+    // Fast Path A: Pure-VRAM PERSISTENT SYCL GRAPHS (P4-C 1-stage single 42L graph on mmap Engram; 3-stage on pread!)
     bool ran_full_graph = false;
     if (use_graphs && !do_prof && dump_taps_path.empty() && !any_cold && use_gpu_route && rows <= 16) {
       if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all, skip_idx_sel, is_tree, reuse_idx)) {
-        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage0[static_cast<size_t>(r)]);
-        flush_l1_and_prefetch_rest();
-        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage1[static_cast<size_t>(r)]);
-        flush_rest();
-        auto &s2 = compute_logits_all ? fg->stage2_all : fg->stage2_last;
-        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(s2[static_cast<size_t>(r)]);
+        if (want_single_graph) {
+          auto &sg = compute_logits_all ? fg->single_all : fg->single_last;
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(sg[static_cast<size_t>(r)]);
+        } else {
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage0[static_cast<size_t>(r)]);
+          flush_l1_and_prefetch_rest();
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage1[static_cast<size_t>(r)]);
+          flush_rest();
+          auto &s2 = compute_logits_all ? fg->stage2_all : fg->stage2_last;
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(s2[static_cast<size_t>(r)]);
+        }
         ran_full_graph = true;
+      } else if (want_single_graph || use_3stage_dec_slab) {
+        if (use_3stage_dec_slab) {
+          engram.wait_async();
+          engram.lookup_slots_bf16(1, 4, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), dec_slab_ptrs);
+        }
+        for (int rank = 0; rank < tp; ++rank) {
+          auto &q = *qs[static_cast<size_t>(rank)];
+          auto &s = cs[static_cast<size_t>(rank)];
+          for (int es = 0; es < 4; ++es) {
+            h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[es], cs[0].eng_host_dec_slab[sb] + static_cast<size_t>(es) * static_cast<size_t>(rows) * 1536u, eng_bytes);
+          }
+          h2d_ev_valid[sb][rank] = true;
+        }
+        eng_l1_flushed = true;
+        eng_rest_flushed = true;
       }
     }
 
@@ -4571,7 +4920,7 @@ struct Model::Impl {
         const NextIhcSpec attn_next{lid + 1, /*is_mlp=*/false};
 
         const double ta0 = do_prof ? now_ms() : 0.0;
-        enqueue_attn_compute(lid, rows, /*skip_idx_select=*/skip_idx_sel, /*is_tree=*/is_tree, next_attn_pre_done, reuse_idx);
+        enqueue_attn_compute(lid, rows, /*skip_idx_select=*/skip_idx_sel, /*is_tree=*/is_tree, next_attn_pre_done, reuse_idx, pos_h.data());
         sync_if_prof();
         const double ta1 = do_prof ? now_ms() : 0.0;
         if (do_prof) prof.attn_ms += ta1 - ta0;

@@ -1219,9 +1219,20 @@ void launch_hy41_route_moe_in_m1_fma(sycl::queue &q, const Hy41RouteMoeInArgs &a
   });
 }
 
+static int route_ks4_min_tiles() {
+  static const int v = []() {
+    if (const char *s = std::getenv("XEN_HY41_ROUTE_KS4_MIN_TILES")) {
+      const int x = std::atoi(s);
+      if (x > 0) return x;
+    }
+    return 128;
+  }();
+  return v;
+}
+
 template <int CacheMode>
 void dispatch_route_moe_in_m1_fma(sycl::queue &q, const Hy41RouteMoeInArgs &a) {
-  const int ks = (a.ntiles >= 256) ? ((a.ng >= 32) ? 4 : 1) : ((a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1));
+  const int ks = (a.ntiles >= route_ks4_min_tiles()) ? ((a.ng >= 32) ? 4 : 1) : ((a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1));
   if (ks >= 8) { launch_hy41_route_moe_in_m1_fma<8, CacheMode>(q, a); return; }
   if (ks >= 4) { launch_hy41_route_moe_in_m1_fma<4, CacheMode>(q, a); return; }
   launch_hy41_route_moe_in_m1_fma<1, CacheMode>(q, a);
@@ -1229,7 +1240,7 @@ void dispatch_route_moe_in_m1_fma(sycl::queue &q, const Hy41RouteMoeInArgs &a) {
 
 template <int kM, int CacheMode>
 void dispatch_route_moe_in_ks(sycl::queue &q, const Hy41RouteMoeInArgs &a) {
-  const int ks = (a.ntiles >= 256) ? ((a.ng >= 32) ? 4 : 1) : ((a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1));
+  const int ks = (a.ntiles >= route_ks4_min_tiles()) ? ((a.ng >= 32) ? 4 : 1) : ((a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1));
   if (ks >= 8) { launch_hy41_route_moe_in_small<kM, 8, CacheMode>(q, a); return; }
   if (ks >= 4) { launch_hy41_route_moe_in_small<kM, 4, CacheMode>(q, a); return; }
   launch_hy41_route_moe_in_small<kM, 1, CacheMode>(q, a);
@@ -8537,8 +8548,8 @@ void k_idx_score_and_select(
     const bf16 *q_idx, const float *head_w, const bf16 *group_keys_cache,
     const int32_t *slot_ids, const int32_t *positions,
     float *scores_tile_scratch, int32_t *out_indices_2048,
-    int q_tile) {
-  if (rows <= 0 || max_groups <= 0) return;
+    int q_tile, int32_t *out_groups_512) {
+  if (rows <= 0 || max_groups <= 0 || (!out_indices_2048 && !out_groups_512)) return;
   const int eff_q_tile = (q_tile >= 8) ? q_tile : 8;
   constexpr int kScoreWgs = 128;  // Fixed grid-stride WGs/query: 100% static SYCL graph-safe from 2K to 1M!
   constexpr int kSg = 16;
@@ -9026,7 +9037,7 @@ void k_idx_score_and_select(
             if (own_group < 512) return;
 
             const float *sc_row = scores_tile_scratch + static_cast<size_t>(qr) * static_cast<size_t>(max_groups);
-            int32_t *out_row = out_indices_2048 + static_cast<size_t>(r) * 2048u;
+            int32_t *out_row = out_indices_2048 ? (out_indices_2048 + static_cast<size_t>(r) * 2048u) : nullptr;
 
             auto f32_to_ord = [](float v) -> uint32_t {
               const uint32_t b = sycl::bit_cast<uint32_t>(v);
@@ -9204,18 +9215,59 @@ void k_idx_score_and_select(
                 sycl::group_barrier(it.get_group());
               }
             }
-            for (int i = tid; i < 511; i += kWg) {
-              const int32_t g = sel[i];
-              for (int u = 0; u < 4; ++u) out_row[i * 4 + u] = (g == INT32_MAX) ? -1 : g * 4 + u;
-            }
-            // Unconditionally include causal tokens of query own group in slots 2044..2047
-            if (tid < 4) {
-              const int own_t = own_group * 4 + tid;
-              out_row[2044 + tid] = (own_t <= pos_clamped) ? own_t : -1;
+            if (out_groups_512 != nullptr) {
+              int32_t *grow = out_groups_512 + static_cast<size_t>(r) * 512u;
+              for (int i = tid; i < 511; i += kWg) grow[i] = sel[i];
+              if (tid == 0) grow[511] = own_group;
+            } else {
+              for (int i = tid; i < 511; i += kWg) {
+                const int32_t g = sel[i];
+                for (int u = 0; u < 4; ++u) out_row[i * 4 + u] = (g == INT32_MAX) ? -1 : g * 4 + u;
+              }
+              // Unconditionally include causal tokens of query own group in slots 2044..2047
+              if (tid < 4) {
+                const int own_t = own_group * 4 + tid;
+                out_row[2044 + tid] = (own_t <= pos_clamped) ? own_t : -1;
+              }
             }
           });
     });
   }
+}
+
+struct Hy41IdxExpandGroupsK;
+void k_idx_expand_groups_to_2048(
+    sycl::queue &q, int rows, int max_ctx,
+    const int32_t *in_groups_512, const int32_t *positions,
+    int32_t *out_indices_2048) {
+  if (rows <= 0) return;
+  constexpr int kWg = 256;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41IdxExpandGroupsK>(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) {
+          const int r = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int pos = positions[r];
+          const int pos_clamped = (pos < max_ctx) ? pos : (max_ctx - 1);
+          const int own_group = pos_clamped >> 2;
+          if (own_group < 512) return;
+          const int32_t *grow = in_groups_512 + static_cast<size_t>(r) * 512u;
+          int32_t *out_row = out_indices_2048 + static_cast<size_t>(r) * 2048u;
+          for (int i = tid; i < 511; i += kWg) {
+            const int32_t g = grow[i];
+            const int32_t base = (g == INT32_MAX) ? -1 : (g * 4);
+            out_row[i * 4 + 0] = (base < 0) ? -1 : (base + 0);
+            out_row[i * 4 + 1] = (base < 0) ? -1 : (base + 1);
+            out_row[i * 4 + 2] = (base < 0) ? -1 : (base + 2);
+            out_row[i * 4 + 3] = (base < 0) ? -1 : (base + 3);
+          }
+          if (tid < 4) {
+            const int own_t = own_group * 4 + tid;
+            out_row[2044 + tid] = (own_t <= pos_clamped) ? own_t : -1;
+          }
+        });
+  });
 }
 
 struct Hy41IdxBroadcastReuseK;

@@ -530,6 +530,12 @@ void EngramLayerReader::lookup_row_range_bf16(const int64_t *flat_indices, int i
   if (backend_ == EngramBackend::mmap && mm_ != nullptr) {
     const uint8_t *base = static_cast<const uint8_t *>(mm_);
     for (int i = i0; i < i1; ++i) {
+      if (i + 8 < i1) {
+        const int64_t rp = flat_indices[i + 8];
+        if (rp >= 0 && static_cast<uint64_t>(rp) < n_rows_) {
+          __builtin_prefetch(base + kHeaderSize + static_cast<size_t>(rp) * rb, 0, 0);
+        }
+      }
       const int64_t r = flat_indices[i];
       if (r < 0 || static_cast<uint64_t>(r) >= n_rows_) {
         throw std::out_of_range("hy41::EngramLayerReader: mmap row index OOB");
@@ -739,7 +745,13 @@ void EngramStore::lookup_slots_bf16(int slot_begin, int slot_end, int rows, cons
   }
   const int total = n_slots * per_slot;
   const bool is_mmap = (backend_ == EngramBackend::mmap);
-  if (is_mmap && total < 4) {
+  bool slots_mlocked = is_mmap;
+  for (int s = 0; s < n_slots && slots_mlocked; ++s) {
+    if (!layers_[static_cast<size_t>(slot_begin + s)].is_mlocked()) slots_mlocked = false;
+  }
+  // When RAM-mlocked (0 NVMe page faults), single-thread prefetched lookup for <=64 rows (rows==1 across 4 slots)
+  // avoids 16-thread pool futex wakeup latency (~200-350 us), while rows>=2 (total>=128) keeps parallel decode!
+  if (is_mmap && (total < 4 || (slots_mlocked && total <= 64))) {
     for (int s = 0; s < n_slots; ++s) {
       layers_[static_cast<size_t>(slot_begin + s)].lookup_row_range_bf16(
           all_flat.data() + static_cast<size_t>(s) * static_cast<size_t>(per_slot),

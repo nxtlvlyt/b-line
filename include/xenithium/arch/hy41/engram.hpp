@@ -86,6 +86,13 @@ class EngramStore {
   void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap);
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
+  bool all_mlocked() const {
+    if (layers_.empty()) return false;
+    for (const auto &lr : layers_) {
+      if (!lr.is_mlocked()) return false;
+    }
+    return true;
+  }
   const std::string &dir() const { return dir_; }
 
   // slot in 0..3 corresponding to 0-based layers {1, 11, 21, 31}

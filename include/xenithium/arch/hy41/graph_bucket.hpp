@@ -101,4 +101,40 @@ inline std::vector<FullGraphPrewarmSpec> hy41_p0_prewarm_specs(bool has_drafter,
   return specs;
 }
 
+
+// P4-C (v1.5.8): Single 42-layer persistent L0 graph (decode/verify rows <= 16) policy.
+// single_graph_pref: -1 = auto (ON for rows==1 when RAM-mlocked where 4-slot lookup is ~25us;
+//                               3-stage async overlap + coalesced dec_slab H2D for rows>=2 where
+//                               multi-row Engram decode+H2D hides behind GPU L0/L1..L10!),
+//                     0 = force OFF (3-stage), 1 = force ON for all rows<=16 (requires mmap).
+inline bool hy41_use_single_full_graph(int single_graph_pref, int rows, bool engram_is_mmap, bool engram_all_mlocked,
+                                       bool use_graphs, bool any_cold, bool use_gpu_route) {
+  if (!engram_is_mmap || !use_graphs || any_cold || !use_gpu_route || rows <= 0 || rows > 16) return false;
+  if (single_graph_pref == 0) return false;
+  if (single_graph_pref > 0) return true;
+  return engram_all_mlocked && (rows == 1);
+}
+
+// P4-E (v1.5.8): Contiguous equal-split row shard [begin, end) for rank `r` of `tp` across `tr` rows.
+// Guarantees sh1(0)==sh0(1) and sh1(2)==sh0(3), so TP=4 Hop 1 exchanges exact contiguous half-ranges!
+struct IdxRowShard {
+  int begin = 0;
+  int end = 0;
+  int count() const { return end - begin; }
+};
+
+inline IdxRowShard hy41_idx_row_shard(int tr, int rank, int tp) {
+  if (tr <= 0 || tp <= 0 || rank < 0 || rank >= tp) return {0, 0};
+  const int b = (rank * tr) / tp;
+  const int e = ((rank + 1) * tr) / tp;
+  return {b, e};
+}
+
+// Half-range owned by pair {r & ~1, (r & ~1) | 1} after TP=4 Hop 0 AllGather.
+inline IdxRowShard hy41_idx_pair_half(int tr, int rank, int tp) {
+  if (tp != 4 || tr <= 0 || rank < 0 || rank >= 4) return {0, 0};
+  const int p0 = rank & ~1;
+  return {hy41_idx_row_shard(tr, p0, 4).begin, hy41_idx_row_shard(tr, p0 + 1, 4).end};
+}
+
 }  // namespace xenithium::arch::hy41
