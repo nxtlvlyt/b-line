@@ -4896,6 +4896,24 @@ SYCL_ESIMD_FUNCTION inline void mla_dpas_pv_vnni_64(
   o3 = xmx::dpas<8, 8, float, float, bf16, bf16>(o3, b3.bit_cast_view<bf16>().read(), P_bf16);
 }
 
+SYCL_ESIMD_FUNCTION inline void mla_dpas_pv_vnni_32(
+    uint32_t v_vnni_off, int lt, const esimd::simd<bf16, 128> &P_bf16,
+    esimd::simd<float, 128> &o0, esimd::simd<float, 128> &o1) {
+  const uint32_t v_base = v_vnni_off + static_cast<uint32_t>(lt * 2) * 512u;
+  esimd::simd<uint32_t, 128> b0 = esimd::slm_block_load<uint32_t, 128>(v_base + 0u);
+  o0 = xmx::dpas<8, 8, float, float, bf16, bf16>(o0, b0.bit_cast_view<bf16>().read(), P_bf16);
+  esimd::simd<uint32_t, 128> b1 = esimd::slm_block_load<uint32_t, 128>(v_base + 512u);
+  o1 = xmx::dpas<8, 8, float, float, bf16, bf16>(o1, b1.bit_cast_view<bf16>().read(), P_bf16);
+}
+
+SYCL_ESIMD_FUNCTION inline void mla_dpas_pv_vnni_16(
+    uint32_t v_vnni_off, int lt, const esimd::simd<bf16, 128> &P_bf16,
+    esimd::simd<float, 128> &o0) {
+  const uint32_t v_base = v_vnni_off + static_cast<uint32_t>(lt) * 512u;
+  esimd::simd<uint32_t, 128> b0 = esimd::slm_block_load<uint32_t, 128>(v_base);
+  o0 = xmx::dpas<8, 8, float, float, bf16, bf16>(o0, b0.bit_cast_view<bf16>().read(), P_bf16);
+}
+
 // Cooperative 32-thread INT8 / INT4-g32 DSA KV tile dequant into bank-conflict-free SLM [16 x 592 bf16].
 template <int CacheMode>
 SYCL_ESIMD_FUNCTION inline void mla_dsa_dequant_kv_to_slm(
@@ -5865,6 +5883,1078 @@ static void launch_hy41_mla_dec_32h(sycl::queue &q, const Hy41MlaXmxArgs &a, boo
 }
 
 
+
+template <int CacheMode>
+class Hy41MlaDsaPrefillQ4DenseK;
+template <int CacheMode>
+class Hy41MlaDsaPrefill8HLiteK;
+
+// Helper: exact deterministic predicate for whether row `r` is covered by Hy41MlaDsaPrefillQ4DenseK.
+// Both Q4Dense and the sparse fallback evaluate this identically -> 100% disjoint, zero double-write, zero host sync!
+SYCL_ESIMD_FUNCTION inline bool mla_dsa_q4_dense_covers_block(const Hy41MlaXmxArgs &a, int r0) {
+  int slot0 = -1;
+  int max_pos = -1;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r0 + i;
+    if (r >= a.rows) continue;
+    const int sl = a.slot_ids[r];
+    if (slot0 < 0) slot0 = sl;
+    else if (sl != slot0) return false;
+    const int tp = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+    const int pc = (tp < a.max_ctx) ? tp : (a.max_ctx - 1);
+    if (pc > max_pos) max_pos = pc;
+  }
+  if (slot0 < 0 || max_pos < 0) return false;
+  if (a.sparse_idx != nullptr && a.sparse_k > 0 && (max_pos + 1) > a.sparse_k) return false;
+  return true;
+}
+
+// v1.5.8 P4-B2: 4-Query-Row Shared-KV Dense DSA Prefill (32T/WG = 4 rows x 8 lt, 55,104 B SLM <= 64 KiB, 0 spills!).
+//   - Shares ONE 16x592 INT4/INT8 dequantized KV tile + VNNI-2 K-transpose + VNNI-2 V-pack across 4 query rows!
+//   - 4x fewer KV DRAM reads, 4x fewer INT4 dequants, 4x fewer K/V SLM transposes on ALL dense DSA rows (pos < 2048)!
+//   - Works on TP=1 (32h), TP=2 (16h), AND TP=4 (8h)!
+template <int CacheMode>
+static void launch_hy41_mla_dsa_prefill_q4_dense(sycl::queue &q, const Hy41MlaXmxArgs &a) {
+  const int h_blocks = a.n_heads / 8;
+  const int q_blocks = (a.rows + 3) / 4;
+  const size_t total_wgs = static_cast<size_t>(q_blocks) * static_cast<size_t>(h_blocks);
+  constexpr uint32_t kSlmKvBytes = 16u * kPfKvRowBytes;       // 18,944 B
+  constexpr uint32_t kSlmKVnniOff = kSlmKvBytes;              // 18,944 B (+ 18,432 B = 37,376 B)
+  constexpr uint32_t kSlmScoreOff = kSlmKVnniOff + 18432u;    // 37,376 B (+ 4 * 4096 = 53,760 B)
+  constexpr uint32_t kSlmPOff = kSlmScoreOff + 16384u;        // 53,760 B (+ 4 * 320  = 55,040 B)
+  constexpr uint32_t kSlmMetaOff = kSlmPOff + 1280u;          // 55,040 B (+ 64 B     = 55,104 B <= 64 KiB!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaDsaPrefillQ4DenseK<CacheMode>>(
+        sycl::nd_range<1>(total_wgs * 32u, 32u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmMetaOff + 64u>();
+          const size_t wg = it.get_group(0);
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..31
+          const int qr = tid >> 3;                               // 0..3
+          const int lt = tid & 7;                                // 0..7 (64 dims/thr AND head hi=lt for softmax!)
+          const int hb = static_cast<int>(wg % static_cast<size_t>(h_blocks));
+          const int qb = static_cast<int>(wg / static_cast<size_t>(h_blocks));
+          const int h0 = hb * 8;
+          const int r0 = qb * 4;
+          const int r = r0 + qr;
+          const bool active = (r < a.rows);
+
+          int32_t my_slot = -1;
+          int32_t my_pos = -1;
+          if (active) {
+            my_slot = a.slot_ids[r];
+            const int tp = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+            my_pos = (tp < a.max_ctx) ? tp : (a.max_ctx - 1);
+          }
+          if (lt == 0) {
+            esimd::slm_scatter<int32_t, 1>(esimd::simd<uint32_t, 1>(kSlmMetaOff + static_cast<uint32_t>(qr * 4)),
+                                           esimd::simd<int32_t, 1>(my_slot));
+            esimd::slm_scatter<int32_t, 1>(esimd::simd<uint32_t, 1>(kSlmMetaOff + 16u + static_cast<uint32_t>(qr * 4)),
+                                           esimd::simd<int32_t, 1>(my_pos));
+          }
+          esimd::barrier();
+
+          const esimd::simd<int32_t, 4> slots4 = esimd::slm_block_load<int32_t, 4>(kSlmMetaOff);
+          const esimd::simd<int32_t, 4> pos4 = esimd::slm_block_load<int32_t, 4>(kSlmMetaOff + 16u);
+          int slot0 = -1;
+          int t_max = -1;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int sl = slots4[i];
+            if (sl >= 0) {
+              if (slot0 < 0) slot0 = sl;
+              else if (sl != slot0) return;  // mixed slot -> fallback kernel handles this block
+              if (pos4[i] > t_max) t_max = pos4[i];
+            }
+          }
+          if (slot0 < 0 || t_max < 0) return;
+          if (a.sparse_idx != nullptr && a.sparse_k > 0 && (t_max + 1) > a.sparse_k) return;
+
+          esimd::simd<bf16, 128> qp0, qp1, qp2, qp3;
+          esimd::simd<bf16, 128> qr0, qr1, qr2, qr3;
+          if (active) {
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              const int hd = h0 + hi;
+              const bf16 *qh = a.q_abs + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 576u;
+              esimd::simd<bf16, 64> qv = esimd::block_load<bf16, 64>(qh + lt * 64);
+              qp0.select<16, 1>(hi * 16) = qv.select<16, 1>(0);
+              qp1.select<16, 1>(hi * 16) = qv.select<16, 1>(16);
+              qp2.select<16, 1>(hi * 16) = qv.select<16, 1>(32);
+              qp3.select<16, 1>(hi * 16) = qv.select<16, 1>(48);
+              if (lt == 0) {
+                esimd::simd<bf16, 64> rv = esimd::block_load<bf16, 64>(qh + 512);
+                qr0.select<16, 1>(hi * 16) = rv.select<16, 1>(0);
+                qr1.select<16, 1>(hi * 16) = rv.select<16, 1>(16);
+                qr2.select<16, 1>(hi * 16) = rv.select<16, 1>(32);
+                qr3.select<16, 1>(hi * 16) = rv.select<16, 1>(48);
+              }
+            }
+          }
+
+          esimd::simd<float, 128> o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
+          float m_my = -1e30f;
+          float l_my = 0.0f;
+
+          const size_t dsa_slot_base = static_cast<size_t>(slot0) * static_cast<size_t>(a.max_ctx);
+          const int k_loc = tid >> 1;
+          const int khalf = tid & 1;
+          const uint32_t my_kv_slm = static_cast<uint32_t>(k_loc) * kPfKvRowBytes + static_cast<uint32_t>(khalf) * 576u;
+          const uint32_t my_sc_base = kSlmScoreOff + static_cast<uint32_t>(qr) * 4096u;
+          const uint32_t my_p_base = kSlmPOff + static_cast<uint32_t>(qr) * 320u;
+          const int c_off = khalf * 9;
+          const int n_tiles = (t_max + 1 + 15) / 16;
+
+          for (int tb = 0; tb < n_tiles; ++tb) {
+            const int kb = tb * 16;
+            const int t_me = kb + k_loc;
+            mla_dsa_dequant_kv_to_slm<CacheMode>(a, dsa_slot_base, (t_me <= t_max) ? t_me : -1, khalf, c_off, my_kv_slm);
+            esimd::barrier();
+
+            for (int ks = tid; ks < 36; ks += 32) {
+              esimd::simd<uint32_t, 128> kt;
+              const uint32_t base_ks = static_cast<uint32_t>(ks) * 32u;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                esimd::simd<uint32_t, 8> row_u32 =
+                    esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + base_ks);
+                kt.select<8, 16>(kv_i) = row_u32;
+              }
+              esimd::slm_block_store<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(ks) * 512u, kt);
+            }
+            esimd::barrier();
+
+            const bool row_uses_tile = active && (kb <= my_pos);
+            if (row_uses_tile) {
+              esimd::simd<float, 128> s_part(0.0f);
+              esimd::simd<uint32_t, 128> b0 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 4 + 0) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b0.bit_cast_view<bf16>().read(), qp0);
+              esimd::simd<uint32_t, 128> b1 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 4 + 1) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b1.bit_cast_view<bf16>().read(), qp1);
+              esimd::simd<uint32_t, 128> b2 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 4 + 2) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b2.bit_cast_view<bf16>().read(), qp2);
+              esimd::simd<uint32_t, 128> b3 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 4 + 3) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b3.bit_cast_view<bf16>().read(), qp3);
+              if (lt == 0) {
+                esimd::simd<uint32_t, 128> r0b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + 32u * 512u);
+                s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r0b.bit_cast_view<bf16>().read(), qr0);
+                esimd::simd<uint32_t, 128> r1b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + 33u * 512u);
+                s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r1b.bit_cast_view<bf16>().read(), qr1);
+                esimd::simd<uint32_t, 128> r2b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + 34u * 512u);
+                s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r2b.bit_cast_view<bf16>().read(), qr2);
+                esimd::simd<uint32_t, 128> r3b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + 35u * 512u);
+                s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r3b.bit_cast_view<bf16>().read(), qr3);
+              }
+              esimd::slm_block_store<float, 128>(my_sc_base + static_cast<uint32_t>(lt) * 512u, s_part);
+            }
+            esimd::barrier();
+
+            if (row_uses_tile) {
+              esimd::simd<float, 16> sr = esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(lt) * 64u);
+#pragma unroll
+              for (int p = 1; p < 8; ++p) {
+                sr += esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(p * 512 + lt * 64));
+              }
+              sr *= a.scale;
+              const esimd::simd<int32_t, 16> k_idx = esimd::simd<int32_t, 16>(kb, 1);
+              const esimd::simd_mask<16> kv_valid = (k_idx <= my_pos);
+              sr.merge(esimd::simd<float, 16>(-1e30f), kv_valid == 0);
+              const float rmax = esimd_hmax16_mla(sr);
+              float alpha_my = 1.0f;
+              esimd::simd<bf16, 16> p_row(bf16(0.0f));
+              if (rmax > -1e29f) {
+                const float m_new = (m_my > rmax) ? m_my : rmax;
+                alpha_my = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_new))[0] : 0.0f;
+                esimd::simd<float, 16> pv = esimd::exp(sr - m_new);
+                pv.merge(esimd::simd<float, 16>(0.0f), kv_valid == 0);
+                const float psum = esimd_hsum16_mla(pv);
+                l_my = l_my * alpha_my + psum;
+                m_my = m_new;
+                p_row = esimd::simd<bf16, 16>(pv);
+              }
+              esimd::slm_block_store<bf16, 16>(my_p_base + static_cast<uint32_t>(lt) * 32u, p_row);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                           esimd::simd<float, 1>(alpha_my));
+            }
+            mla_coop_pack_v_vnni(tid, kSlmKVnniOff);
+            esimd::barrier();
+
+            if (row_uses_tile) {
+              const esimd::simd<bf16, 128> P_bf16 = esimd::slm_block_load<bf16, 128>(my_p_base);
+              const esimd::simd<float, 8> alpha8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+              for (int hi = 0; hi < 8; ++hi) {
+                const float al = float(alpha8[hi]);
+                o0.select<16, 1>(hi * 16) *= al;
+                o1.select<16, 1>(hi * 16) *= al;
+                o2.select<16, 1>(hi * 16) *= al;
+                o3.select<16, 1>(hi * 16) *= al;
+              }
+              mla_dpas_pv_vnni_64(kSlmKVnniOff, lt, P_bf16, o0, o1, o2, o3);
+            }
+            esimd::barrier();
+          }
+
+          if (active) {
+            const float sk = a.sinks[h0 + lt];
+            const float m_fin = (l_my > 0.0f && m_my > sk) ? m_my : sk;
+            const float a_o = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_fin))[0] : 0.0f;
+            const float a_s = esimd::exp(esimd::simd<float, 1>(sk - m_fin))[0];
+            const float inv_l_my = (l_my > 0.0f) ? (a_o / (l_my * a_o + a_s)) : 0.0f;
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                         esimd::simd<float, 1>(inv_l_my));
+          }
+          esimd::barrier();
+
+          if (active) {
+            const esimd::simd<float, 8> inv_l8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              const int hd = h0 + hi;
+              const float inv_l = float(inv_l8[hi]);
+              bf16 *oh = a.o_lat + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 512u + lt * 64;
+              esimd::block_store<bf16, 16>(oh + 0,  esimd::simd<bf16, 16>(o0.select<16, 1>(hi * 16) * inv_l));
+              esimd::block_store<bf16, 16>(oh + 16, esimd::simd<bf16, 16>(o1.select<16, 1>(hi * 16) * inv_l));
+              esimd::block_store<bf16, 16>(oh + 32, esimd::simd<bf16, 16>(o2.select<16, 1>(hi * 16) * inv_l));
+              esimd::block_store<bf16, 16>(oh + 48, esimd::simd<bf16, 16>(o3.select<16, 1>(hi * 16) * inv_l));
+            }
+          }
+        });
+  });
+}
+
+// v1.5.8 P4-B3: 3-Barrier Low-SLM (35,648 B -> 3 WGs = 96T/XeCore!) 8-Head DSA Prefill (skips K/V SLM bounce!).
+template <int CacheMode, bool SkipDenseQ4 = false>
+static void launch_hy41_mla_dsa_prefill_8h_lite(sycl::queue &q, const Hy41MlaXmxArgs &a) {
+  const int h_blocks = a.n_heads / 8;
+  const size_t total_wgs = static_cast<size_t>(a.rows) * static_cast<size_t>(h_blocks);
+  constexpr uint32_t kSlmKvBytes = 16u * kPfKvRowBytes;    // 18,944 B
+  constexpr uint32_t kSlmScoreOff = kSlmKvBytes;           // 18,944 B (+ 32 * 512 = 35,328 B)
+  constexpr uint32_t kSlmPOff = kSlmScoreOff + 16384u;     // 35,328 B (+ 320 B    = 35,648 B -> 3 WGs/Xe2 core!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaDsaPrefill8HLiteK<CacheMode + (SkipDenseQ4 ? 10 : 0)>>(
+        sycl::nd_range<1>(total_wgs * 32u, 32u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmPOff + 320u>();
+          const size_t wg = it.get_group(0);
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..31 (= lt)
+          const int lt = tid;
+          const int hb = static_cast<int>(wg % static_cast<size_t>(h_blocks));
+          const int r = static_cast<int>(wg / static_cast<size_t>(h_blocks));
+          if constexpr (SkipDenseQ4) {
+            if (mla_dsa_q4_dense_covers_block(a, r & ~3)) return;
+          }
+          const int h0 = hb * 8;
+          const int slot = a.slot_ids[r];
+          const int true_pos = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+          const int pos_clamped = (true_pos < a.max_ctx) ? true_pos : (a.max_ctx - 1);
+
+          const bool use_sp = (a.sparse_idx != nullptr) && (a.sparse_k > 0) && (pos_clamped + 1 > a.sparse_k);
+          const int t_count = use_sp ? a.sparse_k : (pos_clamped + 1);
+          const int32_t *sp_row = use_sp ? (a.sparse_idx + static_cast<size_t>(r) * static_cast<size_t>(a.sparse_k)) : nullptr;
+          const int n_tiles = (t_count + 15) / 16;
+
+          esimd::simd<bf16, 128> qp0;
+          esimd::simd<bf16, 128> qr0;
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const bf16 *qh = a.q_abs + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 576u;
+            qp0.select<16, 1>(hi * 16) = esimd::block_load<bf16, 16>(qh + lt * 16);
+            if (lt < 4) qr0.select<16, 1>(hi * 16) = esimd::block_load<bf16, 16>(qh + 512 + lt * 16);
+          }
+
+          esimd::simd<float, 128> o0(0.0f);
+          float m_my = -1e30f;
+          float l_my = 0.0f;
+
+          const size_t dsa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.max_ctx);
+          const int k_loc = tid >> 1;
+          const int khalf = tid & 1;
+          const uint32_t my_kv_slm = static_cast<uint32_t>(k_loc) * kPfKvRowBytes + static_cast<uint32_t>(khalf) * 576u;
+          const int c_off = khalf * 9;
+          const uint32_t my_dim_bytes = static_cast<uint32_t>(lt) * 32u;
+          const uint32_t my_rope_bytes = static_cast<uint32_t>(512 + lt * 16) * sizeof(bf16);
+
+          for (int tb = 0; tb < n_tiles; ++tb) {
+            const int kb = tb * 16;
+            const int idx_me = kb + k_loc;
+            int t_me = -1;
+            if (idx_me < t_count) {
+              const int cand = use_sp ? sp_row[idx_me] : idx_me;
+              if (cand >= 0 && cand <= pos_clamped) t_me = cand;
+            }
+            mla_dsa_dequant_kv_to_slm<CacheMode>(a, dsa_slot_base, t_me, khalf, c_off, my_kv_slm);
+            esimd::barrier();
+
+            // Direct bank-conflict-free SLM QK DPAS (skips K-transpose barrier + 18.4 KB SLM bounce!)
+            esimd::simd<float, 128> s_part(0.0f);
+            {
+              esimd::simd<uint32_t, 128> Bu32;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                Bu32.select<8, 16>(kv_i) = esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + my_dim_bytes);
+              }
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, Bu32.bit_cast_view<bf16>().read(), qp0);
+            }
+            if (lt < 4) {
+              esimd::simd<uint32_t, 128> Ru32;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                Ru32.select<8, 16>(kv_i) = esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + my_rope_bytes);
+              }
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, Ru32.bit_cast_view<bf16>().read(), qr0);
+            }
+            esimd::slm_block_store<float, 128>(kSlmScoreOff + static_cast<uint32_t>(lt) * 512u, s_part);
+            esimd::barrier();
+
+            // Pack our own 16-dim V tile into registers during softmax (ZERO SLM write/read bounce!)
+            esimd::simd<bf16, 256> Bv;
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              esimd::simd<bf16, 16> v0 = esimd::slm_block_load<bf16, 16>(static_cast<uint32_t>(kp * 2 + 0) * kPfKvRowBytes + my_dim_bytes);
+              esimd::simd<bf16, 16> v1 = esimd::slm_block_load<bf16, 16>(static_cast<uint32_t>(kp * 2 + 1) * kPfKvRowBytes + my_dim_bytes);
+              Bv.select<16, 2>(kp * 32 + 0) = v0;
+              Bv.select<16, 2>(kp * 32 + 1) = v1;
+            }
+            if (lt < 8) {
+              esimd::simd<float, 16> sr = esimd::slm_block_load<float, 16>(kSlmScoreOff + static_cast<uint32_t>(lt) * 64u);
+#pragma unroll
+              for (int p = 1; p < 32; ++p) {
+                sr += esimd::slm_block_load<float, 16>(kSlmScoreOff + static_cast<uint32_t>(p * 512 + lt * 64));
+              }
+              sr *= a.scale;
+              esimd::simd_mask<16> kv_valid(0);
+              if (use_sp) {
+                if (kb + 16 <= t_count) {
+                  esimd::simd<int32_t, 16> idx16 = esimd::block_load<int32_t, 16>(sp_row + kb);
+                  kv_valid = (idx16 >= 0) & (idx16 <= pos_clamped);
+                } else {
+                  for (int k = 0; k < 16; ++k) {
+                    if (kb + k < t_count) {
+                      const int c = sp_row[kb + k];
+                      if (c >= 0 && c <= pos_clamped) kv_valid[k] = 1;
+                    }
+                  }
+                }
+              } else {
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                  if (kb + k < t_count) kv_valid[k] = 1;
+                }
+              }
+              sr.merge(esimd::simd<float, 16>(-1e30f), kv_valid == 0);
+              const float rmax = esimd_hmax16_mla(sr);
+              float alpha_my = 1.0f;
+              esimd::simd<bf16, 16> p_row(bf16(0.0f));
+              if (rmax > -1e29f) {
+                const float m_new = (m_my > rmax) ? m_my : rmax;
+                alpha_my = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_new))[0] : 0.0f;
+                esimd::simd<float, 16> pv = esimd::exp(sr - m_new);
+                pv.merge(esimd::simd<float, 16>(0.0f), kv_valid == 0);
+                const float psum = esimd_hsum16_mla(pv);
+                l_my = l_my * alpha_my + psum;
+                m_my = m_new;
+                p_row = esimd::simd<bf16, 16>(pv);
+              }
+              esimd::slm_block_store<bf16, 16>(kSlmPOff + static_cast<uint32_t>(lt) * 32u, p_row);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(kSlmPOff + 256u + static_cast<uint32_t>(lt) * 4u),
+                                           esimd::simd<float, 1>(alpha_my));
+            }
+            esimd::barrier();
+
+            const esimd::simd<bf16, 128> P_bf16 = esimd::slm_block_load<bf16, 128>(kSlmPOff);
+            const esimd::simd<float, 8> alpha8 = esimd::slm_block_load<float, 8>(kSlmPOff + 256u);
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              o0.select<16, 1>(hi * 16) *= float(alpha8[hi]);
+            }
+            o0 = xmx::dpas<8, 8, float, float, bf16, bf16>(o0, Bv, P_bf16);
+            esimd::barrier();
+          }
+
+          if (lt < 8) {
+            const float sk = a.sinks[h0 + lt];
+            const float m_fin = (l_my > 0.0f && m_my > sk) ? m_my : sk;
+            const float a_o = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_fin))[0] : 0.0f;
+            const float a_s = esimd::exp(esimd::simd<float, 1>(sk - m_fin))[0];
+            const float inv_l_my = (l_my > 0.0f) ? (a_o / (l_my * a_o + a_s)) : 0.0f;
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(kSlmPOff + 256u + static_cast<uint32_t>(lt) * 4u),
+                                         esimd::simd<float, 1>(inv_l_my));
+          }
+          esimd::barrier();
+
+          const esimd::simd<float, 8> inv_l8 = esimd::slm_block_load<float, 8>(kSlmPOff + 256u);
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const float inv_l = float(inv_l8[hi]);
+            bf16 *oh = a.o_lat + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 512u + lt * 16;
+            esimd::block_store<bf16, 16>(oh, esimd::simd<bf16, 16>(o0.select<16, 1>(hi * 16) * inv_l));
+          }
+        });
+  });
+}
+
+template <int CacheMode>
+class Hy41MlaDsaPrefill16HVnniK;
+template <int CacheMode>
+class Hy41MlaDec16HK;
+template <int CacheMode>
+class Hy41MlaDec8HK;
+
+// v1.5.8 P4-B: 16-Head/WG DSA Prefill with full 32T cooperative VNNI-2 K-transpose + V-pack (54,400 B SLM <= 64 KiB,
+// 2 WGs x 32T = 64/64 threads/Xe2 core, 1-head-per-thread parallel softmax, 0 spills!). Hits TP=2 DSA (16 heads).
+template <int CacheMode, bool SkipDenseQ4 = false>
+static void launch_hy41_mla_dsa_prefill_16h_vnni(sycl::queue &q, const Hy41MlaXmxArgs &a) {
+  const int h_pairs = a.n_heads / 16;
+  const size_t total_wgs = static_cast<size_t>(a.rows) * static_cast<size_t>(h_pairs);
+  constexpr uint32_t kSlmKvBytes = 16u * kPfKvRowBytes;     // 18,944 B
+  constexpr uint32_t kSlmKVnniOff = kSlmKvBytes;            // 18,944 B (+ 18,432 B = 37,376 B)
+  constexpr uint32_t kSlmScoreOff = kSlmKVnniOff + 18432u;  // 37,376 B (+ 2 * 8192 = 53,760 B)
+  constexpr uint32_t kSlmPOff = kSlmScoreOff + 16384u;      // 53,760 B (+ 2 * 320  = 54,400 B <= 64 KiB!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaDsaPrefill16HVnniK<CacheMode + (SkipDenseQ4 ? 10 : 0)>>(
+        sycl::nd_range<1>(total_wgs * 32u, 32u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmPOff + 640u>();
+          const size_t wg = it.get_group(0);
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..31
+          const int hb = tid >> 4;                               // 0..1 (2 head-blocks of 8 = 16 heads)
+          const int lt = tid & 15;                               // 0..15 (32 latent dims/thread)
+          const int hp = static_cast<int>(wg % static_cast<size_t>(h_pairs));
+          const int r = static_cast<int>(wg / static_cast<size_t>(h_pairs));
+          if constexpr (SkipDenseQ4) {
+            if (mla_dsa_q4_dense_covers_block(a, r & ~3)) return;
+          }
+          const int h0 = (hp * 2 + hb) * 8;
+          const int slot = a.slot_ids[r];
+          const int true_pos = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+          const int pos_clamped = (true_pos < a.max_ctx) ? true_pos : (a.max_ctx - 1);
+
+          const bool use_sp = (a.sparse_idx != nullptr) && (a.sparse_k > 0) && (pos_clamped + 1 > a.sparse_k);
+          const int t_count = use_sp ? a.sparse_k : (pos_clamped + 1);
+          const int32_t *sp_row = use_sp ? (a.sparse_idx + static_cast<size_t>(r) * static_cast<size_t>(a.sparse_k)) : nullptr;
+          const int n_tiles = (t_count + 15) / 16;
+
+          esimd::simd<bf16, 128> qp0, qp1;
+          esimd::simd<bf16, 128> qr0, qr1;
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const bf16 *qh = a.q_abs + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 576u;
+            esimd::simd<bf16, 32> qv = esimd::block_load<bf16, 32>(qh + lt * 32);
+            qp0.select<16, 1>(hi * 16) = qv.select<16, 1>(0);
+            qp1.select<16, 1>(hi * 16) = qv.select<16, 1>(16);
+            if (lt < 2) {
+              esimd::simd<bf16, 32> rv = esimd::block_load<bf16, 32>(qh + 512 + lt * 32);
+              qr0.select<16, 1>(hi * 16) = rv.select<16, 1>(0);
+              qr1.select<16, 1>(hi * 16) = rv.select<16, 1>(16);
+            }
+          }
+
+          esimd::simd<float, 128> o0(0.0f), o1(0.0f);
+          float m_my = -1e30f;
+          float l_my = 0.0f;
+
+          const size_t dsa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.max_ctx);
+          const int k_loc = tid >> 1;
+          const int khalf = tid & 1;
+          const uint32_t my_kv_slm = static_cast<uint32_t>(k_loc) * kPfKvRowBytes + static_cast<uint32_t>(khalf) * 576u;
+          const uint32_t my_sc_base = kSlmScoreOff + static_cast<uint32_t>(hb) * 8192u;
+          const uint32_t my_p_base = kSlmPOff + static_cast<uint32_t>(hb) * 320u;
+          const int c_off = khalf * 9;
+
+          for (int tb = 0; tb < n_tiles; ++tb) {
+            const int kb = tb * 16;
+            const int idx_me = kb + k_loc;
+            int t_me = -1;
+            if (idx_me < t_count) {
+              const int cand = use_sp ? sp_row[idx_me] : idx_me;
+              if (cand >= 0 && cand <= pos_clamped) t_me = cand;
+            }
+            mla_dsa_dequant_kv_to_slm<CacheMode>(a, dsa_slot_base, t_me, khalf, c_off, my_kv_slm);
+            esimd::barrier();
+
+            // Cooperative 32-thread VNNI-2 K-transpose
+            for (int ks = tid; ks < 36; ks += 32) {
+              esimd::simd<uint32_t, 128> kt;
+              const uint32_t base_ks = static_cast<uint32_t>(ks) * 32u;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                esimd::simd<uint32_t, 8> row_u32 =
+                    esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + base_ks);
+                kt.select<8, 16>(kv_i) = row_u32;
+              }
+              esimd::slm_block_store<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(ks) * 512u, kt);
+            }
+            esimd::barrier();
+
+            esimd::simd<float, 128> s_part(0.0f);
+            esimd::simd<uint32_t, 128> b0 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 2 + 0) * 512u);
+            s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b0.bit_cast_view<bf16>().read(), qp0);
+            esimd::simd<uint32_t, 128> b1 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 2 + 1) * 512u);
+            s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b1.bit_cast_view<bf16>().read(), qp1);
+            if (lt < 2) {
+              esimd::simd<uint32_t, 128> r0b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(32 + lt * 2 + 0) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r0b.bit_cast_view<bf16>().read(), qr0);
+              esimd::simd<uint32_t, 128> r1b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(32 + lt * 2 + 1) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r1b.bit_cast_view<bf16>().read(), qr1);
+            }
+            esimd::slm_block_store<float, 128>(my_sc_base + static_cast<uint32_t>(lt) * 512u, s_part);
+            esimd::barrier();
+
+            if (lt < 8) {
+              esimd::simd<float, 16> sr = esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(lt) * 64u);
+#pragma unroll
+              for (int p = 1; p < 16; ++p) {
+                sr += esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(p * 512 + lt * 64));
+              }
+              sr *= a.scale;
+              esimd::simd_mask<16> kv_valid(0);
+              if (use_sp) {
+                if (kb + 16 <= t_count) {
+                  esimd::simd<int32_t, 16> idx16 = esimd::block_load<int32_t, 16>(sp_row + kb);
+                  kv_valid = (idx16 >= 0) & (idx16 <= pos_clamped);
+                } else {
+                  for (int k = 0; k < 16; ++k) {
+                    if (kb + k < t_count) {
+                      const int c = sp_row[kb + k];
+                      if (c >= 0 && c <= pos_clamped) kv_valid[k] = 1;
+                    }
+                  }
+                }
+              } else {
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                  if (kb + k < t_count) kv_valid[k] = 1;
+                }
+              }
+              sr.merge(esimd::simd<float, 16>(-1e30f), kv_valid == 0);
+              const float rmax = esimd_hmax16_mla(sr);
+              float alpha_my = 1.0f;
+              esimd::simd<bf16, 16> p_row(bf16(0.0f));
+              if (rmax > -1e29f) {
+                const float m_new = (m_my > rmax) ? m_my : rmax;
+                alpha_my = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_new))[0] : 0.0f;
+                esimd::simd<float, 16> pv = esimd::exp(sr - m_new);
+                pv.merge(esimd::simd<float, 16>(0.0f), kv_valid == 0);
+                const float psum = esimd_hsum16_mla(pv);
+                l_my = l_my * alpha_my + psum;
+                m_my = m_new;
+                p_row = esimd::simd<bf16, 16>(pv);
+              }
+              esimd::slm_block_store<bf16, 16>(my_p_base + static_cast<uint32_t>(lt) * 32u, p_row);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                           esimd::simd<float, 1>(alpha_my));
+            }
+            mla_coop_pack_v_vnni(tid, kSlmKVnniOff);
+            esimd::barrier();
+
+            const esimd::simd<bf16, 128> P_bf16 = esimd::slm_block_load<bf16, 128>(my_p_base);
+            const esimd::simd<float, 8> alpha8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              const float al = float(alpha8[hi]);
+              o0.select<16, 1>(hi * 16) *= al;
+              o1.select<16, 1>(hi * 16) *= al;
+            }
+            mla_dpas_pv_vnni_32(kSlmKVnniOff, lt, P_bf16, o0, o1);
+            esimd::barrier();
+          }
+
+          if (lt < 8) {
+            const float sk = a.sinks[h0 + lt];
+            const float m_fin = (l_my > 0.0f && m_my > sk) ? m_my : sk;
+            const float a_o = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_fin))[0] : 0.0f;
+            const float a_s = esimd::exp(esimd::simd<float, 1>(sk - m_fin))[0];
+            const float inv_l_my = (l_my > 0.0f) ? (a_o / (l_my * a_o + a_s)) : 0.0f;
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                         esimd::simd<float, 1>(inv_l_my));
+          }
+          esimd::barrier();
+
+          const esimd::simd<float, 8> inv_l8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const float inv_l = float(inv_l8[hi]);
+            bf16 *oh = a.o_lat + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 512u + lt * 32;
+            esimd::block_store<bf16, 16>(oh + 0,  esimd::simd<bf16, 16>(o0.select<16, 1>(hi * 16) * inv_l));
+            esimd::block_store<bf16, 16>(oh + 16, esimd::simd<bf16, 16>(o1.select<16, 1>(hi * 16) * inv_l));
+          }
+        });
+  });
+}
+
+// v1.5.8 P4-A: 16-Head/WG Decode Split-K FlashMLA (2 head-blocks x 16 lt = 32T/WG, 54,400 B SLM <= 64 KiB, 0 spills!).
+//   - Hits TP=2 DSA (12 layers, 16 heads) AND TP=4 SWA (30 layers, 16 heads) that previously fell off dec_32h!
+//   - Full 32T cooperative KV load/dequant + 32T VNNI-2 K-transpose + 32T VNNI-2 V-pack + 1H/T softmax!
+template <int CacheMode>
+static void launch_hy41_mla_dec_16h(sycl::queue &q, const Hy41MlaXmxArgs &a, bool skip_merge = false) {
+  const int h_pairs = a.n_heads / 16;
+  const int ns = a.n_splits;
+  const size_t total_wgs = static_cast<size_t>(a.rows) * static_cast<size_t>(h_pairs) * static_cast<size_t>(ns);
+  constexpr uint32_t kSlmKvBytes = 16u * kPfKvRowBytes;     // 18,944 B
+  constexpr uint32_t kSlmKVnniOff = kSlmKvBytes;            // 18,944 B (+ 18,432 B = 37,376 B)
+  constexpr uint32_t kSlmScoreOff = kSlmKVnniOff + 18432u;  // 37,376 B (+ 16,384 B = 53,760 B)
+  constexpr uint32_t kSlmPOff = kSlmScoreOff + 16384u;      // 53,760 B (+ 640 B    = 54,400 B <= 64 KiB!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaDec16HK<CacheMode>>(
+        sycl::nd_range<1>(total_wgs * 32u, 32u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmPOff + 640u>();
+          const size_t wg = it.get_group(0);
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..31
+          const int hb = tid >> 4;                               // 0..1 (2 head-blocks of 8 = 16 heads)
+          const int lt = tid & 15;                               // 0..15 (32 dims/thr; lt<8 owns head hi=lt)
+          const int r = static_cast<int>(wg % static_cast<size_t>(a.rows));
+          const size_t rem = wg / static_cast<size_t>(a.rows);
+          const int sp = static_cast<int>(rem % static_cast<size_t>(a.n_splits));
+          const int hp = static_cast<int>(rem / static_cast<size_t>(a.n_splits));
+          const int h0 = (hp * 2 + hb) * 8;
+
+          const int slot = a.slot_ids[r];
+          const int base_pos = a.positions[0];
+          const int true_pos = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+          const int pos_clamped = (true_pos < a.max_ctx) ? true_pos : (a.max_ctx - 1);
+          const bool has_tree = (a.tree_mask != nullptr);
+          const uint16_t mask_r = has_tree ? a.tree_mask[r] : 0u;
+
+          const bool use_sp = (!a.is_swa) && (a.sparse_idx != nullptr) && (a.sparse_k > 0) &&
+                              (pos_clamped + 1 > a.sparse_k);
+          const int t_begin = a.is_swa
+                                  ? ((pos_clamped + 1 > a.swa_window) ? (pos_clamped + 1 - a.swa_window) : 0)
+                                  : 0;
+          const int dense_end = has_tree
+                                    ? ((base_pos + a.rows < a.max_ctx) ? (base_pos + a.rows) : a.max_ctx)
+                                    : (pos_clamped + 1);
+          const int t_count = use_sp ? (has_tree ? (a.sparse_k + a.rows) : a.sparse_k)
+                                     : ((dense_end > t_begin) ? (dense_end - t_begin) : 0);
+          const int32_t *sp_row = use_sp ? (a.sparse_idx + static_cast<size_t>(r) * static_cast<size_t>(a.sparse_k)) : nullptr;
+
+          const int n_tiles = (t_count + 15) / 16;
+          const int tb_begin = (sp * n_tiles) / a.n_splits;
+          const int tb_end = ((sp + 1) * n_tiles) / a.n_splits;
+          if (tb_begin >= tb_end) {
+            if (lt < 8) {
+              const size_t rh_my = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + lt);
+              const size_t ml_off = (rh_my * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 2u;
+              a.split_ml[ml_off + 0] = -1e30f;
+              a.split_ml[ml_off + 1] = 0.0f;
+            }
+            return;
+          }
+
+          esimd::simd<bf16, 128> qp0, qp1;
+          esimd::simd<bf16, 128> qr0, qr1;
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const bf16 *qh = a.q_abs + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 576u;
+            esimd::simd<bf16, 32> qv = esimd::block_load<bf16, 32>(qh + lt * 32);
+            qp0.select<16, 1>(hi * 16) = qv.select<16, 1>(0);
+            qp1.select<16, 1>(hi * 16) = qv.select<16, 1>(16);
+            if (lt < 2) {
+              esimd::simd<bf16, 32> rv = esimd::block_load<bf16, 32>(qh + 512 + lt * 32);
+              qr0.select<16, 1>(hi * 16) = rv.select<16, 1>(0);
+              qr1.select<16, 1>(hi * 16) = rv.select<16, 1>(16);
+            }
+          }
+
+          esimd::simd<float, 128> o0(0.0f), o1(0.0f);
+          float m_my = -1e30f;
+          float l_my = 0.0f;
+
+          const size_t swa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.swa_ring_cap);
+          const size_t dsa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.max_ctx);
+          const int k_loc = tid >> 1;
+          const int khalf = tid & 1;
+          const uint32_t my_kv_slm = static_cast<uint32_t>(k_loc) * kPfKvRowBytes + static_cast<uint32_t>(khalf) * 576u;
+          const uint32_t my_sc_base = kSlmScoreOff + static_cast<uint32_t>(hb) * 8192u;
+          const uint32_t my_p_base = kSlmPOff + static_cast<uint32_t>(hb) * 320u;
+          const int c_off = khalf * 9;
+
+          auto resolve_t = [&](int idx, int &t_out) SYCL_ESIMD_FUNCTION -> bool {
+            if (idx >= t_count) { t_out = -1; return false; }
+            if (!has_tree) {
+              const int t = use_sp ? sp_row[idx] : (t_begin + idx);
+              t_out = t;
+              return (t >= 0 && t <= pos_clamped);
+            }
+            if (!use_sp) {
+              const int t = t_begin + idx;
+              t_out = t;
+              if (t < 0 || t >= a.max_ctx) return false;
+              if (t < base_pos) return true;
+              const int j = t - base_pos;
+              return (j < 16 && ((mask_r & (1u << j)) != 0u));
+            }
+            if (idx < a.sparse_k) {
+              const int t = sp_row[idx];
+              t_out = t;
+              return (t >= 0 && t < base_pos);
+            }
+            const int j = idx - a.sparse_k;
+            const int t = base_pos + j;
+            t_out = t;
+            return (j < 16 && t < a.max_ctx && ((mask_r & (1u << j)) != 0u));
+          };
+
+          for (int tb = tb_begin; tb < tb_end; ++tb) {
+            const int kb = tb * 16;
+            int t_me = -1;
+            const bool ok_me = resolve_t(kb + k_loc, t_me);
+            if (a.is_swa) {
+              if (ok_me) {
+                const bf16 *kv = a.swa_kv_bf16 + (swa_slot_base + static_cast<size_t>(t_me % a.swa_ring_cap)) * 576u + khalf * 288;
+                esimd::simd<bf16, 128> v0 = pf_block_load<bf16, 128, CacheMode>(kv + 0);
+                esimd::simd<bf16, 128> v1 = pf_block_load<bf16, 128, CacheMode>(kv + 128);
+                esimd::simd<bf16, 32>  v2 = pf_block_load<bf16, 32, CacheMode>(kv + 256);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 0u, v0);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 256u, v1);
+                esimd::slm_block_store<bf16, 32>(my_kv_slm + 512u, v2);
+              } else {
+                const esimd::simd<bf16, 128> z128(bf16(0.0f));
+                const esimd::simd<bf16, 32> z32(bf16(0.0f));
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 0u, z128);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 256u, z128);
+                esimd::slm_block_store<bf16, 32>(my_kv_slm + 512u, z32);
+              }
+            } else {
+              mla_dsa_dequant_kv_to_slm<CacheMode>(a, dsa_slot_base, ok_me ? t_me : -1, khalf, c_off, my_kv_slm);
+            }
+            esimd::barrier();
+
+            for (int ks = tid; ks < 36; ks += 32) {
+              esimd::simd<uint32_t, 128> kt;
+              const uint32_t base_ks = static_cast<uint32_t>(ks) * 32u;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                esimd::simd<uint32_t, 8> row_u32 =
+                    esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + base_ks);
+                kt.select<8, 16>(kv_i) = row_u32;
+              }
+              esimd::slm_block_store<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(ks) * 512u, kt);
+            }
+            esimd::barrier();
+
+            esimd::simd<float, 128> s_part(0.0f);
+            esimd::simd<uint32_t, 128> b0 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 2 + 0) * 512u);
+            s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b0.bit_cast_view<bf16>().read(), qp0);
+            esimd::simd<uint32_t, 128> b1 = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(lt * 2 + 1) * 512u);
+            s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, b1.bit_cast_view<bf16>().read(), qp1);
+            if (lt < 2) {
+              esimd::simd<uint32_t, 128> r0b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(32 + lt * 2 + 0) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r0b.bit_cast_view<bf16>().read(), qr0);
+              esimd::simd<uint32_t, 128> r1b = esimd::slm_block_load<uint32_t, 128>(kSlmKVnniOff + static_cast<uint32_t>(32 + lt * 2 + 1) * 512u);
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, r1b.bit_cast_view<bf16>().read(), qr1);
+            }
+            esimd::slm_block_store<float, 128>(my_sc_base + static_cast<uint32_t>(lt) * 512u, s_part);
+            esimd::barrier();
+
+            if (lt < 8) {
+              esimd::simd<float, 16> sr = esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(lt) * 64u);
+#pragma unroll
+              for (int p = 1; p < 16; ++p) {
+                sr += esimd::slm_block_load<float, 16>(my_sc_base + static_cast<uint32_t>(p * 512 + lt * 64));
+              }
+              sr *= a.scale;
+
+              esimd::simd_mask<16> kv_valid(0);
+#pragma unroll
+              for (int k = 0; k < 16; ++k) {
+                int tc = -1;
+                if (resolve_t(kb + k, tc)) kv_valid[k] = 1;
+              }
+              sr.merge(esimd::simd<float, 16>(-1e30f), kv_valid == 0);
+              const float rmax = esimd_hmax16_mla(sr);
+              float alpha_my = 1.0f;
+              esimd::simd<bf16, 16> p_row(bf16(0.0f));
+              if (rmax > -1e29f) {
+                const float m_new = (m_my > rmax) ? m_my : rmax;
+                alpha_my = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_new))[0] : 0.0f;
+                esimd::simd<float, 16> pv = esimd::exp(sr - m_new);
+                pv.merge(esimd::simd<float, 16>(0.0f), kv_valid == 0);
+                const float psum = esimd_hsum16_mla(pv);
+                l_my = l_my * alpha_my + psum;
+                m_my = m_new;
+                p_row = esimd::simd<bf16, 16>(pv);
+              }
+              esimd::slm_block_store<bf16, 16>(my_p_base + static_cast<uint32_t>(lt) * 32u, p_row);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                           esimd::simd<float, 1>(alpha_my));
+            }
+            mla_coop_pack_v_vnni(tid, kSlmKVnniOff);
+            esimd::barrier();
+
+            const esimd::simd<bf16, 128> P_bf16 = esimd::slm_block_load<bf16, 128>(my_p_base);
+            const esimd::simd<float, 8> alpha8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              const float al = float(alpha8[hi]);
+              o0.select<16, 1>(hi * 16) *= al;
+              o1.select<16, 1>(hi * 16) *= al;
+            }
+            mla_dpas_pv_vnni_32(kSlmKVnniOff, lt, P_bf16, o0, o1);
+            esimd::barrier();
+          }
+
+          if (lt < 8) {
+            const size_t rh_my = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + lt);
+            const size_t ml_off = (rh_my * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 2u;
+            a.split_ml[ml_off + 0] = m_my;
+            a.split_ml[ml_off + 1] = l_my;
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(my_p_base + 256u + static_cast<uint32_t>(lt) * 4u),
+                                         esimd::simd<float, 1>(l_my));
+          }
+          esimd::barrier();
+
+          const esimd::simd<float, 8> l8 = esimd::slm_block_load<float, 8>(my_p_base + 256u);
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            if (float(l8[hi]) > 0.0f) {
+              const size_t rh = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + hi);
+              float *dst = a.split_acc + (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 512u + lt * 32;
+              esimd::block_store<float, 16>(dst + 0,  o0.select<16, 1>(hi * 16));
+              esimd::block_store<float, 16>(dst + 16, o1.select<16, 1>(hi * 16));
+            }
+          }
+        });
+  });
+  if (!skip_merge) launch_hy41_mla_xmx_merge(q, a);
+}
+
+// v1.5.8 P4-A: 8-Head/WG Decode Split-K FlashMLA (1 head-block x 32 lt = 32T/WG, 35,648 B SLM -> 3 WGs/Xe2 core!).
+//   - Hits TP=4 DSA (12 layers, 8 heads) that previously fell off dec_32h into legacy 8T launch_hy41_mla_xmx<true>!
+//   - 3-barrier direct bank-conflict-free SLM QK + register-packed Bv (zero K/V SLM bounce, 96T/Xe2 core, 0 spills!).
+template <int CacheMode>
+static void launch_hy41_mla_dec_8h(sycl::queue &q, const Hy41MlaXmxArgs &a, bool skip_merge = false) {
+  const int h_blocks = a.n_heads / 8;
+  const int ns = a.n_splits;
+  const size_t total_wgs = static_cast<size_t>(a.rows) * static_cast<size_t>(h_blocks) * static_cast<size_t>(ns);
+  constexpr uint32_t kSlmKvBytes = 16u * kPfKvRowBytes;    // 18,944 B
+  constexpr uint32_t kSlmScoreOff = kSlmKvBytes;           // 18,944 B (+ 32 * 512 = 35,328 B)
+  constexpr uint32_t kSlmPOff = kSlmScoreOff + 16384u;     // 35,328 B (+ 320 B    = 35,648 B -> 3 WGs/Xe2 core!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaDec8HK<CacheMode>>(
+        sycl::nd_range<1>(total_wgs * 32u, 32u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmPOff + 320u>();
+          const size_t wg = it.get_group(0);
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..31 (= lt: 16 dims/thr; lt<8 owns head hi=lt)
+          const int lt = tid;
+          const int r = static_cast<int>(wg % static_cast<size_t>(a.rows));
+          const size_t rem = wg / static_cast<size_t>(a.rows);
+          const int sp = static_cast<int>(rem % static_cast<size_t>(a.n_splits));
+          const int hb = static_cast<int>(rem / static_cast<size_t>(a.n_splits));
+          const int h0 = hb * 8;
+
+          const int slot = a.slot_ids[r];
+          const int base_pos = a.positions[0];
+          const int true_pos = a.rope_positions ? a.rope_positions[r] : a.positions[r];
+          const int pos_clamped = (true_pos < a.max_ctx) ? true_pos : (a.max_ctx - 1);
+          const bool has_tree = (a.tree_mask != nullptr);
+          const uint16_t mask_r = has_tree ? a.tree_mask[r] : 0u;
+
+          const bool use_sp = (!a.is_swa) && (a.sparse_idx != nullptr) && (a.sparse_k > 0) &&
+                              (pos_clamped + 1 > a.sparse_k);
+          const int t_begin = a.is_swa
+                                  ? ((pos_clamped + 1 > a.swa_window) ? (pos_clamped + 1 - a.swa_window) : 0)
+                                  : 0;
+          const int dense_end = has_tree
+                                    ? ((base_pos + a.rows < a.max_ctx) ? (base_pos + a.rows) : a.max_ctx)
+                                    : (pos_clamped + 1);
+          const int t_count = use_sp ? (has_tree ? (a.sparse_k + a.rows) : a.sparse_k)
+                                     : ((dense_end > t_begin) ? (dense_end - t_begin) : 0);
+          const int32_t *sp_row = use_sp ? (a.sparse_idx + static_cast<size_t>(r) * static_cast<size_t>(a.sparse_k)) : nullptr;
+
+          const int n_tiles = (t_count + 15) / 16;
+          const int tb_begin = (sp * n_tiles) / a.n_splits;
+          const int tb_end = ((sp + 1) * n_tiles) / a.n_splits;
+          if (tb_begin >= tb_end) {
+            if (lt < 8) {
+              const size_t rh_my = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + lt);
+              const size_t ml_off = (rh_my * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 2u;
+              a.split_ml[ml_off + 0] = -1e30f;
+              a.split_ml[ml_off + 1] = 0.0f;
+            }
+            return;
+          }
+
+          esimd::simd<bf16, 128> qp0;
+          esimd::simd<bf16, 128> qr0;
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            const int hd = h0 + hi;
+            const bf16 *qh = a.q_abs + (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 576u;
+            qp0.select<16, 1>(hi * 16) = esimd::block_load<bf16, 16>(qh + lt * 16);
+            if (lt < 4) {
+              qr0.select<16, 1>(hi * 16) = esimd::block_load<bf16, 16>(qh + 512 + lt * 16);
+            }
+          }
+
+          esimd::simd<float, 128> o0(0.0f);
+          float m_my = -1e30f;
+          float l_my = 0.0f;
+
+          const size_t swa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.swa_ring_cap);
+          const size_t dsa_slot_base = static_cast<size_t>(slot) * static_cast<size_t>(a.max_ctx);
+          const int k_loc = tid >> 1;
+          const int khalf = tid & 1;
+          const uint32_t my_kv_slm = static_cast<uint32_t>(k_loc) * kPfKvRowBytes + static_cast<uint32_t>(khalf) * 576u;
+          const int c_off = khalf * 9;
+          const uint32_t my_dim_bytes = static_cast<uint32_t>(lt) * 32u;
+          const uint32_t my_rope_bytes = static_cast<uint32_t>(512 + lt * 16) * sizeof(bf16);
+
+          auto resolve_t = [&](int idx, int &t_out) SYCL_ESIMD_FUNCTION -> bool {
+            if (idx >= t_count) { t_out = -1; return false; }
+            if (!has_tree) {
+              const int t = use_sp ? sp_row[idx] : (t_begin + idx);
+              t_out = t;
+              return (t >= 0 && t <= pos_clamped);
+            }
+            if (!use_sp) {
+              const int t = t_begin + idx;
+              t_out = t;
+              if (t < 0 || t >= a.max_ctx) return false;
+              if (t < base_pos) return true;
+              const int j = t - base_pos;
+              return (j < 16 && ((mask_r & (1u << j)) != 0u));
+            }
+            if (idx < a.sparse_k) {
+              const int t = sp_row[idx];
+              t_out = t;
+              return (t >= 0 && t < base_pos);
+            }
+            const int j = idx - a.sparse_k;
+            const int t = base_pos + j;
+            t_out = t;
+            return (j < 16 && t < a.max_ctx && ((mask_r & (1u << j)) != 0u));
+          };
+
+          for (int tb = tb_begin; tb < tb_end; ++tb) {
+            const int kb = tb * 16;
+            int t_me = -1;
+            const bool ok_me = resolve_t(kb + k_loc, t_me);
+            if (a.is_swa) {
+              if (ok_me) {
+                const bf16 *kv = a.swa_kv_bf16 + (swa_slot_base + static_cast<size_t>(t_me % a.swa_ring_cap)) * 576u + khalf * 288;
+                esimd::simd<bf16, 128> v0 = pf_block_load<bf16, 128, CacheMode>(kv + 0);
+                esimd::simd<bf16, 128> v1 = pf_block_load<bf16, 128, CacheMode>(kv + 128);
+                esimd::simd<bf16, 32>  v2 = pf_block_load<bf16, 32, CacheMode>(kv + 256);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 0u, v0);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 256u, v1);
+                esimd::slm_block_store<bf16, 32>(my_kv_slm + 512u, v2);
+              } else {
+                const esimd::simd<bf16, 128> z128(bf16(0.0f));
+                const esimd::simd<bf16, 32> z32(bf16(0.0f));
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 0u, z128);
+                esimd::slm_block_store<bf16, 128>(my_kv_slm + 256u, z128);
+                esimd::slm_block_store<bf16, 32>(my_kv_slm + 512u, z32);
+              }
+            } else {
+              mla_dsa_dequant_kv_to_slm<CacheMode>(a, dsa_slot_base, ok_me ? t_me : -1, khalf, c_off, my_kv_slm);
+            }
+            esimd::barrier();
+
+            esimd::simd<float, 128> s_part(0.0f);
+            {
+              esimd::simd<uint32_t, 128> Bu32;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                Bu32.select<8, 16>(kv_i) = esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + my_dim_bytes);
+              }
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, Bu32.bit_cast_view<bf16>().read(), qp0);
+            }
+            if (lt < 4) {
+              esimd::simd<uint32_t, 128> Ru32;
+#pragma unroll
+              for (int kv_i = 0; kv_i < 16; ++kv_i) {
+                Ru32.select<8, 16>(kv_i) = esimd::slm_block_load<uint32_t, 8>(static_cast<uint32_t>(kv_i) * kPfKvRowBytes + my_rope_bytes);
+              }
+              s_part = xmx::dpas<8, 8, float, float, bf16, bf16>(s_part, Ru32.bit_cast_view<bf16>().read(), qr0);
+            }
+            esimd::slm_block_store<float, 128>(kSlmScoreOff + static_cast<uint32_t>(lt) * 512u, s_part);
+            esimd::barrier();
+
+            esimd::simd<bf16, 256> Bv;
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              esimd::simd<bf16, 16> v0 = esimd::slm_block_load<bf16, 16>(static_cast<uint32_t>(kp * 2 + 0) * kPfKvRowBytes + my_dim_bytes);
+              esimd::simd<bf16, 16> v1 = esimd::slm_block_load<bf16, 16>(static_cast<uint32_t>(kp * 2 + 1) * kPfKvRowBytes + my_dim_bytes);
+              Bv.select<16, 2>(kp * 32 + 0) = v0;
+              Bv.select<16, 2>(kp * 32 + 1) = v1;
+            }
+            if (lt < 8) {
+              esimd::simd<float, 16> sr = esimd::slm_block_load<float, 16>(kSlmScoreOff + static_cast<uint32_t>(lt) * 64u);
+#pragma unroll
+              for (int p = 1; p < 32; ++p) {
+                sr += esimd::slm_block_load<float, 16>(kSlmScoreOff + static_cast<uint32_t>(p * 512 + lt * 64));
+              }
+              sr *= a.scale;
+
+              esimd::simd_mask<16> kv_valid(0);
+#pragma unroll
+              for (int k = 0; k < 16; ++k) {
+                int tc = -1;
+                if (resolve_t(kb + k, tc)) kv_valid[k] = 1;
+              }
+              sr.merge(esimd::simd<float, 16>(-1e30f), kv_valid == 0);
+              const float rmax = esimd_hmax16_mla(sr);
+              float alpha_my = 1.0f;
+              esimd::simd<bf16, 16> p_row(bf16(0.0f));
+              if (rmax > -1e29f) {
+                const float m_new = (m_my > rmax) ? m_my : rmax;
+                alpha_my = (l_my > 0.0f) ? esimd::exp(esimd::simd<float, 1>(m_my - m_new))[0] : 0.0f;
+                esimd::simd<float, 16> pv = esimd::exp(sr - m_new);
+                pv.merge(esimd::simd<float, 16>(0.0f), kv_valid == 0);
+                const float psum = esimd_hsum16_mla(pv);
+                l_my = l_my * alpha_my + psum;
+                m_my = m_new;
+                p_row = esimd::simd<bf16, 16>(pv);
+              }
+              esimd::slm_block_store<bf16, 16>(kSlmPOff + static_cast<uint32_t>(lt) * 32u, p_row);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(kSlmPOff + 256u + static_cast<uint32_t>(lt) * 4u),
+                                           esimd::simd<float, 1>(alpha_my));
+            }
+            esimd::barrier();
+
+            const esimd::simd<bf16, 128> P_bf16 = esimd::slm_block_load<bf16, 128>(kSlmPOff);
+            const esimd::simd<float, 8> alpha8 = esimd::slm_block_load<float, 8>(kSlmPOff + 256u);
+#pragma unroll
+            for (int hi = 0; hi < 8; ++hi) {
+              o0.select<16, 1>(hi * 16) *= float(alpha8[hi]);
+            }
+            o0 = xmx::dpas<8, 8, float, float, bf16, bf16>(o0, Bv, P_bf16);
+            esimd::barrier();
+          }
+
+          if (lt < 8) {
+            const size_t rh_my = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + lt);
+            const size_t ml_off = (rh_my * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 2u;
+            a.split_ml[ml_off + 0] = m_my;
+            a.split_ml[ml_off + 1] = l_my;
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(kSlmPOff + 256u + static_cast<uint32_t>(lt) * 4u),
+                                         esimd::simd<float, 1>(l_my));
+          }
+          esimd::barrier();
+
+          const esimd::simd<float, 8> l8 = esimd::slm_block_load<float, 8>(kSlmPOff + 256u);
+#pragma unroll
+          for (int hi = 0; hi < 8; ++hi) {
+            if (float(l8[hi]) > 0.0f) {
+              const size_t rh = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(h0 + hi);
+              float *dst = a.split_acc + (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 512u + lt * 16;
+              esimd::block_store<float, 16>(dst, o0.select<16, 1>(hi * 16));
+            }
+          }
+        });
+  });
+  if (!skip_merge) launch_hy41_mla_xmx_merge(q, a);
+}
+
 void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_rank, int qk_rope,
                                const bf16 *q_abs_576, const float *sinks_local,
                                const int32_t *slot_ids, const int32_t *positions,
@@ -5885,11 +6975,15 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
   //   - Prefill rows>16: Lever 5 0-barrier/0-SLM cooperative V_vnni pack!
   static const bool use_dec_xmx = env_flag_on("XEN_HY41_DEC_ATTN_XMX", true);
   static const bool use_dec_mla_32h = env_flag_on("XEN_HY41_DEC_MLA_32H", true);
+  static const bool use_dec_mla_16h = env_flag_on("XEN_HY41_DEC_MLA_16H", true);
+  static const bool use_dec_mla_8h = env_flag_on("XEN_HY41_DEC_MLA_8H", true);
   static const bool use_pf_xmx = env_flag_on("XEN_HY41_PF_ATTN_XMX", true);
   if (kv_rank == 512 && qk_rope == 64) {
     const bool want_tree = (tree_mask != nullptr);
     if (rows <= 8 && (use_dec_xmx || want_tree) && split_acc != nullptr && split_ml != nullptr) {
       const bool do_32h = use_dec_mla_32h && ((n_heads % 32) == 0);
+      const bool do_16h = !do_32h && use_dec_mla_16h && ((n_heads % 16) == 0);
+      const bool do_8h = !do_32h && !do_16h && use_dec_mla_8h && ((n_heads % 8) == 0);
       const int n_splits = (rows == 1) ? 16 : ((rows <= 4) ? 8 : 4);
       const Hy41MlaXmxArgs a{
           q_abs_576, sinks_local, slot_ids, positions, rope_positions, tree_mask,
@@ -5900,6 +6994,12 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
       if (do_32h) {
         if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_dec_32h<3>(q, a, skip_merge);
         else launch_hy41_mla_dec_32h<0>(q, a, skip_merge);
+      } else if (do_16h) {
+        if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_dec_16h<3>(q, a, skip_merge);
+        else launch_hy41_mla_dec_16h<0>(q, a, skip_merge);
+      } else if (do_8h) {
+        if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_dec_8h<3>(q, a, skip_merge);
+        else launch_hy41_mla_dec_8h<0>(q, a, skip_merge);
       } else {
         launch_hy41_mla_xmx<true>(q, a, skip_merge);
       }
@@ -5915,15 +7015,47 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
           1, 1, 1.0f / std::sqrt(256.0f)};
       static const bool use_pf_dsa_32h = env_flag_on("XEN_HY41_PF_DSA_32H", true);
       static const bool use_pf_dsa_16h = env_flag_on("XEN_HY41_PF_DSA_16H", true);
+      static const bool use_pf_dsa_16h_vnni = env_flag_on("XEN_HY41_PF_DSA_16H_VNNI", true);
+      static const bool use_pf_dsa_8h = env_flag_on("XEN_HY41_PF_DSA_8H", true);
+      static const bool use_pf_dsa_q4_dense = env_flag_on("XEN_HY41_PF_DSA_Q4_DENSE", true);
+      const bool cm3 = (hy41_pf_cache_mode(q, true, true) == 3);
       if (rows > 16 && is_swa && !want_tree && use_pf_mla_q4) {
-        if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_swa_prefill_q4<3>(q, a);
+        if (cm3) launch_hy41_mla_swa_prefill_q4<3>(q, a);
         else launch_hy41_mla_swa_prefill_q4<0>(q, a);
       } else if (rows > 16 && !is_swa && !want_tree && use_pf_dsa_32h && (n_heads % 32 == 0)) {
-        if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_dsa_prefill_32h<3>(q, a);
+        if (cm3) launch_hy41_mla_dsa_prefill_32h<3>(q, a);
         else launch_hy41_mla_dsa_prefill_32h<0>(q, a);
       } else if (rows > 16 && !is_swa && !want_tree && use_pf_dsa_16h && (n_heads % 16 == 0)) {
-        if (hy41_pf_cache_mode(q, true, true) == 3) launch_hy41_mla_dsa_prefill_16h<3>(q, a);
-        else launch_hy41_mla_dsa_prefill_16h<0>(q, a);
+        if (use_pf_dsa_16h_vnni) {
+          if (use_pf_dsa_q4_dense) {
+            if (cm3) {
+              launch_hy41_mla_dsa_prefill_q4_dense<3>(q, a);
+              launch_hy41_mla_dsa_prefill_16h_vnni<3, true>(q, a);
+            } else {
+              launch_hy41_mla_dsa_prefill_q4_dense<0>(q, a);
+              launch_hy41_mla_dsa_prefill_16h_vnni<0, true>(q, a);
+            }
+          } else {
+            if (cm3) launch_hy41_mla_dsa_prefill_16h_vnni<3, false>(q, a);
+            else launch_hy41_mla_dsa_prefill_16h_vnni<0, false>(q, a);
+          }
+        } else {
+          if (cm3) launch_hy41_mla_dsa_prefill_16h<3>(q, a);
+          else launch_hy41_mla_dsa_prefill_16h<0>(q, a);
+        }
+      } else if (rows > 16 && !is_swa && !want_tree && use_pf_dsa_8h && (n_heads % 8 == 0)) {
+        if (use_pf_dsa_q4_dense) {
+          if (cm3) {
+            launch_hy41_mla_dsa_prefill_q4_dense<3>(q, a);
+            launch_hy41_mla_dsa_prefill_8h_lite<3, true>(q, a);
+          } else {
+            launch_hy41_mla_dsa_prefill_q4_dense<0>(q, a);
+            launch_hy41_mla_dsa_prefill_8h_lite<0, true>(q, a);
+          }
+        } else {
+          if (cm3) launch_hy41_mla_dsa_prefill_8h_lite<3, false>(q, a);
+          else launch_hy41_mla_dsa_prefill_8h_lite<0, false>(q, a);
+        }
       } else {
         launch_hy41_mla_xmx<false>(q, a);
       }
