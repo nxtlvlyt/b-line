@@ -109,6 +109,10 @@ bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *
     if (err) *err = "no spill directory given";
     return false;
   }
+  if (!kv_shared()) {
+    if (err) *err = "kv spill requires a shared KV pool (--kv-pool-tokens > 0 or auto)";
+    return false;
+  }
   if (!spill_.open(dir, cap_bytes, err)) return false;
   const model::KvSpillConfig cfg = model::kv_spill_config_from_env();
   spill_batch_ = cfg.batch;

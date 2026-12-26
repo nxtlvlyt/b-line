@@ -185,6 +185,10 @@ bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *
     if (err) *err = "no spill directory given";
     return false;
   }
+  if (!kv_shared()) {
+    if (err) *err = "kv spill requires a shared KV pool (--kv-pool-tokens > 0 or auto)";
+    return false;
+  }
   std::string e;
   if (!spill_.open(dir, cap_bytes, &e)) {
     if (err) *err = e;
