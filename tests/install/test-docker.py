@@ -92,6 +92,9 @@ check("Dockerfile: stages bline-* symlinks (bline-server, bline-bench) into /sta
       "-type l" in df and "-name 'bline-*'" in df, df)
 check("Dockerfile: runtime stage verifies build/bline-server and build/xenithium-server",
       "test -x build/bline-server && test -x build/xenithium-server" in runtime, runtime)
+check("Dockerfile: serializes Ninja link pool and excludes raw check/xrv GPU test binaries from /stage/build/",
+      "-DCMAKE_JOB_POOLS=link=1 -DCMAKE_JOB_POOL_LINK=link" in df
+      and "! -name 'xenithium-check-*'" in df and "! -name 'xenithium-xrv-*'" in df, df)
 
 # ---- compose.yaml --------------------------------------------------------------------------------------------------
 check("compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:latest}",
@@ -163,8 +166,11 @@ for ref in ("ghcr.io/nxtlvlyt/b-line", "DOCKER_BUILDKIT", "GITHUB_TOKEN", "${{ g
             "org.opencontainers.image", "LICENSE", "NOTICE", "build/bline-server", ":latest",
             "docker run --rm --entrypoint python3 \"$img\" -I scripts/bline-ui.py --help"):
     check("docker-image.yml: references %r" % ref, ref in ghwf, ghwf)
-check("docker-image.yml: :latest only on non-prerelease v* tags",
-      re.search(r"(?m)\s+v\*-\*\)", ghwf) is not None and "no :latest" in ghwf, ghwf)
+check("docker-image.yml: :latest only on canonical vX.Y.Z release tags (no prerelease or scratch tags)",
+      re.search(r"(?m)\s+v\*-\*\)", ghwf) is not None
+      and "v[0-9]*.[0-9]*.[0-9]*)" in ghwf
+      and "^v[0-9]+\\.[0-9]+\\.[0-9]+$" in ghwf
+      and "no :latest" in ghwf, ghwf)
 gh_hits = [l for l in ghwf.splitlines() if secret_like.search(l)]
 check("docker-image.yml: zero hardcoded secrets", not gh_hits, gh_hits)
 

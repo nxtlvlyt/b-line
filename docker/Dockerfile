@@ -45,13 +45,14 @@ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 # binaries so CI runners stay fast and within disk/RAM limits. Every host test is a hard gate: any failure aborts.
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
       cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_JOB_POOLS=link=1 -DCMAKE_JOB_POOL_LINK=link \
         -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" -DXENITHIUM_BUILD_GPU_TESTS=OFF -DXENITHIUM_LINK_JOBS="${XEN_LINK_JOBS}"; \
       cmake --build build -j "$(nproc)"; \
       ctest --test-dir build -L host --output-on-failure'
 # What the runtime image takes: the tools, bline-* symlinks (bline-server, bline-bench), and the shared libraries from build/.
 RUN mkdir -p /stage/build && \
     find build -maxdepth 1 \( -type f -o -type l \) \
-      \( -name 'xenithium-*' ! -name 'xenithium-test-*' -o -name 'bline-*' ! -name 'bline-test-*' -o -name '*.so' \) \
+      \( -name 'xenithium-*' ! -name 'xenithium-test-*' ! -name 'xenithium-check-*' ! -name 'xenithium-xrv-*' -o -name 'bline-*' ! -name 'bline-test-*' -o -name '*.so' \) \
       -exec cp -a {} /stage/build/ \; && \
     ls -la /stage/build
 

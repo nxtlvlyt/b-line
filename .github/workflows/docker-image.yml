@@ -124,11 +124,15 @@ jobs:
             v*-*)
               echo "tag $tag carries a pre-release suffix: pushing it only, no :latest"
               ;;
-            v*)
-              docker tag "${IMAGE}:${tag}" "${IMAGE}:latest"
-              docker push "${IMAGE}:latest"
+            v[0-9]*.[0-9]*.[0-9]*)
+              if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                docker tag "${IMAGE}:${tag}" "${IMAGE}:latest"
+                docker push "${IMAGE}:latest"
+              else
+                echo "tag $tag is not a canonical vX.Y.Z release tag: pushing it only, no :latest"
+              fi
               ;;
             *)
-              echo "tag $tag is not a v* release tag: pushing it only, no :latest"
+              echo "tag $tag is not a canonical vX.Y.Z release tag: pushing it only, no :latest"
               ;;
           esac
