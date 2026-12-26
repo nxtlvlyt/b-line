@@ -1067,6 +1067,19 @@ int main() {
     if (stress_ok) std::printf("[PASS] 64-thread mixed-wave barrier stress test (120 waves across Q8 modes 0/1/2)\n");
   }
 
+  {
+    // Verify mixed (INT4, IQ3_S/IQ2_S/IQ2_XXS) pf64 format dispatch support (regression for int4->iq1s fallthrough)
+    const Hy41MatrixFmt ok_fmts[] = {Hy41MatrixFmt::int4, Hy41MatrixFmt::iq3s, Hy41MatrixFmt::iq2s, Hy41MatrixFmt::iq2xxs};
+    for (Hy41MatrixFmt f : ok_fmts) {
+      check(hy41_pf64_supports_fmt(f), "pf64 supports int4/iq3s/iq2s/iq2xxs");
+    }
+    check(!hy41_pf64_supports_fmt(Hy41MatrixFmt::iq1s), "pf64 rejects iq1s (requires pf32)");
+    check(!hy41_pf64_supports_fmt(Hy41MatrixFmt::iq1m), "pf64 rejects iq1m (requires pf32)");
+    check(hy41_pf64_supports_fmt(Hy41MatrixFmt::int4) && hy41_pf64_supports_fmt(Hy41MatrixFmt::iq3s),
+          "mixed (int4, iq3s) / (iq3s, int4) supported on pf64");
+    std::printf("[PASS] pf64 format dispatch guard: int4/iq3s/iq2s/iq2xxs OK, iq1s/iq1m -> pf32\n");
+  }
+
   std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

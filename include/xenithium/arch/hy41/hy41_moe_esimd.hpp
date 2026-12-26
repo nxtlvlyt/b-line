@@ -352,6 +352,20 @@ void k_hy41_moe_int4_soa16_prefill64_xmx(sycl::queue &q, int total_rows, int n_j
                                          bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0,
                                          int hadamard_block = 0);
 
+inline bool hy41_pf64_supports_fmt(Hy41MatrixFmt fmt) {
+  switch (fmt) {
+    case Hy41MatrixFmt::int4:
+    case Hy41MatrixFmt::iq3s:
+    case Hy41MatrixFmt::iq2s:
+    case Hy41MatrixFmt::iq2xxs:
+      return true;
+    case Hy41MatrixFmt::iq1s:
+    case Hy41MatrixFmt::iq1m:
+      return false;
+  }
+  return false;
+}
+
 void k_hy41_moe_mixed_prefill64_xmx(sycl::queue &q, int total_rows, int n_jobs,
                                     int moe_hidden, int moe_inter,
                                     Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,

@@ -6509,11 +6509,11 @@ void k_hy41_moe_mixed_prefill64_xmx(sycl::queue &q, int total_rows, int n_jobs,
   sycl::event ev_gu;
   switch (gu_fmt) {
     case Hy41MatrixFmt::int4:
+      ev_gu = submit_int4_pf64_gu_stage(q, n_jobs, moe_hidden, moe_inter, lat_in, int4_jobs_dev, swiglu_limit, act_scratch);
+      break;
     case Hy41MatrixFmt::iq1s:
     case Hy41MatrixFmt::iq1m:
       throw std::invalid_argument("k_hy41_moe_mixed_prefill64_xmx: IQ1_S/IQ1_M require Pf32");
-      ev_gu = submit_int4_pf64_gu_stage(q, n_jobs, moe_hidden, moe_inter, lat_in, int4_jobs_dev, swiglu_limit, act_scratch);
-      break;
     case Hy41MatrixFmt::iq3s:
       ev_gu = can_s8_iq3s
                   ? submit_iq_pf64_gu_s8<4>(q, n_jobs, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch)
@@ -6535,11 +6535,11 @@ void k_hy41_moe_mixed_prefill64_xmx(sycl::queue &q, int total_rows, int n_jobs,
   sycl::event ev_dn;
   switch (dn_fmt) {
     case Hy41MatrixFmt::int4:
+      ev_dn = submit_int4_pf64_dn_stage(q, n_jobs, moe_hidden, moe_inter, act_scratch, int4_jobs_dev, part_scratch, ev_gu);
+      break;
     case Hy41MatrixFmt::iq1s:
     case Hy41MatrixFmt::iq1m:
       throw std::invalid_argument("k_hy41_moe_mixed_prefill64_xmx: IQ1_S/IQ1_M require Pf32");
-      ev_dn = submit_int4_pf64_dn_stage(q, n_jobs, moe_hidden, moe_inter, act_scratch, int4_jobs_dev, part_scratch, ev_gu);
-      break;
     case Hy41MatrixFmt::iq3s:
       ev_dn = can_s8_iq3s
                   ? submit_iq_pf64_dn_s8<4>(q, n_jobs, moe_hidden, moe_inter, *tables, act_scratch, iq_jobs_dev, part_scratch, ev_gu)
