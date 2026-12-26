@@ -947,7 +947,7 @@ struct EngineModel::Impl {
         mlp_il_max = std::max(mlp_il_max, mlp_il[static_cast<size_t>(c)]);
         mlp_il_min = std::min(mlp_il_min, mlp_il[static_cast<size_t>(c)]);
       }
-      rows_max = std::max({1, std::min(2048, opts.prefill_chunk), num_slots, opts.drafter_dir.empty() ? 1 : step_rows});
+      rows_max = std::max({1, std::min(4096, opts.prefill_chunk), num_slots, opts.drafter_dir.empty() ? 1 : step_rows});
       stats.rows_max = rows_max;
       {
         const char *pe = std::getenv("XEN_MUSE_PARTS");
@@ -3505,7 +3505,7 @@ void EngineModel::begin(int slot) {
 
 int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int tp, bool with_drafter) {
   const int C = std::max(1, tp);
-  const int rows = std::max(1, std::min(2048, prefill_chunk));
+  const int rows = std::max(1, std::min(4096, prefill_chunk));
   const int64_t ring_pages = (c.sliding_window + rows - 2) / 64 + 2;
   const int64_t hkv_l = std::max(1, c.kv_heads / C);
   const int64_t n = ring_pages * 64 * hkv_l * c.head_dim;

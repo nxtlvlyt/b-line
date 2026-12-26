@@ -96,7 +96,7 @@ void check(const serve::Options &o) {
   }
 }
 
-int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 4096) : 1024; }
 
 bool is_tp2_row(const serve::Options &o) {
   return resolve_muse_tp2_row_policy(o.tp, muse_needs_col_split(o), std::getenv("XEN_MUSE_TP2_ROW")).row_split;
