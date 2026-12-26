@@ -766,16 +766,21 @@ table.models th { color: var(--faint); font-size: 11.5px; text-transform: upperc
 .model-card { display: flex; flex-direction: column; gap: 7px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--panel-2); padding: 12px 13px; }
 .model-card h3 { margin: 0; font-size: 14.5px; }
 .model-sub { font-size: 12px; color: var(--faint); font-family: var(--mono); overflow-wrap: anywhere; }
-.fit-reason { font-size: 12.5px; color: var(--dim); }
+.model-best { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.model-summary { margin: 0; font-size: 12.5px; color: var(--dim); line-height: 1.4; }
+.model-rec-tier { font-size: 12px; color: var(--ok); background: var(--chip); border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line)); border-radius: 6px; padding: 5px 8px; line-height: 1.35; overflow-wrap: anywhere; }
+.fit-reason { margin: 0; font-size: 12.5px; color: var(--dim); }
 .model-specs { font-size: 12.5px; color: var(--dim); display: flex; flex-direction: column; gap: 3px; }
 .model-speeds { font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
 .model-speeds .src { color: var(--faint); font-size: 11.5px; overflow-wrap: anywhere; }
 details.model-lic { font-size: 12.5px; }
 details.model-lic > summary { cursor: pointer; color: var(--dim); }
 details.model-lic > p { margin: 6px 0 0; color: var(--dim); overflow-wrap: anywhere; }
+.model-detail-list { margin: 6px 0 0; color: var(--dim); display: flex; flex-direction: column; gap: 4px; line-height: 1.38; overflow-wrap: anywhere; }
 .chip { display: inline-block; font-size: 11px; font-family: var(--mono); text-transform: uppercase; letter-spacing: .5px; border-radius: 999px; padding: 2px 8px; background: var(--chip); border: 1px solid var(--line); color: var(--dim); }
 .chip.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
 .chip.live { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.chip.flagship { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); font-weight: 600; }
 .model-foot { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; margin-top: auto; }
 .model-foot code { overflow-wrap: anywhere; }
 .models-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

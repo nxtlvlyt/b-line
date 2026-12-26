@@ -31,11 +31,18 @@ CARD_TABLE = {
     "e20c": ("Arc B570", 10),
 }
 SMALL_CARD_PCIS = frozenset(("e212", "e20b", "e20c"))
+# Intel Panther Lake (Xe3 / Arc B390) display PCI device IDs bound to the Linux `xe` driver.
+# Only reported when no discrete Arc card is installed; unified-memory VRAM is budgeted as
+# MemTotal - IGPU_OS_HEADROOM_GIB (matching include/xenithium/arch/hy41/scratch_arena.hpp).
+PTL_IGPU_PCIS = frozenset(("b080", "b081", "b082", "b083", "b084", "b085", "b086", "b087",
+                           "b08f", "b090", "b0a0", "b0b0"))
+IGPU_OS_HEADROOM_GIB = 8
 LOW_RAM_BELOW_GIB = 40          # install.sh LOW_RAM_BELOW_GIB=40
 LOW_RAM_FLOOR_GIB = 11          # install.sh LOW_RAM_COPY_GIB (3) + RAM_MARGIN_GIB (8)
 INTEL_VENDOR = "0x8086"
 DISPLAY_CLASS = "0x03"          # class 0x03xxxx: display controllers
-__all__ = ["CREDIT", "CARD_TABLE", "SMALL_CARD_PCIS", "LOW_RAM_BELOW_GIB", "LOW_RAM_FLOOR_GIB",
+__all__ = ["CREDIT", "CARD_TABLE", "SMALL_CARD_PCIS", "PTL_IGPU_PCIS", "IGPU_OS_HEADROOM_GIB",
+           "LOW_RAM_BELOW_GIB", "LOW_RAM_FLOOR_GIB",
            "detect_hardware", "detect_installed_models", "model_state", "evaluate_fit"]
 
 
@@ -109,11 +116,14 @@ def _free_gib(path, fake_gb=None):
         return 0
 
 
-def _scan_cards(sysfs):
+def _scan_cards(sysfs, ram_total_gib=0):
     """The compute cards of $sysfs in PCI address order (install.sh detect_cards): each
-    {"addr", "pci", "model", "card_vram_gib", "vram_gib" (alias), "driver"}."""
+    {"addr", "pci", "model", "card_vram_gib", "vram_gib" (alias), "driver"}.
+    When no discrete Arc card is present, a Panther Lake Xe3 iGPU (Arc B390) is reported with its
+    unified-memory budget (MemTotal - 8 GiB OS cushion, floored at 8 GiB) and integrated=True."""
     root = os.path.join(sysfs, "bus", "pci", "devices")
     cards = []
+    ptl_igpus = []
     try:
         addresses = sorted(os.listdir(root))
     except OSError:
@@ -128,13 +138,19 @@ def _scan_cards(sysfs):
         if vendor != INTEL_VENDOR or not klass.startswith(DISPLAY_CLASS):
             continue
         device = device[2:] if device.startswith("0x") else device
-        if device not in CARD_TABLE:
-            continue
-        model, vram = CARD_TABLE[device]
         link = os.path.join(device_dir, "driver")
         driver = os.path.basename(os.path.realpath(link)) if os.path.islink(link) else "none"
-        cards.append({"addr": address, "pci": device, "model": model,
-                      "card_vram_gib": vram, "vram_gib": vram, "driver": driver})
+        if device in CARD_TABLE:
+            model, vram = CARD_TABLE[device]
+            cards.append({"addr": address, "pci": device, "model": model,
+                          "card_vram_gib": vram, "vram_gib": vram, "driver": driver})
+        elif device in PTL_IGPU_PCIS:
+            ptl_igpus.append((address, device, driver))
+    if not cards and ptl_igpus:
+        address, device, driver = ptl_igpus[0]
+        eff_vram = max(int(ram_total_gib) - IGPU_OS_HEADROOM_GIB, 8) if int(ram_total_gib or 0) > 0 else 16
+        cards.append({"addr": address, "pci": device, "model": "Arc B390 iGPU (Panther Lake)",
+                      "card_vram_gib": eff_vram, "vram_gib": eff_vram, "driver": driver, "integrated": True})
     return cards
 
 
@@ -146,12 +162,12 @@ def detect_hardware(sysfs=None, meminfo=None, models_root=None, bline_home=None)
     meminfo = meminfo or _env("BLINE_MEMINFO", "/proc/meminfo")
     bline_home = bline_home or _env("BLINE_HOME", os.path.expanduser("~/.local/share/bline"))
     models_root = _models_root(models_root)
-    cards = _scan_cards(sysfs)
     ram_total = _meminfo_gib(meminfo, "MemTotal")
     ram_available = _meminfo_gib(meminfo, "MemAvailable")
     fake_ram = _fake_int("BLINE_FAKE_RAM_GB")
     if fake_ram is not None:
         ram_total = ram_available = fake_ram   # install.sh sets both
+    cards = _scan_cards(sysfs, ram_total_gib=ram_total)
     layout_running = _supervisor_pid(bline_home) is not None
     if layout_running:
         ram_available = ram_total   # install.sh:527 - our copies hold the RAM now; they restart below
@@ -273,15 +289,25 @@ def evaluate_fit(entry, hw, installed):
     base_vram = int(entry.get("min_vram_per_card_gib", 0) or 0)
     vram_by_tp = entry.get("min_vram_per_card_gib_by_tp") or {}
     cards = hw.get("cards") or []
+    any_igpu = any(isinstance(c, dict) and bool(c.get("integrated")) for c in cards)
+    if cards and any_igpu and entry.get("igpu_supported") is False:
+        return _fit("does-not-fit", None, 0,
+                    ["requires a discrete Intel Arc Pro GPU (%s)" % _describe_cards(cards)],
+                    [])
     supported = sorted({int(tp) for tp in (entry.get("cards_supported") or [1]) if int(tp) > 0})
     if not supported:
         supported = [1]
     recommended = entry.get("cards_recommended")
     recommended = int(recommended) if isinstance(recommended, (int, float)) and recommended else None
 
+    min_igpu_vram = int(entry.get("min_igpu_vram_gib", 0) or 0)
+
     def need_vram_for(tp_val):
         v = vram_by_tp.get(str(tp_val))
-        return int(v) if isinstance(v, (int, float)) and v > 0 else base_vram
+        need = int(v) if isinstance(v, (int, float)) and v > 0 else base_vram
+        if any_igpu and min_igpu_vram > need:
+            need = min_igpu_vram
+        return need
 
     eligible_by_tp = {
         tp_val: [card for card in cards if _card_vram(card) >= need_vram_for(tp_val)]
@@ -334,6 +360,16 @@ def evaluate_fit(entry, hw, installed):
                     ["needs %d GiB RAM, %d GiB available" % (ram_need, ram_available)],
                     notes)
 
+    combined_by_tp = entry.get("min_combined_mem_gib_by_tp") or {}
+    comb_need = int(combined_by_tp.get(str(tp), 0) or 0) if not any_igpu else 0
+    if comb_need > 0 and ram_available > 0:
+        tp_vram = sum(sorted((_card_vram(c) for c in eligible), reverse=True)[:tp])
+        if tp_vram + ram_available < comb_need:
+            return _fit("does-not-fit", tp, 0,
+                        ["needs %d GiB combined GPU VRAM + free RAM, found %d GB VRAM + %d GiB RAM"
+                         % (comb_need, tp_vram, ram_available)],
+                        [])
+
     state = model_state(entry, installed)
     disk_need = int(entry.get("disk_need_gib", 0) or 0)
     disk_free = int(hw.get("disk_free_gib", 0) or 0)
@@ -341,6 +377,8 @@ def evaluate_fit(entry, hw, installed):
         return _fit("needs-disk", tp, 0, ["needs %d GiB disk, %d GiB free" % (disk_need, disk_free)], [])
 
     copies = _max_copies(entry, tp, len(eligible), ram_available, ram_need)
+    if any_igpu:
+        copies = min(copies, 1)
     speed = _speed_for(entry, tp)
     notes = []
     if recommended and tp < recommended:

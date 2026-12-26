@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "credit": "B-Line, built on Niluthon's Xenithium",
-  "generated": "2026-12-08",
-  "how_to_read": "Every number here is either copied verbatim from a file of this repository (listed in each entry's verbatim_cites, which tests/install/check-catalog.py re-reads and re-finds) or is flagged as an estimate. measured_speeds.source names the document; verbatim_cites proves the wording. download_gib_approx true means the size was never measured here and is shown as '~' in the CLI and UI. ram_gib_by_tp for the three qwen4-35b-a3b entries is drift-checked against the RAM constants scripts/install.sh computes its layout from.",
+  "generated": "2026-12-26",
+  "how_to_read": "Every number here is either copied verbatim from a file of this repository (listed in each entry's verbatim_cites, which tests/install/check-catalog.py re-reads and re-finds) or is flagged as an estimate. measured_speeds.source names the document; verbatim_cites proves the wording. download_gib_approx true means the size is an estimate shown as '~' in the CLI and UI. ram_gib_by_tp for Qwen4, Qwen3.8, and DeepSeek entries is drift-checked against scripts/install.sh and scripts/install-ds41.sh. Plain-English UX fields (flagship, best_for, summary, recommended_hardware, footprint_summary, kv_note, feature_notes, plus tiers[*].summary and addons[*].summary on unified_hf hubs) power both `bline-ctl.sh setup` and `/ui`.",
   "models": [
     {
       "id": "qwen4-35b-a3b-int4",
@@ -56,11 +56,11 @@
       "verbatim_cites": [
         {
           "file": "README.md",
-          "text": "439-443 tok/s"
+          "text": "439–443 tok/s"
         },
         {
           "file": "README.md",
-          "text": "334 tok/s"
+          "text": "322–334 tok/s"
         },
         {
           "file": "README.md",
@@ -73,6 +73,14 @@
         {
           "file": "README.md",
           "text": "1M tokens"
+        },
+        {
+          "file": "README.md",
+          "text": "DBlaze-FT"
+        },
+        {
+          "file": "docs/drafting.md",
+          "text": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
         },
         {
           "file": "docs/install.md",
@@ -93,6 +101,37 @@
         {
           "file": "docs/install.md",
           "text": "24 GB B60 cards are accepted with a plain note about the smaller KV pool"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": true,
+      "min_igpu_vram_gib": 28,
+      "best_for": "Fastest one-command everyday chat, coding, reasoning, and 1M-token context on 1-2 GPUs",
+      "summary": "B-Line's one-command 35B MoE workhorse (only 3B active parameters per token). Pre-baked 4-bit experts deliver 439-443 tok/s on 2x B70 and 322-334 tok/s on 1x B70, with automatic multi-copy scaling across 1-8 GPUs.",
+      "recommended_hardware": "2x Arc Pro B70/B65 (32 GB) for 1M context, 1x B70/B65 (192K), 1x-2x B60 (24 GB, 128K preset), 12-16 GB B580/B50 (--small-cards), or 64 GB Panther Lake iGPU",
+      "footprint_summary": "45 GB download, 61 GB on disk (incl. 1 GB drafter); 24-32 GB VRAM/card; 29 GiB system RAM per copy (11 GiB in low-RAM mode)",
+      "kv_note": "int8-v4 KV cache (8-bit keys + 4-bit values): fits 1,048,576 tokens across 16 slots on 2x B70 (192K on 1x B70, 128K on 24 GB B60); optional QAT FP4 round-trip via XEN_KV_FP4_QAT=1.",
+      "optional_drafter_repo": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DFlash-2 default + optional DBlaze-FT)",
+          "summary": "Installs RadixArk DFlash-2 (~0.8 GB) by default for ~2.4x faster lossless replies; optional B-Line DBlaze-FT (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, --drafter-feat-tap 1) adds +15-17% speed on agent & tool calls."
+        },
+        {
+          "kind": "engram",
+          "name": "PLE / Engram Table (21 GB, 0 VRAM)",
+          "summary": "Built-in 21 GB 8-bit per-layer embedding lookup table held in system RAM for instant lookups (or streamed from SSD in 11 GiB low-RAM mode via XEN_PLE_RESIDENT=0)."
+        },
+        {
+          "kind": "vision",
+          "name": "Multimodal Vision (3D M-RoPE)",
+          "summary": "Built-in 333-tensor vision encoder for images and screenshots on 32 GB cards (enable with XEN_VISION=1 / --vision 1)."
+        },
+        {
+          "kind": "kv",
+          "name": "KV Cache & NVMe Spill (int8-v4)",
+          "summary": "Stores attention keys in 8-bit and values in 4-bit for 1M-token context, backed by async NVMe Tier-2 prefix caching."
         }
       ]
     },
@@ -146,16 +185,20 @@
       "note": "The served model name is qwen4-35b-a3b-w8. Not run end to end through the installer on real cards: the card numbers come from hand-started servers (docs/install.md 'Status').",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "364 tok/s"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "801 tok/s"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "about 152 tok/s for one user (186 tok/s together for 4 users, 171 for 16; measured 10 Dec 2026; 4-bit on one card: 334)"
+        },
+        {
+          "file": "docs/drafting.md",
+          "text": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
         },
         {
           "file": "docs/install.md",
@@ -184,6 +227,36 @@
         {
           "file": "docs/server-env.md",
           "text": "the int8 experts alone take 30.1 GiB of a 31.3 GiB card"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": false,
+      "best_for": "Higher-precision 8-bit Qwen4 experts (KL 0.0272) for coding, math, and tool use on 2x 32 GB B70/B65",
+      "summary": "Higher-precision 8-bit expert build of Qwen4-35B-A3B (--bits 8). Runs 100% in VRAM across 2x 32 GB B70/B65 cards at 364 tok/s, or on 1x 32 GB card at 152 tok/s by keeping overflow experts in system RAM.",
+      "recommended_hardware": "2x Arc Pro B70/B65 (32 GB, 29 GiB RAM) recommended; 1x B70/B65 supported with 59 GiB system RAM",
+      "footprint_summary": "60 GB download, 66 GB on disk (incl. 1 GB drafter); 32 GB VRAM/card; 29 GiB system RAM on 2 cards (59 GiB RAM on 1 card)",
+      "kv_note": "int8-v4 KV cache (8-bit keys + 4-bit values) pairs full 8-bit expert weights with multi-slot long-context memory.",
+      "optional_drafter_repo": "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DFlash-2 default + optional DBlaze-FT)",
+          "summary": "Includes RadixArk DFlash-2 by default; optional B-Line DBlaze-FT (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, --drafter-feat-tap 1) accelerates agent and tool-calling turns."
+        },
+        {
+          "kind": "engram",
+          "name": "PLE / Engram Table (21 GB, 0 VRAM)",
+          "summary": "21 GB 8-bit per-layer embedding table kept in system RAM (included in the 29 GiB / 59 GiB RAM requirement)."
+        },
+        {
+          "kind": "vision",
+          "name": "Multimodal Vision",
+          "summary": "Supported on 2x 32 GB setups (disabled automatically on 1-card 8-bit mode because experts use 30.1 GiB VRAM)."
+        },
+        {
+          "kind": "kv",
+          "name": "KV Cache (int8-v4)",
+          "summary": "8-bit keys + 4-bit values preserve long-context accuracy while fitting 16 concurrent slots on 2x B70."
         }
       ]
     },
@@ -249,7 +322,7 @@
         },
         {
           "file": "README.md",
-          "text": "439-443 tok/s"
+          "text": "439–443 tok/s"
         },
         {
           "file": "README.md",
@@ -258,6 +331,26 @@
         {
           "file": "docs/install.md",
           "text": "the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": true,
+      "min_igpu_vram_gib": 28,
+      "best_for": "Reproducible local CPU 4-bit baking directly from Qwen's official BF16 source checkpoint",
+      "summary": "Downloads Qwen's official 106 GB BF16 weights and bakes the 4-bit B-Line pack locally on your CPU in ~4 minutes (--from-source). Once baked, it runs at the exact same speed and footprint as qwen4-35b-a3b-int4.",
+      "recommended_hardware": "2x or 1x Arc Pro B70/B65 (32 GB) or B60 (24 GB) with >= 190 GB free SSD space during baking",
+      "footprint_summary": "106 GB download, 190 GB peak disk during bake (~61 GB after work folder cleanup); 24-32 GB VRAM/card; 29 GiB RAM",
+      "kv_note": "Serves with the same int8-v4 KV cache (up to 1M tokens on 2x B70) as qwen4-35b-a3b-int4.",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DFlash-2 / optional DBlaze-FT)",
+          "summary": "Downloads RadixArk DFlash-2 automatically; compatible with optional B-Line DBlaze-FT (--drafter-feat-tap 1)."
+        },
+        {
+          "kind": "engram",
+          "name": "PLE / Engram Table",
+          "summary": "Bakes the 21 GB 8-bit PLE table locally from BF16 shards and holds it in system RAM at serve time."
         }
       ]
     },
@@ -297,9 +390,10 @@
       },
       "measured": true,
       "measured_speeds": {
-        "4_cards": "353 tok/s decode (1 stream); 319 / 592 / 693 / 757 tok/s at 1 / 4 / 8 / 16 streams",
-        "2_cards": "145 tok/s decode (1 stream); 120 / 183 / 205 / 214 tok/s at 1 / 4 / 8 / 16 streams",
-        "source": "README.md 'Performance' easy-mode table (4x Arc Pro B70, power-capped to 220 W per card)"
+        "4_cards": "~250 tok/s normal / 311 tok/s writing (1u), 746 tok/s (16u), 935 tok/s (64u) on 4x B70; 353 / 757 tok/s upstream easy bench",
+        "2_cards": "141 tok/s (1u), 205 tok/s (16u) community TP2; 145 / 214 tok/s upstream easy bench (cold experts in RAM)",
+        "1_card": "~88.4 tok/s at 262K context (community 1x B70 + AVX-512 cold experts in RAM)",
+        "source": "docs/qwen38.md (8 Dec 2026 4x B70 release gate) and docs/upstream-reference.md"
       },
       "size_source": "scripts/install.sh Q38_DL_GIB=181 Q38_NEED_GIB=175; scripts/data/qwen38-model.sha256 total size: 181.2 GB (181240433939 bytes, sum of .siblings[].size) across 29 files (168.8 GiB on disk plus spare = 175 GiB), plus ~1.2 GB for the optional Inco AI DFlash 2 drafter.",
       "ram_source": "scripts/install.sh Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64: TP4 keeps all 58 GiB of experts in VRAM (XEN_MOE_CPU=off), TP2/TP1 keep cold experts in host RAM (XEN_MOE_CPU=auto).",
@@ -314,24 +408,36 @@
       "note": "Installed and served by scripts/install.sh --model qwen38 (4-card preset default; checks PCIe root-complex layout and auto-selects XEN_P2P_MODE=host across root complexes). On 1 or 2 cards it gets fits-slower because cold experts stay in host RAM.",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/qwen38.md",
+          "text": "~250 tok/s for 1 user on normal answers"
+        },
+        {
+          "file": "docs/qwen38.md",
+          "text": "746 tok/s total for 16 users"
+        },
+        {
+          "file": "docs/qwen38.md",
+          "text": "935 tok/s total for 64 users"
+        },
+        {
+          "file": "docs/upstream-reference.md",
           "text": "**353**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "319 / 592 / 693 / **757**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**145**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "120 / 183 / 205 / **214**"
         },
         {
           "file": "README.md",
-          "text": "| `qwen38` | 4 / 2 / 1 |"
+          "text": "nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4"
         },
         {
           "file": "scripts/install.sh",
@@ -352,6 +458,30 @@
         {
           "file": "models/presets/qwen38-flash-next.tp4.env",
           "text": "XEN_MOE_CPU=off"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": false,
+      "best_for": "High-concurrency multi-user serving (up to 64 active chats) at 262K-1M context on 4x B70",
+      "summary": "48-layer hybrid Gated DeltaNet + Sparse QSA MoE server (512 experts, top-10) built for heavy multi-user concurrency. Fits 100% of experts in VRAM on 4x 32 GB B70/B65 (~250 tok/s 1 user, 746 tok/s 16 users, 935 tok/s 64 users), or runs on 1-2 cards with cold experts in system RAM.",
+      "recommended_hardware": "4x Arc Pro B70/B65 (32 GB) on one PCIe root complex (32 GiB RAM); 2x B70 (48 GiB RAM) or 1x B70 (64 GiB RAM)",
+      "footprint_summary": "181 GB download (175 GiB disk check; ~169 GiB model + 1.2 GB drafter); 32 GB VRAM/card; 32 / 48 / 64 GiB system RAM on 4 / 2 / 1 cards",
+      "kv_note": "int8-v4 KV cache + trained K8V4 Sparse QSA: holds 1,259,968 KV tokens across 64 slots on 4x B70 (262K native context, up to 1M via YaRN) plus async NVMe Tier-2 KV spill.",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (Inco AI DFlash-2)",
+          "summary": "Downloads incoai/Qwen3.8-Flash-Next-DFlash2 (1.2 GB, Apache-2.0) for lossless speculative speedup (skip with --no-drafter)."
+        },
+        {
+          "kind": "engram",
+          "name": "PLE / Engram Table (47.7 GiB FP8)",
+          "summary": "Streams the 47.7 GiB FP8 per-layer n-gram table from NVMe by default (or pins in RAM on >= 96 GiB hosts via XEN_PLE_RESIDENT=1)."
+        },
+        {
+          "kind": "kv",
+          "name": "Sparse QSA + NVMe Tier-2 KV Spill",
+          "summary": "Trained K8V4 Query-Sparse Attention + int8-v4 KV cache serves up to 64 concurrent users with automatic NVMe prefix spill."
         }
       ]
     },
@@ -403,28 +533,42 @@
       "note": "The 1-card easy-mode row ran with no drafter (README.md's Drafter column says 'none'), so its 94 tok/s is the number to quote for a single card.",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**272**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "227 / 461 / 687 / **769**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**94**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "88 / 250 / **314**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "~6.5 GiB (Qwen 27B)"
         },
         {
           "file": "docs/qwen38-27b/recommended-settings.md",
           "text": "A contributor measured them on two Arc Pro B60s (24 GB each, TP2, EPYC 7532 host)"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": false,
+      "best_for": "Compact upstream 27B dense chat & coding on 2x 24-32 GB Arc Pro GPUs",
+      "summary": "Upstream ukisai Swift-1.5 27B dense W4A16 AutoRound export (~6.5 GiB weights/card on 2 GPUs) paired with Tencent's DSpine-b16 drafter.",
+      "recommended_hardware": "2x Arc Pro B60 (24 GB) or B70/B65 (32 GB); 1x 32 GB B70/B65 supported without drafter",
+      "footprint_summary": "~15 GB download, ~20 GB on disk; ~6.5 GiB weights/card at TP2 (24 GB min on 2 cards, 32 GB on 1 card); 16 GiB RAM",
+      "kv_note": "8-bit KV cache preset across 1-2 cards for low-latency dense 27B serving.",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DSpine-b16)",
+          "summary": "Pairs with tencent/Qwen3.8-27B-DSpine-b16 on 2 cards (272 tok/s 1 stream, 769 tok/s 16 streams)."
         }
       ]
     },
@@ -476,24 +620,38 @@
       "note": "models/presets/qwen38-27b-intel.env is the preset that starts this checkpoint (XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound); qwen38-27b.env starts the Swift-1.5 export instead.",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**273**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "224 / 448 / 652 / **783**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**155**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "132 / 266 / **389**"
         },
         {
           "file": "models/presets/qwen38-27b-intel.env",
           "text": "XEN_MODEL=~/models/Qwen3.8-27B-W4A16-AutoRound"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": false,
+      "best_for": "Upstream 27B dense W4A16 AutoRound baseline with DSpine-b16 drafting on 1-2 GPUs",
+      "summary": "Upstream Qwen3.8-27B W4A16 AutoRound checkpoint supporting DSpine-b16 speculative drafting on both 1x 32 GB B70 (155 tok/s) and 2x 24-32 GB cards (273 tok/s).",
+      "recommended_hardware": "2x Arc Pro B60 (24 GB) or B70/B65 (32 GB), or 1x 32 GB Arc Pro B70/B65",
+      "footprint_summary": "~15 GB download, ~20 GB on disk; ~6.5 GiB weights/card at TP2 (24 GB min on 2 cards, 32 GB on 1 card); 16 GiB RAM",
+      "kv_note": "8-bit KV cache preset via models/presets/qwen38-27b-intel.env.",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DSpine-b16)",
+          "summary": "Supports tencent/Qwen3.8-27B-DSpine-b16 on 1 or 2 GPUs, plus optional LoRA adapters (docs/lora.md)."
         }
       ]
     },
@@ -564,8 +722,22 @@
           "text": "an int4-only GPTQ head (`swift15-27b-int4-baked`)"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "*(DSpine requires bf16"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": false,
+      "best_for": "Long-context 27B dense serving on 2x 24 GB Arc Pro B60 with trained K8V4 QSA sparse attention",
+      "summary": "Uncensored Swift-1.5 27B GPTQ int4 baked checkpoint verified on 2x 24 GB Arc Pro B60 cards with the trained QSA selector bank (884K-token KV pool across 6 slots).",
+      "recommended_hardware": "2x Arc Pro B60 (24 GB) or B70/B65 (32 GB)",
+      "footprint_summary": "~15 GB download, ~20 GB on disk (+ separate trained QSA selector bank); 24 GB min VRAM/card; 16 GiB RAM",
+      "kv_note": "Trained K8V4 QSA sparse attention fits an 884,416-token KV pool across 6 slots on 2x 24 GB B60 cards.",
+      "feature_notes": [
+        {
+          "kind": "kv",
+          "name": "Trained QSA Bank",
+          "summary": "Requires Wrapzii/xenithium-qsa-v3-qwen3.8-27b selector bank for fast ~90K-109K deep-context decoding."
         }
       ]
     },
@@ -616,16 +788,30 @@
       "note": "measured false on purpose: the UI and CLI must show 'no published measurement' rather than a number. models/presets/nanbeige43-33b.env runs TP2 with 8 slots and a 262,144-token context; .tp1.env drops to 4 slots.",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "(https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |"
         },
         {
           "file": "models/presets/nanbeige43-33b.env",
           "text": "XEN_MODEL=~/models/nanbeige43-33b-int4"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": false,
+      "best_for": "Upstream 33B dense Llama-architecture INT4 checkpoint experimentation on 1-2 GPUs",
+      "summary": "Upstream Nanbeige4.3-33B dense Llama INT4 (group-32) checkpoint (~8.8 GiB weights/card on 2 GPUs, 262K context preset, no speculative drafter).",
+      "recommended_hardware": "2x Arc Pro B60 (24 GB) or B70/B65 (32 GB), or 1x 32 GB Arc Pro B70/B65",
+      "footprint_summary": "~18 GB download, ~24 GB on disk; ~8.8 GiB weights/card at TP2 (24 GB min on 2 cards, 32 GB on 1 card); 16 GiB RAM",
+      "kv_note": "Standard GQA KV cache configured for 262,144 context across 8 slots on 2 cards (4 slots on 1 card).",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "No Drafter",
+          "summary": "Upstream checkpoint publishes no speculative drafter; runs plain dense Llama decoding."
         }
       ]
     },
@@ -677,28 +863,42 @@
       "note": "drafter_local_name flint-dflash2 is the folder name the docs use; the download repository is not published, so the CLI must say so instead of inventing a repo id. models/presets/flint-int4.tp1.env is the one-card preset (4 slots, 262,144 context).",
       "verbatim_cites": [
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**502**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "466 / 704 / **829**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "**334**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "312 / 456 / **534**"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "full 262K context on a single card"
         },
         {
-          "file": "README.md",
+          "file": "docs/upstream-reference.md",
           "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": false,
+      "best_for": "Legacy upstream 256-expert INT4 MoE benchmark checkpoint on 1-2 GPUs",
+      "summary": "Upstream RecursiveSI Flint INT4 MoE checkpoint (~10.5 GiB weights/card on 2 GPUs, full 262K context on a single 32 GB card).",
+      "recommended_hardware": "2x Arc Pro B60 (24 GB) or B70/B65 (32 GB), or 1x 32 GB Arc Pro B70/B65",
+      "footprint_summary": "~22 GB download, ~28 GB on disk; ~10.5 GiB weights/card at TP2 (24 GB min on 2 cards, 32 GB on 1 card); 16 GiB RAM",
+      "kv_note": "Fits 262,144-token context across 8 slots on 2 cards (4 slots on 1x 32 GB card).",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter Note",
+          "summary": "Upstream benchmarks used a flint-dflash2 folder, but no public HF drafter repository is published."
         }
       ]
     },
@@ -743,8 +943,12 @@
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install deepseek41-flash-1214-iq",
       "launch_cmd": "XEN_MODEL_ENV=deepseek41-flash-1214-iq scripts/start-server.sh",
-      "note": "Needs exactly 4 cards (pipeline of 4 stages), about 206 GiB of RAM and about 300 GiB of disk. One request runs at a time through the pipeline; the others wait. Context 2047 tokens and a 2048-token prompt in this release (what the engine proves today). The repository name above is a placeholder until the quant is published.",
+      "note": "Published on Hugging Face at nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ: download the quant pack with `hf download`, verify PCIe topology with `scripts/b70/check-pcie-topo.py` (all 4x 32 GB cards on one root complex), then run `scripts/bline-ctl.sh models install deepseek41-flash-1214-iq --model-dir <QUANT_DIR>`.",
       "verbatim_cites": [
+        {
+          "file": "docs/deepseek.md",
+          "text": "nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ"
+        },
         {
           "file": "models/presets/deepseek41-flash-1214-iq.env",
           "text": "XEN_MODEL=$HOME/models/deepseek41-flash-1214-iq"
@@ -757,12 +961,36 @@
           "file": "models/presets/deepseek41-flash-1214-iq.env",
           "text": "XEN_CONTEXT=1048576"
         }
+      ],
+      "flagship": true,
+      "igpu_supported": false,
+      "best_for": "Frontier DeepSeek-V4.1 reasoning, complex coding, parallel tool calls, and 1M-token context on 4x 32 GB B70/B65",
+      "summary": "Runs DeepSeek-V4.1-Flash-1214 locally across 4x Arc Pro B70/B65 cards on a single PCIe root complex. Our published 1.5-bit B-Line IQ quant fits all 15,360 routed experts in GPU VRAM while reading DeepSeek's 190 GiB Engram factual tables from system RAM.",
+      "recommended_hardware": "4x Arc Pro B70/B65 (32 GB) on one PCIe root complex, >= 206 GiB system RAM (230+ GiB for 8x 1M contexts), >= 328 GiB NVMe SSD",
+      "footprint_summary": "~121 GB B-Line IQ quant+MTP pack (hf download) + ~190 GiB DeepSeek Engram shards + 10 GiB engine folder = 328 GiB disk; 31.2 GiB VRAM/card; 206 GiB system RAM",
+      "kv_note": "4-bit NVFP4 KV cache + pinned host-RAM backing serves up to 8 concurrent users at 1,048,576 tokens each (with ~7-11 s 1M NVMe slot save/reload on multi-card servers).",
+      "feature_notes": [
+        {
+          "kind": "drafter",
+          "name": "Drafter (DSpark MTP)",
+          "summary": "DeepSeek's native 3-layer DSpark multi-token prediction drafter (bundled in the quant pack) delivers bit-exact lossless speedup."
+        },
+        {
+          "kind": "engram",
+          "name": "Engram Memory (190 GiB, 0 VRAM)",
+          "summary": "Reads DeepSeek-AI's official 2x 95 GiB Engram factual shards directly from system RAM page cache (0 GB GPU VRAM, never re-hosted)."
+        },
+        {
+          "kind": "kv",
+          "name": "KV Cache (NVFP4 1M Context)",
+          "summary": "4-bit NVFP4 compressed KV cache fits up to 1M tokens per slot alongside all 15,360 routed experts inside 4x 32 GB cards."
+        }
       ]
     },
     {
       "id": "bline-mini",
-      "name": "B-Line Mini (Inkling-2-Mini \u2014 Unified Hub)",
-      "family": "Inkling-2-Mini",
+      "name": "B-Line Mini (Inkling-2-Mini-26B-A3B — Unified Hub)",
+      "family": "Inkling-2-Mini-26B-A3B",
       "variant": "Unified HF hub: pick your GPU tier (12-32 GB) + optional Drafter / KVQSA / SelfSpec / Engram / Vision",
       "tier": "bline",
       "arch": "inkling2",
@@ -772,9 +1000,9 @@
       "drafter_repo": "nxtlvltech/B-Line-Mini-Inkling-2-Mini",
       "drafter_local_name": "DBlaze-FT-V4",
       "manifest": null,
-      "download_gib": 16,
+      "download_gib": 17,
       "download_gib_approx": false,
-      "disk_need_gib": 12,
+      "disk_need_gib": 19,
       "cards_supported": [
         1
       ],
@@ -789,10 +1017,10 @@
       },
       "measured": true,
       "measured_speeds": {
-        "1_card": "89.6 tok/s greedy / 79.3 tok/s at 128K with KVQSA+DFlare (Arc Pro B70); 63.9 tok/s T=1.0 in 11.18 GiB (Arc B580 12 GB)",
-        "source": "B-Line v1.5.0 / v1.5.1 / v1.5.2 release benchmarks"
+        "1_card": "77.5-81.0 tok/s T=1.0 / 89.6 greedy (79.3 greedy @ 128K w/ KVQSA) on 1x B70; 50.1 tok/s on B50 (16 GB); 63.9 tok/s in 11.18 GiB on Arc B580 (12 GB)",
+        "source": "README.md B-Line v1.5.1 / v1.5.2 Inkling-2-Mini bare-metal benchmarks"
       },
-      "size_source": "Unified HF hub subfolders: 10-16 GiB per GPU tier (download only the one matching your card) plus optional add-ons.",
+      "size_source": "Live HF hub subfolders (recursive): 9.79-17.41 GiB per GPU tier (download only the one matching your card) plus optional add-ons.",
       "ram_source": "8 GiB host RAM floor for single-card Inkling-2-Mini serving.",
       "vram_source": "Hardware-tiered packs for Arc B580 (12 GB), Arc Pro B50 (16 GB), Arc Pro B60 (24 GB), and Arc Pro B70 (32 GB).",
       "license_note": "Inkling-2-Mini is Thinking Machines' (Apache-2.0); B-Line quantized packs and native C++ adapters are Apache-2.0.",
@@ -803,13 +1031,14 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-MXFP8-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) \u2014 Lossless NVFP4+MXFP8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) — Near-Lossless NVFP4+MXFP8 (17.4 GiB, KL 0.00032)",
+          "summary": "Highest-accuracy pack (KL 0.00032) for 24-32 GB GPUs (17.7 GiB resident VRAM w/ drafter at 64K-128K).",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1
           ],
-          "download_gib": 16,
-          "disk_need_gib": 18,
+          "download_gib": 17,
+          "disk_need_gib": 19,
           "kv": "int4",
           "context": 131072,
           "extra_env": {}
@@ -817,13 +1046,14 @@
         {
           "id": "b50",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) \u2014 imatrix IQ3_S",
+          "label": "Arc Pro B50 (16 GB) — imatrix IQ3_S (12.4 GiB, 256K ctx in 14.87 GiB)",
+          "summary": "Tuned for 16 GB Arc Pro B50 cards: fits up to 256K context + drafter inside 14.9 GiB VRAM (50-54 tok/s).",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
           ],
-          "download_gib": 13,
-          "disk_need_gib": 15,
+          "download_gib": 12,
+          "disk_need_gib": 14,
           "kv": "int4",
           "context": 131072,
           "extra_env": {}
@@ -831,13 +1061,14 @@
         {
           "id": "b580-mix",
           "subfolder": "B580-12GB-IQ2_S-Mix",
-          "label": "Arc B580 (12 GB) \u2014 Quality IQ2_S Mix",
+          "label": "Arc B580 (12 GB) — Max-Quality IQ2_S+IQ3_S Mix (10.4 GiB, 63.9 tok/s in 11.18 GiB)",
+          "summary": "Best quality for 12 GB Arc B580 cards (64K int4 KV in 11.3 GiB VRAM; pair with selfspec drafter).",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
           ],
-          "download_gib": 11,
-          "disk_need_gib": 13,
+          "download_gib": 10,
+          "disk_need_gib": 12,
           "kv": "int4",
           "context": 65536,
           "extra_env": {}
@@ -845,7 +1076,8 @@
         {
           "id": "b580-128k",
           "subfolder": "B580-12GB-IQ2_S-128K",
-          "label": "Arc B580 (12 GB) \u2014 128K Long-Context IQ2_S",
+          "label": "Arc B580 (12 GB) — 128K Long-Context IQ2_S (9.8 GiB, fits 128K in 11.22 GiB)",
+          "summary": "Extra-compact 12 GB Arc B580 pack leaving room for a full 128K context window inside 11.2 GiB VRAM.",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -861,8 +1093,13 @@
         {
           "id": "drafter",
           "subfolder": "DBlaze-FT-V4",
-          "label": "DBlaze-FT-V4 speculative drafter",
-          "download_gib": 1,
+          "label": "DBlaze-FT-V4 speculative drafter (0.6 GB)",
+          "summary": "Fine-tuned speculative drafter for 16-32 GB GPUs (77.5-89.6 tok/s on B70; shares lm_head to save 463 MiB VRAM).",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 0.6,
           "server_flag": "--drafter-model",
           "needs_engram_tables": false
         },
@@ -870,6 +1107,11 @@
           "id": "kvqsa",
           "subfolder": "KVQSA-Global",
           "label": "KVQSA-Global sparse long-context attention (45 MB)",
+          "summary": "45 MB sparse attention adapter that speeds up 128K-256K prompts by 2.06x-2.68x using only ~92-158 MiB VRAM.",
+          "kind": "kv",
+          "slot": "kvqsa",
+          "recommended": true,
+          "default_in_all": true,
           "download_gib": 0.1,
           "server_flag": "--qsa-model",
           "needs_engram_tables": false
@@ -877,35 +1119,70 @@
         {
           "id": "selfspec",
           "subfolder": "SelfSpec-1Loop-LoRA",
-          "label": "SelfSpec 1-Loop LoRA ultra-low-VRAM drafter (31 MB)",
+          "label": "SelfSpec 1-Loop LoRA ultra-low-VRAM drafter (59 MB, --selfspec-lora)",
+          "summary": "Tiny 59 MB 1-loop self-speculative LoRA drafter (+56 MiB VRAM) built for tight 12 GB Arc B580 64K-128K runs.",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": false,
+          "default_in_all": false,
           "download_gib": 0.1,
-          "server_flag": "--selfspec-model",
+          "server_flag": "--selfspec-lora",
           "needs_engram_tables": false
         },
         {
           "id": "engram",
           "subfolder": "Engram-L18-Coda-V3",
-          "label": "Engram-L18-Coda-V3 factual-memory graft (uses shared engram_tables_dir)",
-          "download_gib": 0.2,
+          "label": "Engram-L18-Coda-V3 factual-memory graft (54 MB, uses shared engram_tables_dir)",
+          "summary": "Opt-in 54 MB clean-room Coda Layer-18 factual-memory graft (pairs with shared DeepSeek Layer-1 Engram tables).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 0.1,
           "server_flag": "--engram-graft",
           "needs_engram_tables": true
         },
         {
           "id": "vision",
           "subfolder": "Vision-Q8",
-          "label": "Inkling2 Q8 Vision tower (auto CPU offload on tight VRAM)",
-          "download_gib": 0.4,
+          "label": "Vision-Q8 multimodal image encoder (316 MB, auto CPU offload on tight VRAM)",
+          "summary": "316 MB 8-bit image encoder (10.8 ms on GPU, or 0 GB GPU VRAM when offloaded to CPU via --vision-cpu 1).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 0.3,
           "server_flag": "--vision-model",
           "needs_engram_tables": false
         }
       ],
       "note": "Unified Choose-Your-Own-Adventure hub: pass --tier auto|<subfolder> and --with drafter,vision,kvqsa,selfspec,engram.",
-      "verbatim_cites": []
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "89.4–89.6"
+        },
+        {
+          "file": "README.md",
+          "text": "63.85"
+        },
+        {
+          "file": "README.md",
+          "text": "--selfspec-lora"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": true,
+      "best_for": "Fast single-GPU coding, reasoning, and images on 12 GB B580, 16 GB B50, 24 GB B60, 32 GB B70, or Panther Lake",
+      "summary": "Thinking Machines' 26.4B (3B active) looped-transformer (48 effective layer visits) in 4 hardware-matched packs: 77.5-81.0 tok/s T=1.0 (89.6 greedy) on 1x B70 and 63.9 tok/s inside 11.18 GiB VRAM on a 12 GB Arc B580.",
+      "recommended_hardware": "1x Arc Pro B70/B65 (32 GB), B60 (24 GB), B50 (16 GB), Arc B580 (12 GB), or 32-64 GB Panther Lake iGPU",
+      "footprint_summary": "10-17 GB download (12-19 GB disk) by GPU tier; 11.2-17.7 GiB VRAM on 1 card; 8 GiB system RAM",
+      "kv_note": "4-bit (int4) KV cache up to 64K-256K tokens; add the 45 MB KVQSA-Global add-on for 2.06x-2.68x faster 128K-256K generation."
     },
     {
       "id": "cascade3",
-      "name": "B-Line Cascade 3 (Nemotron-Labs-Cascade-3-30B-A3B \u2014 Unified Hub)",
-      "family": "Nemotron-Labs-Cascade-3-30B-A3B",
+      "name": "B-Line Cascade 3 (Cascade-3-30B-A3B — Unified Hub)",
+      "family": "Cascade-3-30B-A3B",
       "variant": "Unified HF hub: 5 imatrix GPU tiers (12-32 GB / 2x TP2) + optional DBlaze-V2 / Engram / Vision",
       "tier": "bline",
       "arch": "nemotron_h",
@@ -917,7 +1194,7 @@
       "manifest": null,
       "download_gib": 18,
       "download_gib_approx": false,
-      "disk_need_gib": 13,
+      "disk_need_gib": 20,
       "cards_supported": [
         1,
         2
@@ -935,11 +1212,11 @@
       },
       "measured": true,
       "measured_speeds": {
-        "1_card": "103.3 tok/s Plain T=1.0, 3,036 / 1,875 tok/s prefill (4K / 128K) on Arc Pro B70",
-        "2_cards": "127.9 tok/s Plain T=1.0, 704.3 tok/s C=16, 4,677 / 3,068 tok/s prefill on 2x Arc Pro B70",
-        "source": "B-Line v1.5.2 Cascade 3 Wave-2 bare-metal benchmarks"
+        "1_card": "157.0 tok/s T=1.0 / 160.1 greedy w/ DBlaze-V2 (130.3 plain), 3,037 / 1,875 tok/s prefill (4K / 128K) on 1x B70; 97.1 tok/s on 1x Arc B580 (12 GB)",
+        "2_cards": "148.0+ tok/s T=1.0 / 155.5+ greedy w/ DBlaze-V2, 704.3 tok/s C=16, 4,677 / 3,068 tok/s prefill (4K / 128K), 1M int8 KV on 2x Arc Pro B70",
+        "source": "README.md B-Line v1.5.2 Cascade 3 bare-metal benchmarks"
       },
-      "size_source": "Unified HF hub subfolders: 10.7-17.6 GiB per GPU tier (download only the one matching your card).",
+      "size_source": "Live HF hub subfolders (recursive): 10.71-17.59 GiB per GPU tier (download only the one matching your card).",
       "ram_source": "12 GiB host RAM on 1 card, 16 GiB on 2 cards (plus shared Engram RAM if Engram add-on is enabled).",
       "vram_source": "5 imatrix tiers spanning Arc B580 (12 GB), Arc Pro B50 (16 GB), Arc Pro B60 (24 GB), and Arc Pro B70 (32 GB).",
       "license_note": "Nemotron-Labs-Cascade-3-30B-A3B is NVIDIA's (OpenMDW-1.1); B-Line engine and adapters are Apache-2.0.",
@@ -950,7 +1227,8 @@
         {
           "id": "b70-b60",
           "subfolder": "B70-B60-NVFP4-Q8",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 \u2014 NVFP4-Q8",
+          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x TP2 — NVFP4-Q8 (17.6 GiB, KL 0.0321)",
+          "summary": "Flagship NVFP4+Q8 pack for 1x or 2x 24-32 GB GPUs (157-160 tok/s on 1x B70, 704 tok/s C=16 & 1M ctx on 2x B70).",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
@@ -965,7 +1243,8 @@
         {
           "id": "b50-iq3s",
           "subfolder": "B50-16GB-IQ3_S",
-          "label": "Arc Pro B50 (16 GB) \u2014 Flagship imatrix IQ3_S (256K)",
+          "label": "Arc Pro B50 (16 GB) — Flagship imatrix IQ3_S (14.9 GiB, 256K ctx)",
+          "summary": "Best quality for 16 GB Arc Pro B50 cards (100+ tok/s with 256K int4 KV and automatic CPU embedding offload).",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -981,7 +1260,8 @@
         {
           "id": "b50-1m",
           "subfolder": "B50-16GB-1M-Mix",
-          "label": "Arc Pro B50 (16 GB) \u2014 1M Context Mix",
+          "label": "Arc Pro B50 (16 GB) — 1M Context Mix (13.3 GiB, 1,048,576 ctx)",
+          "summary": "Compact 16 GB Arc Pro B50 pack leaving enough VRAM for a full 1,048,576-token context window on 1 card.",
           "min_vram_per_card_gib": 16,
           "cards_supported": [
             1
@@ -997,7 +1277,8 @@
         {
           "id": "b580-iq2s",
           "subfolder": "B580-12GB-IQ2_S",
-          "label": "Arc B580 (12 GB) \u2014 Quality imatrix IQ2_S (64K)",
+          "label": "Arc B580 (12 GB) — Max-Quality imatrix IQ2_S (11.6 GiB, 64K ctx)",
+          "summary": "Highest-accuracy pack for 12 GB Arc B580 cards (64K int4 context with CPU embedding offload).",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1013,7 +1294,8 @@
         {
           "id": "b580-iq2xs",
           "subfolder": "B580-12GB-IQ2_XS",
-          "label": "Arc B580 (12 GB) \u2014 128K + Drafter IQ2_XS",
+          "label": "Arc B580 (12 GB) — 128K + Drafter IQ2_XS (10.7 GiB, 97.1 tok/s in 11.02 GiB)",
+          "summary": "Fastest 12 GB Arc B580 pack: fits 128K context + DBlaze-V2 drafter inside 11.02 GiB VRAM at 97.1 tok/s.",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1031,30 +1313,69 @@
         {
           "id": "drafter",
           "subfolder": "DBlaze-V2",
-          "label": "DBlaze-V2 speculative drafter",
-          "download_gib": 1,
+          "label": "DBlaze-V2 speculative drafter (0.4 GB, +0.24 GiB INT4 VRAM)",
+          "summary": "443 MB speculative drafter (+0.24 GiB INT4 VRAM) that boosts 1x B70 decode from 130 to 157-160 tok/s losslessly.",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 0.4,
           "server_flag": "--drafter-model",
           "needs_engram_tables": false
         },
         {
           "id": "engram",
           "subfolder": "Engram-L1-V3",
-          "label": "Engram-L1-V3 factual-memory graft (uses shared engram_tables_dir)",
-          "download_gib": 0.2,
+          "label": "Engram-L1-V3 factual-memory graft (63 MB, uses shared engram_tables_dir)",
+          "summary": "Opt-in 63 MB clean-room Layer-1 factual-memory graft (+12.5 pp strict factual QA; uses shared engram_tables_dir).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 0.1,
           "server_flag": "--engram-graft",
           "needs_engram_tables": true
         },
         {
           "id": "vision",
           "subfolder": "Vision-Graft",
-          "label": "Cascade 3 Post-Vision Graft (shared Inkling2 vision tower)",
-          "download_gib": 0.4,
-          "server_flag": "--vision-model",
+          "label": "Cascade 3 Post-Vision OCR Bridge (38 MB, --vision-bridge)",
+          "summary": "38 MB technical OCR vision projector preview (43.7% tech OCR; pair with --vision-model <bline-mini/Vision-Q8>).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 0.1,
+          "server_flag": "--vision-bridge",
           "needs_engram_tables": false
         }
       ],
       "note": "Unified Choose-Your-Own-Adventure hub: pass --tier auto|<subfolder> and --with drafter,engram,vision.",
-      "verbatim_cites": []
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "nxtlvltech/Nemotron-Labs-Cascade-3-30B-A3B-B-Line"
+        },
+        {
+          "file": "README.md",
+          "text": "157.0"
+        },
+        {
+          "file": "README.md",
+          "text": "704.3 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "97.1 tok/s"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": true,
+      "best_for": "Blazing-fast 1-card and 2-card agentic coding, tool use, and reasoning across 12 GB to 32 GB Arc GPUs",
+      "summary": "NVIDIA's 31.6B (3B active) hybrid Mamba-2 + MoE model in 5 hardware-tuned packs: 157-160 tok/s w/ DBlaze-V2 on 1x B70, 704.3 tok/s across 16 users on 2x B70, and 97.1 tok/s inside 11.0 GiB on a 12 GB Arc B580.",
+      "recommended_hardware": "1x or 2x Arc Pro B70/B65 (32 GB) / B60 (24 GB), 1x B50 (16 GB, up to 1M ctx), 1x B580 (12 GB), or 32-64 GB Panther Lake iGPU",
+      "footprint_summary": "11-18 GB download (13-20 GB disk) by GPU tier; 11.0-17.8 GiB VRAM on 1 card (10.7 GiB/card at 1M on 2x B70); 12-16 GiB RAM",
+      "kv_note": "Only 6 of 52 layers use attention (46 are constant-memory Mamba-2/MoE), so 4-bit/8-bit KV fits 256K-1M tokens even on a 16 GB B50 or 2x B70!"
     },
     {
       "id": "muse-glimmer",
@@ -1069,9 +1390,9 @@
       "drafter_repo": "nxtlvltech/Muse-Glimmer-1.5-30B-B-Line",
       "drafter_local_name": "DBlaze-P8",
       "manifest": null,
-      "download_gib": 19,
+      "download_gib": 29,
       "download_gib_approx": false,
-      "disk_need_gib": 13,
+      "disk_need_gib": 32,
       "cards_supported": [
         1,
         2,
@@ -1079,9 +1400,9 @@
       ],
       "cards_recommended": 2,
       "multi_copy_supported": true,
-      "min_vram_per_card_gib": 12,
+      "min_vram_per_card_gib": 24,
       "min_vram_per_card_gib_by_tp": {
-        "1": 12,
+        "1": 16,
         "2": 24,
         "4": 24
       },
@@ -1092,14 +1413,14 @@
       },
       "measured": true,
       "measured_speeds": {
-        "1_card": "101.7 tok/s T=1.0 / 189.3 tok/s greedy at 1M ctx with KVQSA (Arc Pro B70)",
-        "2_cards": "151.6 tok/s T=1.0 / 203.8 greedy; 418.7 tok/s T=1.0 on 8x120K Host-KV + KVQSA (2x Arc Pro B70)",
-        "4_cards": "321.6 tok/s mean (up to 657.1) with TP4 one-hop RS (4x Arc Pro B70)",
-        "source": "B-Line v1.5.1 / v1.5.2 bare-metal benchmarks"
+        "1_card": "165.4 tok/s T=1.0 / 196.8 greedy w/ DBlaze-P8; 101.7 tok/s T=1.0 / 189.3 greedy at 1M ctx w/ KVQSA in 21.85 GiB (1x Arc Pro B70)",
+        "2_cards": "243.7 tok/s T=1.0 / 295.4 greedy; 507.8 tok/s (8x8K) & 418.7 tok/s T=1.0 (8x120K Host-KV + KVQSA) on 2x Arc Pro B70",
+        "4_cards": "308.0-317.9 tok/s T=1.0 / 392.0-399.4 tok/s greedy decode on 4x Arc Pro B70",
+        "source": "README.md B-Line v1.4.1-v1.5.7 Muse-Glimmer bare-metal benchmarks"
       },
-      "size_source": "Unified HF hub subfolders: 11-19 GiB per GPU tier plus optional add-ons.",
+      "size_source": "Live HF hub subfolders (recursive): 13.81 GiB (IQ4-XS), 15.03 GiB (W4-g32), 16.94 GiB (Mix-A18), 20.35 GiB (Mix-B22), 28.43 GiB (W4-g32 + QAT-g256), plus optional add-ons.",
       "ram_source": "16 GiB host RAM on 1-2 cards, 24 GiB on 4 cards.",
-      "vram_source": "5 GPU tiers covering Arc B580 (12 GB), Arc Pro B50 (16 GB), Arc Pro B60 (24 GB), and 1x/2x/4x Arc Pro B70 (32 GB).",
+      "vram_source": "5 GPU tiers covering Arc Pro B50 (16 GB via IQ4-XS), Arc Pro B60 (24 GB via W4-g32 / IQ4-XS / Mix-A18 / 2x-4x QAT-g256), and 1x/2x/4x Arc Pro B70/B65 (32 GB).",
       "license_note": "Muse-Glimmer-1.5-30B retains its upstream model license (see LICENSE and USAGE_POLICY.md in the repository); B-Line engine is Apache-2.0.",
       "install_mode": "unified_hf",
       "install_args": [],
@@ -1108,15 +1429,25 @@
         {
           "id": "qat-g256",
           "subfolder": "QAT-g256",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 QAT-g256 Flagship",
+          "also_includes": [
+            "W4-g32"
+          ],
+          "serve_subfolder": "W4-g32",
+          "label": "1x / 2x / 4x Arc Pro B70 (32 GB) & 2x-4x B60 — Official INT4 QAT-g256 Flagship (28.4 GiB)",
+          "summary": "Fastest XMX flagship (downloads W4-g32 base + Meta INT4 QAT-g256 overlay; 0 re-quantization loss, auto-detected by bline-server).",
           "min_vram_per_card_gib": 24,
+          "min_vram_per_card_gib_by_tp": {
+            "1": 32,
+            "2": 24,
+            "4": 24
+          },
           "cards_supported": [
             1,
             2,
             4
           ],
-          "download_gib": 19,
-          "disk_need_gib": 21,
+          "download_gib": 29,
+          "disk_need_gib": 32,
           "kv": "int4",
           "context": 131072,
           "extra_env": {}
@@ -1124,15 +1455,16 @@
         {
           "id": "w4-g32",
           "subfolder": "W4-g32",
-          "label": "Arc Pro B70 (32 GB) / B60 (24 GB) / 2x-4x TP \u2014 W4-g32",
+          "label": "1x / 2x / 4x Arc Pro B70 (32 GB) / B60 (24 GB) — Standalone W4-g32 (15.0 GiB)",
+          "summary": "Single-folder 15.0 GiB 4-bit pack for 24-32 GB GPUs when you want a smaller download without the QAT overlay.",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             1,
             2,
             4
           ],
-          "download_gib": 19,
-          "disk_need_gib": 21,
+          "download_gib": 15,
+          "disk_need_gib": 17,
           "kv": "int4",
           "context": 131072,
           "extra_env": {}
@@ -1140,11 +1472,27 @@
         {
           "id": "iq4-xs",
           "subfolder": "IQ4-XS",
-          "label": "Arc Pro B60 (24 GB) \u2014 IQ4-XS",
-          "min_vram_per_card_gib": 24,
+          "label": "1x Arc Pro B50 (16 GB) / B60 (24 GB) — Compact IQ4-XS (13.8 GiB)",
+          "summary": "Smallest 13.8 GiB 4-bit pack: fits a single 16 GB Arc Pro B50 or leaves maximum KV cache room on 24 GB B60.",
+          "min_vram_per_card_gib": 16,
           "cards_supported": [
             1,
             2
+          ],
+          "download_gib": 14,
+          "disk_need_gib": 16,
+          "kv": "int4",
+          "context": 131072,
+          "extra_env": {}
+        },
+        {
+          "id": "mix-a18",
+          "subfolder": "Mix-A18",
+          "label": "1x Arc Pro B60 (24 GB) / B70 (32 GB) — High-Precision Mix-A18 (16.9 GiB, KL 0.00823)",
+          "summary": "Higher-precision 5.22-bpw imatrix mixed Q8/Q6/Q4 pack (96.0% top-1 vs BF16) for single 24-32 GB GPUs.",
+          "min_vram_per_card_gib": 24,
+          "cards_supported": [
+            1
           ],
           "download_gib": 17,
           "disk_need_gib": 19,
@@ -1155,29 +1503,16 @@
         {
           "id": "mix-b22",
           "subfolder": "Mix-B22",
-          "label": "Arc Pro B50 (16 GB) \u2014 Mix-B22",
-          "min_vram_per_card_gib": 16,
+          "label": "1x Arc Pro B70 / B65 (32 GB) — Near-Lossless Mix-B22 (20.4 GiB, KL 0.00189)",
+          "summary": "Near-lossless 6.27-bpw imatrix mixed Q8/Q5 pack (97.8% top-1 vs BF16) for single 32 GB GPUs.",
+          "min_vram_per_card_gib": 32,
           "cards_supported": [
             1
           ],
-          "download_gib": 14,
-          "disk_need_gib": 16,
+          "download_gib": 21,
+          "disk_need_gib": 23,
           "kv": "int4",
-          "context": 65536,
-          "extra_env": {}
-        },
-        {
-          "id": "mix-a18",
-          "subfolder": "Mix-A18",
-          "label": "Arc B580 (12 GB) \u2014 Mix-A18",
-          "min_vram_per_card_gib": 12,
-          "cards_supported": [
-            1
-          ],
-          "download_gib": 11,
-          "disk_need_gib": 13,
-          "kv": "int4",
-          "context": 65536,
+          "context": 131072,
           "extra_env": {}
         }
       ],
@@ -1185,23 +1520,38 @@
         {
           "id": "qat",
           "subfolder": "QAT-g256",
-          "label": "QAT-g256 quantized weights subfolder (auto-deduplicated when selected as --tier)",
-          "download_gib": 19,
+          "label": "QAT-g256 official INT4 XMX overlay (13.4 GB, auto-deduplicated with --tier QAT-g256)",
+          "summary": "13.4 GiB Meta INT4 QAT-g256 XMX overlay (already included with --tier QAT-g256; optional add-on for --tier W4-g32).",
+          "kind": "quant",
+          "slot": "qat",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 13.4,
           "server_flag": null,
           "needs_engram_tables": false
         },
         {
           "id": "drafter",
           "subfolder": "DBlaze-P8",
-          "label": "DBlaze-P8 speculative drafter",
-          "download_gib": 1,
+          "label": "DBlaze-P8 full-weight 2.77B speculative drafter (5.2 GB)",
+          "summary": "Unfrozen 2.77B speculative drafter (5.16 GiB BF16, quantizes to INT4 in VRAM) for 165-318 tok/s T=1.0 lossless decode.",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 5.2,
           "server_flag": "--drafter-model",
           "needs_engram_tables": false
         },
         {
           "id": "kvqsa",
           "subfolder": "KVQSA-13Global",
-          "label": "KVQSA-13Global 1M sparse attention adapter",
+          "label": "KVQSA-13Global 1M sparse attention adapter (213 MB)",
+          "summary": "213 MB sparse attention adapter for the 13 global layers — reaches 101.7 tok/s T=1.0 (189.3 greedy) at 1M tokens on 1x B70.",
+          "kind": "kv",
+          "slot": "kvqsa",
+          "recommended": true,
+          "default_in_all": true,
           "download_gib": 0.2,
           "server_flag": "--qsa-model",
           "needs_engram_tables": false
@@ -1209,22 +1559,61 @@
         {
           "id": "vision",
           "subfolder": "Vision-Q8",
-          "label": "Vision-Q8 multimodal tower",
-          "download_gib": 0.4,
+          "label": "Vision-Q8 50-layer ViT-G/14 multimodal encoder (1.9 GB)",
+          "summary": "1.91 GiB 8-bit ViT-G/14 image encoder (63-85 ms on Card 0 GPU, or 0 GB GPU VRAM on CPU via --vision-cpu 1).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 1.9,
           "server_flag": "--vision-model",
           "needs_engram_tables": false
         },
         {
           "id": "engram",
           "subfolder": "Engram-L1-Graft-V3",
-          "label": "Engram-L1-Graft-V3 factual-memory graft (uses shared engram_tables_dir)",
+          "label": "Engram-L1-Graft-V3 factual-memory graft (156 MB, uses shared engram_tables_dir)",
+          "summary": "Opt-in 156 MB clean-room Layer-1 factual-memory graft (~165 MiB VRAM; pairs with shared DeepSeek Layer-1 Engram tables).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
           "download_gib": 0.2,
           "server_flag": "--engram-graft",
           "needs_engram_tables": true
         }
       ],
       "note": "Unified Choose-Your-Own-Adventure hub: pass --tier auto|<subfolder> and --with drafter,kvqsa,vision,engram,qat.",
-      "verbatim_cites": []
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "nxtlvltech/Muse-Glimmer-1.5-30B-B-Line"
+        },
+        {
+          "file": "README.md",
+          "text": "165.4 / 164.7 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "243.7 / 244.3 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "308.0 / 317.9 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "101.74 tok/s"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": true,
+      "min_igpu_vram_gib": 28,
+      "best_for": "High-speed 30B dense creative writing, code editing (up to 1,782 tok/s w/ copy-lookup), visual Q&A, and 8x 1M context",
+      "summary": "Meta's 30B dense multimodal model with official lossless INT4 QAT-g256 XMX kernels, full-weight 2.77B DBlaze-P8 drafter (165 / 244 / 318 tok/s T=1.0 on 1x / 2x / 4x B70), 50-layer ViT Vision, and SYCL-graphed 1M KVQSA attention.",
+      "recommended_hardware": "2x or 4x Arc Pro B70/B65 (32 GB) or B60 (24 GB) recommended; 1x B70/B60 (24-32 GB), 1x B50 (16 GB via IQ4-XS), or 64 GB Panther Lake",
+      "footprint_summary": "14-29 GB download (16-32 GB disk) by GPU tier; 14-22 GiB VRAM on 1 card (10.6-12.4 GiB/card on 2x B70); 16-24 GiB RAM",
+      "kv_note": "39 of 52 layers use compact 2048-token sliding rings; rotated 4-bit KV (--kv int4 or int4-swa8) shrinks 1M context to 3.69 GiB (8x 1M live on 2x B70)."
     },
     {
       "id": "nemochonk",
@@ -1239,9 +1628,9 @@
       "drafter_repo": "nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line",
       "drafter_local_name": "DBlaze-V2",
       "manifest": null,
-      "download_gib": 50,
+      "download_gib": 52,
       "download_gib_approx": false,
-      "disk_need_gib": 46,
+      "disk_need_gib": 56,
       "cards_supported": [
         2,
         4
@@ -1259,14 +1648,14 @@
       },
       "measured": true,
       "measured_speeds": {
-        "4_cards": "238.0 tok/s T=1.0 / 264.2 greedy / 491 wall C=8 on 4x Arc Pro B70",
-        "2_cards": "176.4 tok/s T=1.0, 7,128 -> 5,075 prefill (4K-256K) on 2x B70; 119.6 tok/s on 2x Arc Pro B60",
-        "source": "B-Line v1.4.4 / v1.5.0 bare-metal benchmarks"
+        "4_cards": "239.5 tok/s T=1.0 (264.2 greedy), 523.7 tok/s C=8, 6,369 -> 4,691 tok/s prefill (4K-256K), 1M ctx on 4x Arc Pro B70",
+        "2_cards": "181.4 tok/s T=1.0 (195.2 med greedy), 7,128 -> 5,075 tok/s prefill (4K-256K) on 2x B70; 119.6 tok/s T=1.0 on 2x Arc Pro B60",
+        "source": "README.md B-Line v1.4.4-v1.5.0 NemoChonk bare-metal benchmarks"
       },
-      "size_source": "Unified HF hub subfolders: 42 GiB (2xB60-Mixed) or 50 GiB (MXFP4-Q8) plus optional add-ons.",
+      "size_source": "Live HF hub subfolders (recursive): 41.42 GiB (2xB60-Mixed) or 51.34 GiB (MXFP4-Q8) plus optional add-ons.",
       "ram_source": "24 GiB host RAM on 2 cards, 32 GiB on 4 cards.",
       "vram_source": "2x or 4x Arc Pro B70 (32 GB) for native MXFP4-Q8; 2x Arc Pro B60 (24 GB) for 2xB60-Mixed.",
-      "license_note": "NemoChonk-Nano-95B-A7B retains its upstream Apache-2.0 license; B-Line quant packs and adapters are Apache-2.0.",
+      "license_note": "NemoChonk-Nano-95B-A7B-Preview is distributed under the Mistral 5 Ecosystem Open-Weight License (see LICENSE.md in the HF hub); B-Line engine and DBlaze/Engram adapters are Apache-2.0.",
       "install_mode": "unified_hf",
       "install_args": [],
       "install_cmd": "scripts/bline-ctl.sh models install nemochonk --tier auto",
@@ -1274,14 +1663,15 @@
         {
           "id": "mxfp4-q8",
           "subfolder": "MXFP4-Q8",
-          "label": "2x / 4x Arc Pro B70 (32 GB) \u2014 Native MXFP4-Q8",
+          "label": "2x / 4x Arc Pro B70/B65 (32 GB) — Flagship Native MXFP4-Q8 (51.3 GiB, KL 0.00467)",
+          "summary": "Near-lossless MXFP4+Q8 pack for two or four 32 GB GPUs (181.4 tok/s on 2x B70, 239.5 tok/s on 4x B70, up to 1M ctx).",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             2,
             4
           ],
-          "download_gib": 50,
-          "disk_need_gib": 55,
+          "download_gib": 52,
+          "disk_need_gib": 56,
           "kv": "int4",
           "context": 262144,
           "extra_env": {}
@@ -1289,7 +1679,8 @@
         {
           "id": "2xb60-mixed",
           "subfolder": "2xB60-Mixed",
-          "label": "2x Arc Pro B60 (24 GB) \u2014 Mixed IQ3_S + Q6_K",
+          "label": "2x / 4x Arc Pro B60 (24 GB) — Compact Mixed IQ3_S + Q6_K (41.4 GiB, KL 0.05681)",
+          "summary": "Precision-tuned 41.4 GiB pack fitting 100% in VRAM across two 24 GB Arc Pro B60 cards (119.6 tok/s at 128K context).",
           "min_vram_per_card_gib": 24,
           "cards_supported": [
             2,
@@ -1306,30 +1697,69 @@
         {
           "id": "drafter",
           "subfolder": "DBlaze-V2",
-          "label": "DBlaze-V2 speculative drafter",
-          "download_gib": 1,
+          "label": "DBlaze-V2 Wide-Tree speculative drafter (3.8 GB folder: safetensors + GGUF)",
+          "summary": "Fine-tuned Wide-Tree speculative drafter (~0.5 GiB INT4 VRAM) pushing decode to 181-240 tok/s with identical output.",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 3.8,
           "server_flag": "--drafter-model",
           "needs_engram_tables": false
         },
         {
           "id": "vision",
           "subfolder": "Vision-Q8",
-          "label": "Vision-Q8 multimodal tower",
-          "download_gib": 0.4,
+          "label": "Vision-Q8 30-layer Pixtral multimodal OCR tower (1.7 GB)",
+          "summary": "1.68 GiB 30-layer Pixtral 8-bit image & document OCR encoder (1.09 s on Card 0 GPU, or 0 GB VRAM on CPU via --vision-cpu 1).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 1.7,
           "server_flag": "--vision-model",
           "needs_engram_tables": false
         },
         {
           "id": "engram",
           "subfolder": "Engram-L1-Graft-V3",
-          "label": "Engram-L1-Graft-V3 factual-memory graft (uses shared engram_tables_dir)",
+          "label": "Engram-L1-Graft-V3 factual-memory graft (220 MB, uses shared engram_tables_dir)",
+          "summary": "Opt-in 220 MB clean-room Layer-1 factual-memory graft (+10.8 pp strict factual QA; pairs with shared DeepSeek Engram tables).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
           "download_gib": 0.2,
           "server_flag": "--engram-graft",
           "needs_engram_tables": true
         }
       ],
       "note": "Unified Choose-Your-Own-Adventure hub: pass --tier auto|<subfolder> and --with drafter,vision,engram.",
-      "verbatim_cites": []
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line"
+        },
+        {
+          "file": "README.md",
+          "text": "239.5 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "181.4 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "119.6"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": false,
+      "best_for": "Heavyweight 95B (7B active) multilingual coding, deep reasoning, 1M-token reading, and Pixtral OCR on 2x-4x GPUs",
+      "summary": "Mistral's 95B (7B active) hybrid GDP + DSA Sparse Attention + 512-expert MoE model. Delivers 239.5 tok/s on 4x B70, 181.4 tok/s on 2x B70 (7,128 -> 5,075 tok/s XMX prefill, 1M NIAH 4/4), and 119.6 tok/s on 2x 24 GB B60.",
+      "recommended_hardware": "4x Arc Pro B70/B65 (32 GB) recommended, 2x Arc Pro B70/B65 (32 GB), or 2x-4x Arc Pro B60 (24 GB via 2xB60-Mixed)",
+      "footprint_summary": "42 GB (2xB60-Mixed) or 52 GB (MXFP4-Q8) download (46-56 GB disk); 15.2 GiB/card on 4x B70, 27.8 GiB/card on 2x B70, 22.8 GiB/card on 2x B60; 24-32 GiB RAM",
+      "kv_note": "4-bit rotated KV cache (--kv int4) + DSA sparse attention holds up to 1M tokens in VRAM (28.8 GiB/card at 1M on 2x B70; 128K on 2x B60)."
     },
     {
       "id": "dory2",
@@ -1345,7 +1775,7 @@
       "drafter_local_name": null,
       "manifest": null,
       "download_gib": 4,
-      "download_gib_approx": true,
+      "download_gib_approx": false,
       "disk_need_gib": 5,
       "cards_supported": [
         1
@@ -1376,7 +1806,8 @@
         {
           "id": "q8_0",
           "subfolder": "Q8_0",
-          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 (12-32 GB) \u2014 Near-Lossless Q8_0 (4.07 GiB, KL 0.00078)",
+          "label": "1x Arc Pro B70 / B60 / B50 / Arc B580 / 32+ GB Panther Lake (12-32 GB) — Near-Lossless Q8_0 (4.09 GiB, KL 0.00078)",
+          "summary": "Near-lossless 8-bit pack (98.6% top-1 match) fitting 256K context in ~6.1 GiB VRAM on any >= 12 GB GPU.",
           "min_vram_per_card_gib": 12,
           "cards_supported": [
             1
@@ -1390,7 +1821,8 @@
         {
           "id": "w4_g32-q8",
           "subfolder": "W4_G32-Q8",
-          "label": "Compact 8-12 GB GPUs & Thin Laptops \u2014 W4_G32-Q8 (2.69 GiB, KL 0.04371)",
+          "label": "Compact 8-12 GB GPUs & 16 GB Laptops — Ultra-Fast W4_G32-Q8 (2.71 GiB, KL 0.04371)",
+          "summary": "2.7 GiB 4-bit speed pack (78.5-80.3 tok/s loop_draft, 150.7 tok/s K=1) fitting 8-10 GB cards and 16 GB laptops.",
           "min_vram_per_card_gib": 8,
           "cards_supported": [
             1
@@ -1404,29 +1836,80 @@
       ],
       "addons": [
         {
+          "id": "vision",
+          "subfolder": "DeepSeek-Vision-Q8",
+          "label": "DeepSeek-Vision-Q8 universal ViT vision tower (406 MB, MIT)",
+          "summary": "406 MB 8-bit ViT image encoder (0.41 GiB GPU VRAM or 0 GB VRAM on CPU; combine with vision-graft for technical OCR).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": false,
+          "default_in_all": true,
+          "download_gib": 0.4,
+          "server_flag": "--vision-model",
+          "needs_engram_tables": false
+        },
+        {
+          "id": "vision-graft",
+          "subfolder": "Vision-Graft",
+          "label": "Dory 2.0 Post-Vision V3 OCR Bridge (38 MB, --vision-bridge)",
+          "summary": "38 MB Apache-2.0 technical OCR projector (82% code / 76% terminal OCR preview; pair with --with vision).",
+          "kind": "vision",
+          "slot": "vision-bridge",
+          "recommended": false,
+          "default_in_all": true,
+          "download_gib": 0.1,
+          "server_flag": "--vision-bridge",
+          "needs_engram_tables": false
+        },
+        {
           "id": "engram",
           "subfolder": "Engram-L1",
-          "label": "Engram-L1 clean-room factual-memory graft (72 MiB, recommended alpha=0.15, uses shared engram_tables_dir)",
+          "label": "Engram-L1 clean-room factual-memory graft (72 MB, uses shared engram_tables_dir)",
+          "summary": "Opt-in 72 MB Layer-1 factual-memory graft pilot (recommended --engram-graft-alpha 0.15; uses shared engram_tables_dir).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
           "download_gib": 0.1,
           "server_flag": "--engram-graft",
           "needs_engram_tables": true
         }
       ],
       "note": "Unified B-Line hub (nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line): Q8_0 flagship (KL 0.00078) and W4_G32-Q8 speed tier (KL 0.04371) with optional Engram-L1 graft (--engram-graft). Optional zero-extra-weight self-speculation is enabled by passing --dory-loop-draft 1 (K=1 -> K=4) to bline-server.",
-      "verbatim_cites": []
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "nxtlvltech/NVIDIA-Nemotron-Labs-Dory2.0-4B-B-Line"
+        },
+        {
+          "file": "README.md",
+          "text": "150.7 tok/s"
+        },
+        {
+          "file": "README.md",
+          "text": "300.8 tok/s"
+        }
+      ],
+      "flagship": false,
+      "igpu_supported": true,
+      "best_for": "Ultra-lightweight 4B coding, fast chat, and technical OCR on 8-32 GB GPUs and thin laptops",
+      "summary": "NVIDIA's 4.1B looped hybrid Gated DeltaNet + GQA model reaching 90.1% of B70 memory bandwidth: 59.5-80.3 tok/s with built-in zero-extra-weight loop_draft (up to 150.7 tok/s K=1, 300.8 tok/s C=16) in just 4-6 GiB VRAM.",
+      "recommended_hardware": "Any Intel Arc GPU >= 8 GB VRAM (B70, B65, B60, B50, B580, B570) or 16-64 GB Panther Lake laptop iGPU",
+      "footprint_summary": "2.7-4.1 GB download (4-5 GB disk); 4.1-6.1 GiB total VRAM incl. 128K-256K KV cache; 8 GiB system RAM",
+      "kv_note": "last_loop 4-bit KV cache (--kv int4) fits a 256,000-token context window inside just 6.07 GiB total VRAM on Q8_0."
     },
     {
       "id": "hy41-flash",
-      "name": "Tencent Hy4.1-flash (Unified Hub)",
-      "family": "Hy4.1-flash",
-      "variant": "Unified Wave 1 + Wave 2 HF hub: Official Lossless INT4-Main (80.53 GiB, 4x B70 pure VRAM / 1x B70 hybrid) + 3 imatrix Pure-VRAM IQ Packs (3x B70 IQ3_S, 2x B70 IQ2_S, 2x B60 IQ2_XXS) + Engram-FP8 (61.47 GiB, 0 VRAM) + DFly2.1 + SigLIP2 Vision",
+      "name": "Tencent Hy4.1-Flash (Unified Hub)",
+      "family": "Hy4.1-Flash",
+      "variant": "v1.5.7 Unified HF hub: 4x B70 Lossless INT4-Main, 3x B70 / 4x B60 IQ3_S Flagship, 2x B70 IQ2_S-Mix, and 1x B70 / 2x B60 / B50 / B580 / Panther Lake IQ2_XXS-Mix + Engram-FP8 / Engram-NF4-G32 + DBlaze-V3 + Vision-Hy41",
       "tier": "bline",
       "arch": "hy41",
       "preset": "hy41-flash",
       "local_dir_name": "hy41-flash",
       "repo": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line",
       "drafter_repo": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line",
-      "drafter_local_name": "DFly2.1",
+      "drafter_local_name": "DBlaze-V3",
       "manifest": null,
       "download_gib": 81,
       "download_gib_approx": false,
@@ -1441,31 +1924,29 @@
       "multi_copy_supported": true,
       "min_vram_per_card_gib": 24,
       "min_vram_per_card_gib_by_tp": {
-        "1": 32,
+        "1": 12,
         "2": 24,
         "3": 32,
         "4": 24
       },
       "ram_gib_by_tp": {
-        "1": 96,
+        "1": 24,
         "2": 16,
         "3": 16,
         "4": 16
       },
       "measured": true,
       "measured_speeds": {
-        "4x_b70_int4_main": "29.8-30.3 tok/s plain (T=1.0), 37.0 tok/s DFly2.1 (exact_match=True), 471.9 tok/s 4K PF, 88.5 tok/s C=4; 1M ctx in 24.41 GiB/card (81K NIAH exact)",
-        "3x_b70_iq3s_flagship": "34.8 tok/s plain (T=1.0), 44.1 tok/s T=1.0 / 44.4 tok/s greedy DFly2.1 (exact_match=True), 312.0 tok/s 4K PF; KL=0.02085 (95.62% top-1), 23.99 GiB weights + 3.81 GiB 1M KV",
-        "3x_b70_int4_main": "30.2-30.7 tok/s plain (T=1.0), 38.3 tok/s DFly2.1 (exact_match=True), 100% pure VRAM (27.12 GiB/card)",
-        "2x_b70_iq2s_mix": "32.3 tok/s plain (T=1.0), 40.6 tok/s T=1.0 / 42.6 tok/s greedy DFly2.1 (exact_match=True), 391.3 tok/s 4K PF; KL=0.06291 (91.25% top-1), 28.39 GiB weights, 0 cold RAM",
-        "2x_b60_iq2xxs_mix": "32.4 tok/s plain (T=1.0), 391.2 tok/s 4K PF; KL=0.11192 (89.69% top-1), 22.60 GiB weights + 0.14 GiB KV = 22.74 GiB/card, 0 cold RAM",
-        "2x_b70_int4_hybrid": "22.1-24.1 tok/s plain (T=1.0), 26.7 tok/s DFly2.1 (exact_match=True), 92.4% VRAM hit via hy41.xrc",
-        "1x_b70_int4_hybrid": "16.6-19.1 tok/s plain (T=1.0), 19.4 tok/s DFly2.1 (exact_match=True), 64.4% VRAM hit + 64T AVX2 cold MoE",
-        "source": "B-Line v1.5.4 live Intel Arc Pro B70 runs (NEO 26.44.40734.8, SYCL_UR_USE_LEVEL_ZERO_V2=1, FAULT_DELTA=0)."
+        "4_cards": "102.0 tok/s plain, 139.0 avg / 237.0 peak tok/s w/ DBlaze-V3, 2,495-2,859 tok/s prefill (4K-120K), 331.2 tok/s C=8 on 4x B70 (INT4-Main); 161.6 avg / 228.9 peak (IQ2_XXS-Mix)",
+        "3_cards": "73.4-75.5 tok/s plain, 114.4 avg / 139.7 peak tok/s, 1,188 tok/s 4K prefill in 23.72 GiB/card pure VRAM on 3x B70 (3xB70-96GB-IQ3S-Flagship, KL 0.01240)",
+        "2_cards": "71.5 tok/s plain, 130.0 avg / 190.6 peak tok/s w/ DBlaze-V3, 2,144 tok/s 4K prefill on 2x B70 (IQ2_XXS-Mix; 183.3 peak on IQ2_S-Mix); pure VRAM 22.28 GiB/card on 2x B60",
+        "1_card": "40.6 tok/s plain, 73.7 unseen avg / 117.5 peak tok/s w/ DBlaze-V3 (55.5 avg / 92.8 peak on 16T desktop), 1,236-1,278 tok/s prefill, C=8 136.4 tok/s on 1x B70; 30-38 tok/s on B50 (16 GB); 25-28 tok/s on B580 (12 GB)",
+        "longest_prompt": "1M tokens (NIAH PASS in 27.60 GiB total VRAM on 1x B70 and 26.18 GiB/card on 4x B70)",
+        "source": "B-Line v1.5.7 live Intel Arc benchmarks & nxtlvltech/Tencent-Hy4.1-Flash-B-Line model card (NEO 26.44.40734.8, FAULT_DELTA=0)"
       },
-      "size_source": "Wave 1 verified SHA256SUMS: INT4-Main (80.53 GiB, 51/51), Engram-FP8 (61.47 GiB, 9/9), DFly2.1 (1.19 GiB, 2/2), Vision-SigLIP2-Q8 (0.62 GiB, 2/2). Wave 2 imatrix pure-VRAM packs: 3xB70-96GB-IQ3S-Flagship (71.14 GiB), 2xB70-64GB-IQ2S-Mix (57.56 GiB), 2xB60-48GB-IQ2XXS-Mix (45.97 GiB).",
-      "ram_source": "Base host RAM floor using NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 4x/3x/2x cards (100% pure-VRAM Wave 1/Wave 2 packs), 96 GiB on 1x B70 (lossless INT4-Main + AVX2 Hot/Cold MoE offload). Add +64 GiB RAM for <5 us/tok Host-RAM mmap Engram-FP8.",
-      "vram_source": "4x Arc Pro B70 (128 GB): INT4-Main 100% pure VRAM (~23.0 GiB/card); 3x Arc Pro B70 (96 GB) or 4x Arc Pro B60 (96 GB): 3xB70-96GB-IQ3S-Flagship 100% pure VRAM (71.14 GiB); 2x Arc Pro B70 (64 GB): 2xB70-64GB-IQ2S-Mix 100% pure VRAM (57.56 GiB); 2x Arc Pro B60 (48 GB): 2xB60-48GB-IQ2XXS-Mix 100% pure VRAM (45.97 GiB); 1x Arc Pro B70 (32 GB): lossless INT4-Main + pinned Host-RAM AVX2 cold MoE.",
+      "size_source": "Live v1.5.7 HF hub subfolders (SHA256SUMS verified): INT4-Main (80.53 GiB), 3xB70-96GB-IQ3S-Flagship (71.15 GiB), 2xB70-64GB-IQ2S-Mix (57.56 GiB), 2xB60-48GB-IQ2XXS-Mix (45.98 GiB), Engram-FP8 (61.47 GiB), Engram-NF4-G32 (33.19 GiB), DBlaze-V3 (1.19 GiB), Vision-Hy41 (0.87 GiB), DFly2.1 (1.19 GiB), Vision-SigLIP2-Q8 (0.62 GiB).",
+      "ram_source": "Base host RAM floor with NVMe pread Engram (XEN_HY41_ENGRAM_BACKEND=pread): 16 GiB on 2x/3x/4x pure-VRAM setups, 24 GiB on 1x B70 w/ IQ2_XXS-Mix (14.5 GiB cold experts in RAM; >= 54 GiB combined GPU VRAM + free RAM across 1-card B70/B60/B50/B580 setups, and 64 GiB unified memory on Panther Lake). Explicit --tier INT4-Main hybrid requires >= 64 GiB free RAM; for host-RAM mmap Engram, pair 64 GB hosts with Engram-NF4-G32 (33.2 GiB) and >= 96-128 GB hosts with Engram-FP8 (61.5 GiB).",
+      "vram_source": "4x B70 (128 GB): INT4-Main pure VRAM (~20.4-26.2 GiB/card); 3x B70 / 4x B60 (96 GB): 3xB70-96GB-IQ3S-Flagship pure VRAM (23.72 GiB/card); 2x B70 (64 GB): 2xB70-64GB-IQ2S-Mix pure VRAM (28.07 GiB/card); 1x B70 (28.8 GiB VRAM + W-TinyLFU), 2x B60 (22.28 GiB/card pure VRAM), 1x B50 16 GB (12.0 GiB auto-fit), 1x B580 12 GB (8.0 GiB auto-fit), and 64 GB Panther Lake (unified GPU auto-fit): 2xB60-48GB-IQ2XXS-Mix.",
       "license_note": "Tencent Hy4.1-flash weights are distributed under the Tencent Hy License, Version 1.0 (derived from Apache-2.0 with Section 10 MaaS commercial terms).",
       "install_mode": "unified_hf",
       "install_args": [],
@@ -1474,14 +1955,16 @@
         {
           "id": "4xb70-int4-main",
           "subfolder": "INT4-Main",
-          "label": "4x Arc Pro B70 (128 GB) \u2014 Official Lossless INT4-Main (80.53 GiB, 100% pure VRAM ~23.0 GiB/card)",
+          "igpu_ok": false,
+          "label": "4x Arc Pro B70/B65 (128 GB) — Official Lossless INT4-Main (80.53 GiB, KL 0.00000, 100% pure VRAM)",
+          "summary": "Official zero-loss INT4 pack (100% top-1 match, 139 avg / 237 peak tok/s w/ DBlaze-V3) fitting 100% in VRAM across 4x 32 GB GPUs.",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             4
           ],
           "download_gib": 81,
           "disk_need_gib": 86,
-          "kv": "int4",
+          "kv": "int4-swa8",
           "context": 262144,
           "extra_env": {
             "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
@@ -1490,7 +1973,9 @@
         {
           "id": "3xb70-iq3s",
           "subfolder": "3xB70-96GB-IQ3S-Flagship",
-          "label": "3x Arc Pro B70 (96 GB) / 4x Arc Pro B60 (96 GB) \u2014 imatrix Pure-VRAM IQ3_S+INT4 Flagship (71.14 GiB, KL 0.02085, 95.62% top-1, 44.1 tok/s DFly2.1)",
+          "igpu_ok": false,
+          "label": "3x Arc Pro B70 (96 GB) / 4x Arc Pro B60 (96 GB) — RCO Pure-VRAM IQ3_S Flagship (71.15 GiB, KL 0.01240)",
+          "summary": "Near-lossless RCO IQ3_S+INT4 pack (-40.5% KL, 114.4 avg / 139.7 peak tok/s) fitting 100% in VRAM on 3x B70 or 4x B60.",
           "min_vram_per_card_gib": 24,
           "min_vram_per_card_gib_by_tp": {
             "3": 32,
@@ -1502,7 +1987,7 @@
           ],
           "download_gib": 71,
           "disk_need_gib": 76,
-          "kv": "int4",
+          "kv": "int4-swa8",
           "context": 262144,
           "extra_env": {
             "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
@@ -1511,31 +1996,50 @@
         {
           "id": "2xb70-iq2s",
           "subfolder": "2xB70-64GB-IQ2S-Mix",
-          "label": "2x Arc Pro B70 (64 GB) \u2014 imatrix Pure-VRAM IQ2_S+IQ3_S Mix (57.56 GiB, KL 0.06291, 91.25% top-1, 40.6 tok/s DFly2.1)",
+          "igpu_ok": false,
+          "label": "2x Arc Pro B70/B65 (64 GB) — RCO Pure-VRAM IQ2_S+IQ3_S Mix (57.56 GiB, KL 0.04781, 183.3 peak tok/s)",
+          "summary": "High-accuracy 2-card pure-VRAM pack (-24.0% KL RCO) keeping all 512 experts + GPU Vision inside two 32 GB cards.",
           "min_vram_per_card_gib": 32,
           "cards_supported": [
             2
           ],
           "download_gib": 58,
           "disk_need_gib": 63,
-          "kv": "int4",
-          "context": 131072,
+          "kv": "int4-swa8",
+          "context": 135168,
           "extra_env": {
             "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
           }
         },
         {
           "id": "2xb60-iq2xxs",
+          "aliases": [
+            "iq2xxs-mix",
+            "1xb70-iq2xxs"
+          ],
           "subfolder": "2xB60-48GB-IQ2XXS-Mix",
-          "label": "2x Arc Pro B60 (48 GB) \u2014 imatrix Pure-VRAM IQ2_XXS+IQ2_S Mix (45.97 GiB, KL 0.11192, 89.69% top-1, 32.4 tok/s plain in 22.74 GiB/card)",
-          "min_vram_per_card_gib": 24,
+          "igpu_ok": true,
+          "label": "1x B70 / 2x B60 / B50 (16 GB) / B580 (12 GB) / 64 GB Panther Lake — Universal IQ2_XXS-Mix (45.98 GiB, 86.4% 44-task)",
+          "summary": "Universal high-accuracy pack (38/44 = 86.4%): 73.7 avg / 117.5 peak tok/s & 1M ctx on 1x B70, pure VRAM on 2x B60 / 2x-4x B70, and zero-flag auto-fit on 16 GB B50, 12 GB B580, and 64 GB Panther Lake.",
+          "min_vram_per_card_gib": 12,
+          "min_igpu_vram_gib": 48,
+          "min_vram_per_card_gib_by_tp": {
+            "1": 12,
+            "2": 24,
+            "4": 24
+          },
+          "min_combined_mem_gib_by_tp": {
+            "1": 54
+          },
           "cards_supported": [
-            2
+            1,
+            2,
+            4
           ],
           "download_gib": 46,
           "disk_need_gib": 51,
-          "kv": "int4",
-          "context": 65536,
+          "kv": "int4-swa8",
+          "context": 135168,
           "extra_env": {
             "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
           }
@@ -1543,7 +2047,10 @@
         {
           "id": "int4-hybrid",
           "subfolder": "INT4-Main",
-          "label": "1x Arc Pro B70 (32 GB) (or explicit lossless INT4 on 1x-4x) \u2014 Official Lossless INT4-Main (80.53 GiB, AVX2 Hot/Cold RAM MoE offload)",
+          "igpu_ok": false,
+          "min_ram_gib": 64,
+          "label": "Explicit Lossless INT4-Main Hybrid (1x-3x 32 GB B70/B65 or 2x/4x B60, 80.53 GiB, Host-RAM MoE offload)",
+          "summary": "Explicit zero-loss INT4-Main option (--tier INT4-Main) for 1-3 GPU workstations with >= 64-96 GiB system RAM.",
           "min_vram_per_card_gib": 24,
           "min_vram_per_card_gib_by_tp": {
             "1": 32,
@@ -1559,7 +2066,7 @@
           ],
           "download_gib": 81,
           "disk_need_gib": 86,
-          "kv": "int4",
+          "kv": "int4-swa8",
           "context": 65536,
           "extra_env": {
             "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
@@ -1569,31 +2076,138 @@
       "addons": [
         {
           "id": "engram",
+          "aliases": [
+            "engram-fp8"
+          ],
           "subfolder": "Engram-FP8",
-          "label": "REQUIRED for full quality: Engram-FP8 zero-VRAM tables (61.47 GiB, HY41ENG1 bit-exact, RAM mmap / NVMe pread)",
+          "label": "REQUIRED for full quality (>64 GB RAM or NVMe pread): Engram-FP8 zero-VRAM tables (61.47 GiB)",
+          "summary": "Full-precision 8-bit HY41ENG1 4-layer factual memory tables (61.5 GB, uses 0 GB GPU VRAM; streams from RAM or NVMe pread).",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": true,
+          "default_in_all": true,
           "download_gib": 61.5,
           "server_flag": "--engram-tables",
           "needs_engram_tables": false
         },
         {
+          "id": "engram-nf4",
+          "aliases": [
+            "nf4-engram"
+          ],
+          "subfolder": "Engram-NF4-G32",
+          "label": "Compact 64 GB RAM / Panther Lake option: Engram-NF4-G32 4-bit tables (33.19 GiB, -46% size, 0 VRAM)",
+          "summary": "Compact 4-bit NF4 factual memory alternative (33.2 GB, -46% smaller than Engram-FP8, cos 0.9962, 0 GB GPU VRAM) for 64 GB RAM hosts.",
+          "kind": "engram",
+          "slot": "engram",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 33.2,
+          "server_flag": "--engram-tables",
+          "needs_engram_tables": false
+        },
+        {
           "id": "drafter",
-          "subfolder": "DFly2.1",
-          "label": "DFly2.1 5-layer KV/Index-shared speculative drafter (1.19 GiB)",
+          "aliases": [
+            "dblaze-v3",
+            "dblaze"
+          ],
+          "subfolder": "DBlaze-V3",
+          "label": "Recommended Drafter: DBlaze-V3 fine-tuned speculative drafter (1.19 GiB disk, 0.45 GiB VRAM)",
+          "summary": "Fine-tuned speculative drafter (0.45 GiB VRAM) boosting decode speed 1.7x-2.0x (+11.5-13.4% over stock DFly2.1) with identical output.",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": true,
+          "default_in_all": true,
           "download_gib": 1.2,
           "server_flag": "--drafter-model",
           "needs_engram_tables": false
         },
         {
           "id": "vision",
+          "aliases": [
+            "vision-hy41"
+          ],
+          "subfolder": "Vision-Hy41",
+          "label": "Recommended Vision: Vision-Hy41 lossless BF16 native SigLIP2-So400m AnyRes encoder (0.87 GiB)",
+          "summary": "Lossless BF16 native SigLIP2-So400m AnyRes image & OCR encoder (6.8-14.6 ms on GPU last card, or 0 GB VRAM on CPU via --vision-cpu 1).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": true,
+          "default_in_all": true,
+          "download_gib": 0.9,
+          "server_flag": "--vision-model",
+          "needs_engram_tables": false
+        },
+        {
+          "id": "dfly",
+          "subfolder": "DFly2.1",
+          "label": "Legacy baseline drafter: DFly2.1 stock 5-layer drafter (1.19 GiB; prefer DBlaze-V3)",
+          "summary": "Upstream stock DFly2.1 speculative drafter kept for backward compatibility (prefer DBlaze-V3 for faster decode).",
+          "kind": "drafter",
+          "slot": "drafter",
+          "recommended": false,
+          "default_in_all": false,
+          "download_gib": 1.2,
+          "server_flag": "--drafter-model",
+          "needs_engram_tables": false
+        },
+        {
+          "id": "vision-q8",
           "subfolder": "Vision-SigLIP2-Q8",
-          "label": "SigLIP2 Q8-g128 vision tower (0.62 GiB, up to 2048x2048, GPU or 0-VRAM CPU)",
+          "label": "Legacy compact vision: Vision-SigLIP2-Q8 8-bit encoder (0.62 GiB; prefer Vision-Hy41)",
+          "summary": "Wave-1 8-bit quantized SigLIP2 vision pack kept for backward compatibility (prefer Vision-Hy41 native BF16 AnyRes).",
+          "kind": "vision",
+          "slot": "vision",
+          "recommended": false,
+          "default_in_all": false,
           "download_gib": 0.6,
           "server_flag": "--vision-model",
           "needs_engram_tables": false
         }
       ],
-      "note": "Combined Wave 1 + Wave 2 unified B-Line hub (nxtlvltech/Tencent-Hy4.1-Flash-B-Line): auto-selects 100% pure-VRAM packs for 4x B70 (INT4-Main), 3x B70 / 4x B60 (3xB70-96GB-IQ3S-Flagship), 2x B70 (2xB70-64GB-IQ2S-Mix), and 2x B60 (2xB60-48GB-IQ2XXS-Mix), plus lossless INT4-Main + AVX2 Hybrid offload on 1x B70. Always include --with engram for full model quality.",
-      "verbatim_cites": []
+      "note": "v1.5.7 unified B-Line hub (nxtlvltech/Tencent-Hy4.1-Flash-B-Line): auto-selects INT4-Main on 4x B70, 3xB70-96GB-IQ3S-Flagship on 3x B70 / 4x B60, 2xB70-64GB-IQ2S-Mix on 2x B70, and universal 2xB60-48GB-IQ2XXS-Mix on 1x B70 / 2x B60 / 1x B50 / 1x B580 / 64 GB Panther Lake (or explicit --tier INT4-Main for lossless hybrid). Include --with engram,drafter,vision (or --with engram-nf4,drafter,vision on 64 GB RAM machines) for full quality and speed.",
+      "verbatim_cites": [
+        {
+          "file": "README.md",
+          "text": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line"
+        },
+        {
+          "file": "README.md",
+          "text": "INT4-Main"
+        },
+        {
+          "file": "README.md",
+          "text": "3xB70-96GB-IQ3S-Flagship"
+        },
+        {
+          "file": "README.md",
+          "text": "2xB70-64GB-IQ2S-Mix"
+        },
+        {
+          "file": "README.md",
+          "text": "2xB60-48GB-IQ2XXS-Mix"
+        },
+        {
+          "file": "docs/hy41-flash.md",
+          "text": "Tencent Hy License, Version 1.0"
+        },
+        {
+          "file": "docs/hy41-flash.md",
+          "text": "XEN_HY41_ENGRAM_BACKEND=pread"
+        }
+      ],
+      "flagship": true,
+      "igpu_supported": true,
+      "min_igpu_vram_gib": 48,
+      "min_combined_mem_gib_by_tp": {
+        "1": 54
+      },
+      "best_for": "Flagship frontier reasoning, coding, tool calling, 1M-token documents, and AnyRes vision from 1x GPU/laptop to 4x B70",
+      "summary": "Tencent's 42-layer 512-expert MoE + 96-tensor XMX Sparse Indexer + 0-VRAM HY41ENG1 Engram flagship. Runs 100% in VRAM on 2x-4x GPUs (139 avg / 237 peak tok/s on 4x B70) and hits 73.7 unseen avg / 117.5 peak tok/s with 1M context on 1x B70 — plus zero-flag auto-fit on 16 GB B50, 12 GB B580, and 64 GB Panther Lake!",
+      "recommended_hardware": "4x B70 (INT4-Main), 3x B70 / 4x B60 (IQ3_S Flagship), 2x B70 (IQ2_S-Mix), or 1x B70 / 2x B60 / 1x B50 (16 GB) / 1x B580 (12 GB) / 64 GB Panther Lake iGPU (IQ2_XXS-Mix)",
+      "footprint_summary": "46-81 GB weights (+61.5 GB Engram-FP8 or 33.2 GB Engram-NF4-G32 at 0 GB VRAM); 8.0-28.8 GiB VRAM/card; 16 GiB RAM on 2x-4x GPUs, 24 GiB RAM on 1x B70 (>= 54 GiB combined VRAM+RAM on 1-card setups; 64+ GiB for INT4-Main hybrid)",
+      "kv_note": "Hybrid int4-swa8 KV cache (8-bit on 30 sliding-window layers + 4-bit on 12 sparse MLA layers) fits a full 1,048,576-token context window in just 4.63 GiB VRAM!"
     }
   ]
 }

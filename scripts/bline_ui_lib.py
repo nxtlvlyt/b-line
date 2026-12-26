@@ -753,7 +753,11 @@ def build_models_payload(repo_dir, sysfs_root="/sys", meminfo_path=None, models_
     models = []
     for entry in entries:
         state = cli.state_of(entry, view)
-        models.append(cli.payload(entry, state, cli.fit_of(lib, entry, hw, state)))
+        fit = cli.fit_of(lib, entry, hw, state)
+        try:
+            models.append(cli.payload(entry, state, fit, hw=hw))
+        except TypeError:
+            models.append(cli.payload(entry, state, fit))
     hardware = {k: hw.get(k) for k in ("cards", "card_count", "ram_total_gib",
                                        "ram_available_gib", "disk_free_gib", "layout_running")}
     root = str(hw.get("models_root") or "")

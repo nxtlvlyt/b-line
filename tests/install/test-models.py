@@ -530,25 +530,29 @@ def section6_unified(entries):
         ("1b70", "bline-mini", "B70-B60-NVFP4-MXFP8-Q8", 1),
         ("1b580", "cascade3", "B580-12GB-IQ2_S", 1),
         ("1b50", "cascade3", "B50-16GB-IQ3_S", 1),
-        ("1b70", "cascade3", "B70-B60-NVFP4-Q8", 1),
-        ("2b70", "cascade3", "B70-B60-NVFP4-Q8", 2),
-        ("1b580", "muse-glimmer", "Mix-A18", 1),
-        ("1b50", "muse-glimmer", "Mix-B22", 1),
-        ("2b70", "muse-glimmer", "QAT-g256", 2),
-        ("2b60", "nemochonk", "2xB60-Mixed", 2),
-        ("2b70", "nemochonk", "MXFP4-Q8", 2),
-        ("4b70", "nemochonk", "MXFP4-Q8", 4),
+        ("1b70", "cascade3", "B70-B60-NVFP4-Q8", 1, ["B70-B60-NVFP4-Q8/*"]),
+        ("2b70", "cascade3", "B70-B60-NVFP4-Q8", 2, ["B70-B60-NVFP4-Q8/*"]),
+        ("1b50", "muse-glimmer", "IQ4-XS", 1, ["IQ4-XS/*"]),
+        ("1b60", "muse-glimmer", "W4-g32", 1, ["W4-g32/*"]),
+        ("2b70", "muse-glimmer", "QAT-g256", 2, ["W4-g32/*", "QAT-g256/*"]),
+        ("2b60", "nemochonk", "2xB60-Mixed", 2, ["2xB60-Mixed/*"]),
+        ("2b70", "nemochonk", "MXFP4-Q8", 2, ["MXFP4-Q8/*"]),
+        ("4b70", "nemochonk", "MXFP4-Q8", 4, ["MXFP4-Q8/*"]),
     )
-    for tag, mid, want_tier, want_tp in auto_cases:
+    for item in auto_cases:
+        tag, mid, want_tier, want_tp = item[:4]
+        want_inc = item[4] if len(item) > 4 else [want_tier + "/*"]
         r = run_cli(clid, ["install", mid, "--dry-run", "--json"], uenv(tag))
         ok = r.returncode == 0
         plan = json.loads(r.stdout) if ok else {}
         check("auto-tier %s on %s -> %s (tp %d)" % (mid, tag, want_tier, want_tp),
               ok and plan.get("tier") == want_tier and plan.get("tp") == want_tp
-              and plan.get("includes") == [want_tier + "/*"],
+              and plan.get("includes") == want_inc,
               (r.stdout + r.stderr)[-250:])
 
     # 3. Hardware refusal on too-small card or incompatible explicit tier
+    r = run_cli(clid, ["install", "muse-glimmer", "--dry-run"], uenv("1b580"))
+    check("muse-glimmer (30B dense, >= 13.8 GiB) on 1x B580 (12 GB) refused (exit 1)", r.returncode == 1, str(r.returncode))
     r = run_cli(clid, ["install", "nemochonk", "--dry-run"], uenv("1b580"))
     check("nemochonk on 1x B580 refused (exit 1)", r.returncode == 1, str(r.returncode))
     r = run_cli(clid, ["install", "nemochonk", "--tier", "MXFP4-Q8", "--dry-run"], uenv("2b60"))
@@ -594,8 +598,9 @@ def section6_unified(entries):
     # 5. Deduplication (--tier QAT-g256 --with qat,drafter,kvqsa) + invalid args exit 2
     r = run_cli(clid, ["install", "muse-glimmer", "--tier", "QAT-g256", "--with", "qat,drafter,kvqsa", "--dry-run", "--json"], uenv("2b70"))
     pl_m = json.loads(r.stdout) if r.returncode == 0 else {}
-    check("muse-glimmer deduplicates QAT-g256/* and emits --drafter-model + --qsa-model",
-          r.returncode == 0 and pl_m.get("includes") == ["QAT-g256/*", "DBlaze-P8/*", "KVQSA-13Global/*"]
+    check("muse-glimmer QAT-g256 includes W4-g32 base, deduplicates QAT-g256/*, and serves W4-g32",
+          r.returncode == 0 and pl_m.get("includes") == ["W4-g32/*", "QAT-g256/*", "DBlaze-P8/*", "KVQSA-13Global/*"]
+          and pl_m.get("serve_subfolder") == "W4-g32"
           and "--drafter-model" in pl_m.get("launch_cmd", "") and "--qsa-model" in pl_m.get("launch_cmd", ""),
           str(pl_m.get("includes")))
 
@@ -621,7 +626,7 @@ def section6_unified(entries):
                "--local-dir", os.path.join(models, "bline-mini")]
     check("unified install --yes executes exact hf download --include argv and prints bline-server",
           r.returncode == 0 and calls(hf_log) == [want_hf]
-          and "build/bline-server" in r.stdout and "--selfspec-model" in r.stdout and "--vision-model" in r.stdout,
+          and "build/bline-server" in r.stdout and "--selfspec-lora" in r.stdout and "--vision-model" in r.stdout,
           "%d %s" % (r.returncode, str(calls(hf_log)) + r.stdout[-250:]))
 
     # 6b. dory2 unified hub: auto picks Q8_0 on 1x B580 (12 GB), falls back to W4_G32-Q8 on 1x B570 (10 GB),
@@ -663,6 +668,102 @@ def section6_unified(entries):
           r.returncode == 0 and info_j.get("recommended_tier") == "B50-16GB-IQ3_S" and info_j.get("recommended_tier_tp") == 1,
           str(info_j.get("recommended_tier")))
 
+
+def section7_wizard_and_ptl(lib, entries):
+    print("section 7: Panther Lake iGPU detection + First-Launch Setup Wizard build_wizard_catalog() API")
+    spec = importlib.util.spec_from_file_location("bline_models_cli_wiz", os.path.join(REPO, "scripts/bline-models.py"))
+    cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
+
+    # Panther Lake 64 GB laptop (0 cards discrete, 0xb080 iGPU)
+    s_ptl, m_ptl = fake_machine("ptl64", 0, ram=64)
+    open(os.path.join(s_ptl, "bus", "pci", "devices", "0000:00:02.0", "device"), "w", encoding="ascii").write("0xb080\n")
+    hw_ptl64 = hw_env(lib, s_ptl, m_ptl, ram=None, disk=500)
+    check("Panther Lake 0xb080 (64 GiB RAM) -> 1 integrated card with 56 GB unified budget",
+          hw_ptl64["card_count"] == 1 and hw_ptl64["cards"][0].get("integrated") is True
+          and hw_ptl64["cards"][0]["card_vram_gib"] == 56,
+          str(hw_ptl64["cards"]))
+
+    # Discrete card overrides Panther Lake iGPU when both are present
+    s_mix, m_mix = fake_machine("ptl-plus-b70", 1, ram=64)
+    open(os.path.join(s_mix, "bus", "pci", "devices", "0000:00:02.0", "device"), "w", encoding="ascii").write("0xb080\n")
+    hw_mix = hw_env(lib, s_mix, m_mix, ram=None, disk=500)
+    check("Discrete B70 takes priority over Panther Lake iGPU when both exist",
+          hw_mix["card_count"] == 1 and not hw_mix["cards"][0].get("integrated")
+          and hw_mix["cards"][0]["model"] == "Arc Pro B70",
+          str(hw_mix["cards"]))
+
+    # build_wizard_catalog() zero-duplication snapshot
+    saved = {k: os.environ.get(k) for k in ENV_KEYS}
+    try:
+        for k in ENV_KEYS:
+            os.environ.pop(k, None)
+        os.environ["BLINE_FAKE_DISK_GB"] = "500"
+        os.environ["BLINE_SETTINGS_FILE"] = os.path.join(work, "wiz-settings.json")
+        snap_ptl = cli.build_wizard_catalog(
+            models_dir=os.path.join(work, "empty-models"),
+            sysfs=s_ptl,
+            meminfo=m_ptl,
+            bline_home=os.path.join(work, "empty-home"),
+            include_non_fitting=False,
+        )
+        s4, m4 = M["4b70"]
+        snap_4b70 = cli.build_wizard_catalog(
+            models_dir=os.path.join(work, "empty-models"),
+            sysfs=s4,
+            meminfo=m4,
+            bline_home=os.path.join(work, "empty-home"),
+            include_non_fitting=True,
+        )
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    check("build_wizard_catalog() returns schema_version 1, credit, banner, and recommended_model_id",
+          snap_ptl.get("schema_version") == 1
+          and snap_ptl.get("credit") == lib.CREDIT
+          and "Panther Lake" in snap_ptl.get("hardware_banner", "")
+          and snap_ptl.get("recommended_model_id") == "hy41-flash",
+          str({k: snap_ptl.get(k) for k in ("schema_version", "hardware_banner", "recommended_model_id")}))
+    ptl_ids = {m["id"] for m in snap_ptl["models"]}
+    check("Panther Lake 64 GB filters out discrete-only multi-GPU models (nemochonk, deepseek41, qwen38)",
+          "hy41-flash" in ptl_ids and "cascade3" in ptl_ids and "bline-mini" in ptl_ids
+          and "nemochonk" not in ptl_ids and "deepseek41-flash-1214-iq" not in ptl_ids,
+          str(sorted(ptl_ids)))
+    check("build_wizard_catalog(include_non_fitting=True) on 4x B70 returns all %d entries with plain-English UX fields" % len(entries),
+          len(snap_4b70["models"]) == len(entries)
+          and snap_4b70.get("recommended_model_id") == "hy41-flash"
+          and all(bool(m.get("best_for")) and bool(m.get("summary")) and bool(m.get("recommended_install_cmd"))
+                  for m in snap_4b70["models"]),
+          str(len(snap_4b70["models"])))
+
+    # Exercise recommend_model_for_box priority chains across 3x, 2x, 1x 32G, 1x 12G, and 1x 10G cards
+    s3, m3 = fake_machine("3b70-wiz", 3, ram=256)
+    rec_matrix = (
+        ("3x B70", s3, m3, "hy41-flash"),
+        ("2x B70", M["2b70"][0], M["2b70"][1], "qwen4-35b-a3b-int4"),
+        ("1x B70", M["1b70"][0], M["1b70"][1], "qwen4-35b-a3b-int4"),
+        ("1x B580 (12 GB)", M["1b580"][0], M["1b580"][1], "cascade3"),
+        ("1x B570 (10 GB)", M["1b570"][0], M["1b570"][1], "dory2"),
+    )
+    for label, s_dir, m_file, want_rec in rec_matrix:
+        hw_box = hw_env(lib, s_dir, m_file, ram=256, disk=500)
+        pls = [cli.payload(e, {"installed": False, "active": False}, lib.evaluate_fit(e, hw_box, None), hw=hw_box)
+               for e in entries.values()]
+        got_rec = cli.recommend_model_for_box(pls, hw=hw_box)
+        check("recommend_model_for_box on %s -> %s" % (label, want_rec), got_rec == want_rec, str(got_rec))
+
+    # group_addons_by_slot() helper groups mutually exclusive slots cleanly for wizard radio UIs
+    hy_groups = cli.group_addons_by_slot(entries["hy41-flash"])
+    check("group_addons_by_slot(hy41-flash) groups engram/drafter/vision as exclusive radio slots",
+          [(g["slot"], g["exclusive"], [a["id"] for a in g["addons"]]) for g in hy_groups]
+          == [("engram", True, ["engram", "engram-nf4"]),
+              ("drafter", True, ["drafter", "dfly"]),
+              ("vision", True, ["vision", "vision-q8"])],
+          str(hy_groups))
+
 def main():
     missing = [rel for rel in REQUIRED if not os.path.exists(os.path.join(REPO, rel))]
     for rel in missing:
@@ -680,6 +781,7 @@ def main():
         section4(entries)
         section5()
         section6_unified(entries)
+        section7_wizard_and_ptl(lib, entries)
     finally:
         cleanup()
     print("%d checks, %d failures" % (checks, len(failures)))

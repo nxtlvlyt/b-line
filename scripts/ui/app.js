@@ -782,6 +782,7 @@
   var PICKER_FILTERS = [
     { id: "all",       label: "All" },
     { id: "fits",      label: "Fits my box" },
+    { id: "flagship",  label: "Flagships" },
     { id: "bline",     label: "B-Line installer" },
     { id: "xenithium", label: "Other Xenithium" }
   ];
@@ -803,7 +804,7 @@
       if (counts[name] === undefined) { counts[name] = 0; order.push(name); }
       counts[name] += 1;
     }
-    if (!order.length) { return "no Intel Arc Pro card"; }
+    if (!order.length) { return "no supported Intel Arc GPU"; }
     var out = [];
     for (i = 0; i < order.length; i += 1) { out.push(counts[order[i]] + " x " + order[i]); }
     return out.join(", ");
@@ -836,21 +837,27 @@
   function groupOf(entry) {
     var mode = entry && entry.install_mode;
     if (mode === "upstream_download") { return "xenithium"; }
-    if (mode === "bline_install_sh" || mode === "ds41_iq") { return "bline"; }
+    if (mode === "unified_hf" || mode === "bline_install_sh" || mode === "ds41_iq") { return "bline"; }
     return (entry && entry.tier) === "bline" ? "bline" : "xenithium";
   }
   function passFilter(entry) {
     var fit = (entry && entry.fit) || {};
     if (pk.filter === "fits") { return fit.status === "fits" || fit.status === "fits-slower"; }
+    if (pk.filter === "flagship") { return Boolean(entry && entry.flagship); }
     if (pk.filter === "bline") { return groupOf(entry) === "bline"; }
     if (pk.filter === "xenithium") { return groupOf(entry) === "xenithium"; }
     return true;
   }
   function sizeLine(entry) {
-    var dl = (entry.download_gib === undefined || entry.download_gib === null)
-      ? "?" : (entry.download_gib_approx ? "~" : "") + intStr(entry.download_gib);
-    var disk = (entry.disk_need_gib === undefined || entry.disk_need_gib === null)
-      ? "?" : intStr(entry.disk_need_gib);
+    var recDl = entry && entry.recommended_tier_download_gib;
+    var recDisk = entry && entry.recommended_tier_disk_need_gib;
+    var rawDl = (recDl !== undefined && recDl !== null) ? recDl : entry.download_gib;
+    var rawDisk = (recDisk !== undefined && recDisk !== null) ? recDisk : entry.disk_need_gib;
+    var approx = Boolean(entry && !entry.recommended_tier && entry.download_gib_approx);
+    var dl = (rawDl === undefined || rawDl === null)
+      ? "?" : (approx ? "~" : "") + intStr(rawDl);
+    var disk = (rawDisk === undefined || rawDisk === null)
+      ? "?" : intStr(rawDisk);
     return dl + " GB download, " + disk + " GB on disk";
   }
   function cardLine(entry) {
@@ -878,6 +885,9 @@
   }
   function installCmdFor(entry) {
     var id = (entry && entry.id) ? String(entry.id) : "";
+    if (entry && typeof entry.recommended_install_cmd === "string" && entry.recommended_install_cmd) {
+      return entry.recommended_install_cmd;
+    }
     return (entry && typeof entry.install_cmd === "string" && entry.install_cmd)
       ? entry.install_cmd
       : "cd <your B-Line folder> && scripts/bline-ctl.sh models install " + id;
@@ -890,14 +900,36 @@
     card.appendChild(el("div", "model-sub", (entry.id || "?") + (entry.variant ? " \u00b7 " + entry.variant : "")));
     var chips = el("div", "msg-tools");
     chips.appendChild(el("span", "badge" + (meta.cls ? " " + meta.cls : ""), meta.label));
+    if (entry.flagship) { chips.appendChild(el("span", "chip flagship", "flagship")); }
     if (entry.installed) { chips.appendChild(el("span", "chip on", "installed")); }
     if (entry.active) { chips.appendChild(el("span", "chip live", "active")); }
     card.appendChild(chips);
+    if (entry.best_for) {
+      card.appendChild(el("p", "model-best", "Best for: " + entry.best_for));
+    }
+    if (entry.summary) {
+      card.appendChild(el("p", "model-summary", entry.summary));
+    }
     var reason = plainReason(fit);
     if (reason) { card.appendChild(el("p", "fit-reason", reason)); }
+    if (entry.recommended_tier) {
+      var recText = "Recommended GPU pack: " + entry.recommended_tier +
+        (entry.recommended_tier_tp ? " (" + entry.recommended_tier_tp + (entry.recommended_tier_tp === 1 ? " GPU)" : " GPUs)") : "");
+      if (entry.recommended_tier_summary) { recText += " \u2014 " + entry.recommended_tier_summary; }
+      card.appendChild(el("div", "model-rec-tier", recText));
+    }
     var specs = el("div", "model-specs");
     specs.appendChild(el("div", null, sizeLine(entry)));
     specs.appendChild(el("div", null, cardLine(entry)));
+    if (entry.recommended_hardware) {
+      specs.appendChild(el("div", null, "Recommended GPUs: " + entry.recommended_hardware));
+    }
+    if (entry.footprint_summary) {
+      specs.appendChild(el("div", null, "Footprint: " + entry.footprint_summary));
+    }
+    if (entry.kv_note) {
+      specs.appendChild(el("div", null, "Context & KV cache: " + entry.kv_note));
+    }
     card.appendChild(specs);
     var speeds = (entry.measured_speeds && typeof entry.measured_speeds === "object") ? entry.measured_speeds : null;
     if (speeds) {
@@ -914,6 +946,50 @@
       }
       if (speeds.source) { sp.appendChild(el("div", "src", "source: " + speeds.source)); }
       if (any || speeds.source) { card.appendChild(sp); }
+    }
+    var tiers = Array.isArray(entry.tiers) ? entry.tiers : [];
+    if (tiers.length) {
+      var td = el("details", "model-lic");
+      td.appendChild(el("summary", null, "GPU packs (" + tiers.length + ")"));
+      var tl = el("div", "model-detail-list");
+      var ti, tRow, tText;
+      for (ti = 0; ti < tiers.length; ti += 1) {
+        tRow = tiers[ti] || {};
+        tText = (tRow.subfolder || tRow.id || "?") + " (" +
+          (tRow.download_gib !== undefined ? String(tRow.download_gib) : "?") + " GB): " +
+          (tRow.summary || tRow.label || "");
+        tl.appendChild(el("div", null, tText));
+      }
+      td.appendChild(tl);
+      card.appendChild(td);
+    }
+    var addons = Array.isArray(entry.addons) ? entry.addons : [];
+    var fnotes = Array.isArray(entry.feature_notes) ? entry.feature_notes : [];
+    if (addons.length || fnotes.length) {
+      var ad = el("details", "model-lic");
+      ad.appendChild(el("summary", null, addons.length
+        ? "Add-ons: Drafter, Engram & Vision (" + addons.length + ")"
+        : "Built-in & optional features (" + fnotes.length + ")"));
+      var al = el("div", "model-detail-list");
+      var ai, aRow, aText;
+      if (addons.length) {
+        for (ai = 0; ai < addons.length; ai += 1) {
+          aRow = addons[ai] || {};
+          aText = (aRow.id || "?") + " [" + (aRow.subfolder || "?") + ", " +
+            (aRow.download_gib !== undefined ? String(aRow.download_gib) : "?") + " GB]: " +
+            (aRow.summary || aRow.label || "");
+          al.appendChild(el("div", null, aText));
+        }
+      } else {
+        for (ai = 0; ai < fnotes.length; ai += 1) {
+          aRow = fnotes[ai] || {};
+          if (aRow.name && aRow.summary) {
+            al.appendChild(el("div", null, aRow.name + ": " + aRow.summary));
+          }
+        }
+      }
+      ad.appendChild(al);
+      card.appendChild(ad);
     }
     if (entry.license_note) {
       var lic = el("details", "model-lic");

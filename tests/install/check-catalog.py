@@ -10,26 +10,6 @@ Standard library only, no network, no GPU, nothing written. Run it from anywhere
 
 Exits 0 when the catalog is whole, 1 otherwise. Every failure is one line,
 `FAIL: <model id>: <what is wrong>`, so a corrupt catalog names the offending entry.
-
-What it checks (the sub-task 5.1 contract, plus the honesty rules this catalog lives by):
-
-  1. the file parses as JSON, and `credit` is exactly "B-Line, built on Niluthon's Xenithium";
-  2. every `id` matches ^[a-z0-9-]+$ and the nine ids are unique;
-  3. every `preset` exists at models/presets/<preset>.env;
-  4. every non-null `manifest` exists under scripts/data/;
-  5. every required field is present with the right type;
-  6. RAM drift: the RAM constants scripts/install.sh builds its layout from
-     (ENGRAM_GIB, RAM_MARGIN_GIB, W8_ONE_CARD_EXPERTS_GIB, all three used inside compute_layout())
-     are re-parsed here and compared with the catalog's ram_gib_by_tp, so the 29 GiB (any copy)
-     and 59 GiB (one-card 8-bit copy) rules cannot drift apart silently;
-  7. every verbatim cite re-finds its text in the file it names (a speed quoted from a document
-     must still be in that document, word for word);
-  8. a size is only ever presented as measured when this repository measured it: tier "bline"
-     entries carry download_gib_approx false, tier "upstream" entries carry it true and a size
-     note that says the figure is an estimate;
-  9. install_cmd names its own id, cards_recommended is a supported card count, every
-     *_by_tp map covers exactly the supported card counts, and an upstream_download entry has a
-     launch command that names its own preset.
 """
 
 import json
@@ -43,8 +23,9 @@ INSTALL_SH = os.path.join("scripts", "install.sh")
 PRESET_DIR = os.path.join("models", "presets")
 DATA_DIR = os.path.join("scripts", "data")
 ID_RE = re.compile(r"^[a-z0-9-]+$")
+TIER_ID_RE = re.compile(r"^[a-z0-9_-]+$")
+SUBFOLDER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-# The nine ids the item-5 spec asks for, in the spec's order.
 WANTED_IDS = [
     "qwen4-35b-a3b-int4",
     "qwen4-35b-a3b-int8",
@@ -56,10 +37,19 @@ WANTED_IDS = [
     "nanbeige43-33b-int4",
     "flint-int4",
     "deepseek41-flash-1214-iq",
+    "bline-mini",
+    "cascade3",
+    "muse-glimmer",
+    "nemochonk",
+    "dory2",
+    "hy41-flash",
 ]
 
 REQUIRED = {
     "id": str, "name": str, "family": str, "variant": str, "tier": str, "arch": str,
+    "flagship": bool, "igpu_supported": bool,
+    "best_for": str, "summary": str, "recommended_hardware": str,
+    "footprint_summary": str, "kv_note": str,
     "preset": str, "local_dir_name": str, "repo": str,
     "manifest": (str, type(None)),
     "download_gib": (int, type(None)), "download_gib_approx": bool,
@@ -70,11 +60,15 @@ REQUIRED = {
     "license_note": str, "install_mode": str, "install_args": list, "install_cmd": str,
     "size_source": str, "ram_source": str, "vram_source": str, "verbatim_cites": list,
 }
-# Fields that must be non-empty when present (empty strings are a missing source, not a source).
-NONEMPTY = ("id", "name", "family", "variant", "tier", "arch", "preset", "local_dir_name",
-            "repo", "license_note", "install_cmd", "size_source", "ram_source", "vram_source")
+NONEMPTY = (
+    "id", "name", "family", "variant", "tier", "arch",
+    "best_for", "summary", "recommended_hardware", "footprint_summary", "kv_note",
+    "preset", "local_dir_name", "repo", "license_note", "install_cmd",
+    "size_source", "ram_source", "vram_source",
+)
 TIERS = ("bline", "upstream")
-INSTALL_MODES = ("bline_install_sh", "upstream_download", "ds41_iq")
+INSTALL_MODES = ("bline_install_sh", "upstream_download", "ds41_iq", "unified_hf")
+ADDON_KINDS = ("drafter", "engram", "vision", "kv", "quant")
 
 failures = []
 checks = 0
@@ -91,12 +85,15 @@ def ok(line):
 def repo_root(argv):
     if len(argv) > 1:
         return os.path.abspath(argv[1])
-    # tests/install/check-catalog.py -> the repository root two levels up
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def check_tp_map(entry, field, where):
@@ -118,6 +115,116 @@ def check_tp_map(entry, field, where):
         if rec in mapping and mapping[rec] != entry["min_vram_per_card_gib"]:
             fail(entry["id"], "min_vram_per_card_gib %r is not the value at cards_recommended "
                               "%s (%r)" % (entry["min_vram_per_card_gib"], rec, mapping.get(rec)))
+
+
+def check_unified_schema(entry):
+    """Validate tiers[*] and addons[*] on unified_hf entries."""
+    global checks
+    eid = entry["id"]
+    if is_int(entry["download_gib"]) and is_int(entry["disk_need_gib"]):
+        checks += 1
+        if entry["disk_need_gib"] < entry["download_gib"]:
+            fail(eid, "disk_need_gib (%d) < download_gib (%d)"
+                 % (entry["disk_need_gib"], entry["download_gib"]))
+    tiers = entry.get("tiers")
+    checks += 1
+    if not isinstance(tiers, list) or not tiers:
+        fail(eid, "unified_hf entry must define a non-empty 'tiers' list")
+    else:
+        seen_tids = set()
+        entry_sup = set(entry["cards_supported"])
+        for t in tiers:
+            checks += 1
+            if not isinstance(t, dict):
+                fail(eid, "tier entry is not an object: %r" % (t,))
+                continue
+            tid = t.get("id")
+            if not isinstance(tid, str) or not TIER_ID_RE.match(tid) or tid in seen_tids:
+                fail(eid, "tier id %r is invalid or duplicated" % (tid,))
+            seen_tids.add(tid)
+            for sfield in ("subfolder", "label", "summary", "kv"):
+                if not isinstance(t.get(sfield), str) or not t[sfield].strip():
+                    fail(eid, "tier %r field %r is missing or empty" % (tid, sfield))
+            if isinstance(t.get("subfolder"), str) and not SUBFOLDER_RE.match(t["subfolder"]):
+                fail(eid, "tier %r subfolder %r has invalid characters" % (tid, t["subfolder"]))
+            for extra in (t.get("also_includes") or []):
+                if not isinstance(extra, str) or not SUBFOLDER_RE.match(extra):
+                    fail(eid, "tier %r also_includes %r is invalid" % (tid, extra))
+            if "serve_subfolder" in t and (not isinstance(t["serve_subfolder"], str)
+                                           or not SUBFOLDER_RE.match(t["serve_subfolder"])):
+                fail(eid, "tier %r serve_subfolder %r is invalid" % (tid, t.get("serve_subfolder")))
+            if not is_int(t.get("min_vram_per_card_gib")) or t["min_vram_per_card_gib"] <= 0:
+                fail(eid, "tier %r min_vram_per_card_gib must be a positive int" % (tid,))
+            tsup = t.get("cards_supported")
+            if not isinstance(tsup, list) or not tsup or not all(is_int(c) and c in entry_sup for c in tsup):
+                fail(eid, "tier %r cards_supported %r must be a non-empty subset of %r"
+                     % (tid, tsup, entry["cards_supported"]))
+            if not is_num(t.get("download_gib")) or t["download_gib"] <= 0:
+                fail(eid, "tier %r download_gib must be positive" % (tid,))
+            if not is_num(t.get("disk_need_gib")) or t["disk_need_gib"] < t.get("download_gib", 0):
+                fail(eid, "tier %r disk_need_gib (%r) must be >= download_gib (%r)"
+                     % (tid, t.get("disk_need_gib"), t.get("download_gib")))
+            if not is_int(t.get("context")) or t["context"] <= 0:
+                fail(eid, "tier %r context must be a positive int" % (tid,))
+            if not isinstance(t.get("extra_env"), dict):
+                fail(eid, "tier %r extra_env must be a dict" % (tid,))
+
+    addons = entry.get("addons")
+    checks += 1
+    if not isinstance(addons, list) or not addons:
+        fail(eid, "unified_hf entry must define a non-empty 'addons' list")
+    else:
+        seen_aids = set()
+        all_slots = set()
+        for a in addons:
+            checks += 1
+            if not isinstance(a, dict):
+                fail(eid, "addon entry is not an object: %r" % (a,))
+                continue
+            aid = a.get("id")
+            if not isinstance(aid, str) or not ID_RE.match(aid) or aid in seen_aids:
+                fail(eid, "addon id %r is invalid or duplicated" % (aid,))
+            seen_aids.add(aid)
+            for sfield in ("subfolder", "label", "summary", "kind", "slot"):
+                if not isinstance(a.get(sfield), str) or not a[sfield].strip():
+                    fail(eid, "addon %r field %r is missing or empty" % (aid, sfield))
+            if isinstance(a.get("subfolder"), str) and not SUBFOLDER_RE.match(a["subfolder"]):
+                fail(eid, "addon %r subfolder %r has invalid characters" % (aid, a["subfolder"]))
+            if a.get("kind") not in ADDON_KINDS:
+                fail(eid, "addon %r kind %r not in %r" % (aid, a.get("kind"), ADDON_KINDS))
+            for bfield in ("recommended", "default_in_all", "needs_engram_tables"):
+                if not isinstance(a.get(bfield), bool):
+                    fail(eid, "addon %r field %r must be bool" % (aid, bfield))
+            if not is_num(a.get("download_gib")) or a["download_gib"] <= 0:
+                fail(eid, "addon %r download_gib must be positive" % (aid,))
+            sflag = a.get("server_flag")
+            if sflag is not None and (not isinstance(sflag, str) or not sflag.startswith("--")):
+                fail(eid, "addon %r server_flag %r must be None or start with '--'" % (aid, sflag))
+            if a.get("default_in_all") is True and isinstance(a.get("slot"), str):
+                if a["slot"] in all_slots:
+                    fail(eid, "multiple default_in_all addons share slot %r" % (a["slot"],))
+                all_slots.add(a["slot"])
+
+
+def check_feature_notes(entry):
+    """Non-unified entries must expose feature_notes[*] for Drafter/Engram/Vision/KV explanations."""
+    global checks
+    eid = entry["id"]
+    notes = entry.get("feature_notes")
+    checks += 1
+    if not isinstance(notes, list) or not notes:
+        fail(eid, "non-unified entry must define a non-empty 'feature_notes' list")
+        return
+    for n in notes:
+        checks += 1
+        if not isinstance(n, dict):
+            fail(eid, "feature_notes item is not an object: %r" % (n,))
+            continue
+        if n.get("kind") not in ADDON_KINDS:
+            fail(eid, "feature_notes kind %r not in %r" % (n.get("kind"), ADDON_KINDS))
+        for sfield in ("name", "summary"):
+            if not isinstance(n.get(sfield), str) or not n[sfield].strip():
+                fail(eid, "feature_notes %r is missing or empty" % sfield)
 
 
 def parse_install_sh_ram(path):
@@ -151,13 +258,20 @@ def main(argv):
 
     try:
         with open(catalog_path, encoding="utf-8") as handle:
-            catalog = json.load(handle)
+            raw_text = handle.read()
+        catalog = json.loads(raw_text)
     except OSError as exc:
         print("FAIL: <catalog>: cannot read %s: %s" % (catalog_path, exc))
         return 1
     except ValueError as exc:
         print("FAIL: <catalog>: %s does not parse as JSON: %s" % (CATALOG, exc))
         return 1
+
+    checks += 2
+    if "/home/" in raw_text or "/root/" in raw_text:
+        fail("<catalog>", "catalog JSON contains a local /home/ or /root/ path")
+    if re.search(r"\$[0-9]", raw_text) is not None:
+        fail("<catalog>", "catalog JSON contains a dollar price figure")
 
     if not isinstance(catalog, dict):
         fail("<catalog>", "the top level is %s, not an object" % type(catalog).__name__)
@@ -190,7 +304,7 @@ def main(argv):
                         "/".join(t.__name__ for t in expected) if isinstance(expected, tuple)
                         else expected.__name__))
         if len(failures) > before:
-            continue  # a required field is missing or of the wrong type; named above
+            continue
         for field in NONEMPTY:
             checks += 1
             value = entry.get(field)
@@ -202,11 +316,15 @@ def main(argv):
             fail(entry_id, "duplicate id")
         seen.add(entry_id)
 
-        # presets and manifests must exist in this checkout
+        # presets (for non-unified entries) and manifests must exist in this checkout
         checks += 2
-        preset_path = os.path.join(root, PRESET_DIR, entry["preset"] + ".env")
-        if not os.path.isfile(preset_path):
-            fail(entry_id, "preset %r is not a file at %s" % (entry["preset"], preset_path))
+        if entry["install_mode"] == "unified_hf":
+            if not ID_RE.match(entry["preset"]):
+                fail(entry_id, "unified_hf preset %r must match ^[a-z0-9-]+$" % entry["preset"])
+        else:
+            preset_path = os.path.join(root, PRESET_DIR, entry["preset"] + ".env")
+            if not os.path.isfile(preset_path):
+                fail(entry_id, "preset %r is not a file at %s" % (entry["preset"], preset_path))
         if entry["manifest"] is not None:
             manifest_path = os.path.join(root, DATA_DIR, entry["manifest"])
             if not os.path.isfile(manifest_path):
@@ -227,16 +345,21 @@ def main(argv):
         check_tp_map(entry, "min_vram_per_card_gib_by_tp", "vram")
         check_tp_map(entry, "ram_gib_by_tp", "ram")
 
+        if entry["install_mode"] == "unified_hf":
+            check_unified_schema(entry)
+        else:
+            check_feature_notes(entry)
+
         # measured speeds: a number must name its document, an absence must say so
         speeds = entry["measured_speeds"]
         checks += 3
         source = speeds.get("source")
         if not isinstance(source, str) or not source.strip():
             fail(entry_id, "measured_speeds.source is missing or empty")
-        card_keys = [k for k in speeds if k.endswith("_cards")]
+        card_keys = [k for k in speeds if k.endswith(("_cards", "_card"))]
         if entry["measured"]:
             if not card_keys:
-                fail(entry_id, "measured is true but no '<n>_cards' speed is given")
+                fail(entry_id, "measured is true but no '<n>_card(s)' speed is given")
             for key in card_keys:
                 if "tok/s" not in speeds[key]:
                     fail(entry_id, "measured_speeds[%r] quotes no tok/s figure" % key)
@@ -249,7 +372,6 @@ def main(argv):
         # sizes: only this repository's own bakes may be presented as measured
         checks += 3
         if entry["tier"] == "bline" and entry["download_gib_approx"]:
-            # the DeepSeek quant is ours but not published yet: its size is an ESTIMATE, said so in size_source, until the quant job measures it
             if not (entry["install_mode"] == "ds41_iq" and "ESTIMATE" in entry["size_source"] and "~" in entry["size_source"]):
                 fail(entry_id, "tier is bline (a size this repository measured) but "
                                "download_gib_approx is true")
@@ -267,7 +389,10 @@ def main(argv):
         # install command and launch command
         checks += 2
         want_cmd = "scripts/bline-ctl.sh models install " + entry["id"]
-        if entry["install_cmd"] != want_cmd:
+        if entry["install_mode"] == "unified_hf":
+            if not (entry["install_cmd"] == want_cmd or entry["install_cmd"].startswith(want_cmd + " --")):
+                fail(entry_id, "unified_hf install_cmd %r must equal or extend %r" % (entry["install_cmd"], want_cmd))
+        elif entry["install_cmd"] != want_cmd:
             fail(entry_id, "install_cmd is %r, expected %r" % (entry["install_cmd"], want_cmd))
         if entry["install_mode"] in ("upstream_download", "ds41_iq"):
             launch = entry.get("launch_cmd")
@@ -292,7 +417,6 @@ def main(argv):
                     fail(entry_id, "verbatim cite %r is not in %s any more"
                          % (cite["text"], cite["file"]))
 
-    # the nine ids the spec asks for, and nothing else
     missing = [i for i in WANTED_IDS if i not in seen]
     extra = sorted(seen - set(WANTED_IDS))
     if missing:
@@ -329,7 +453,6 @@ def main(argv):
                          % (tp, got, expected, constants["ENGRAM_GIB"], constants["RAM_MARGIN_GIB"],
                             " + W8_ONE_CARD_EXPERTS_GIB %d" % constants["W8_ONE_CARD_EXPERTS_GIB"]
                             if tp == "1" and entry_id == "qwen4-35b-a3b-int8" else ""))
-        # both rules must actually have been exercised, or the drift check proved nothing
         values = {v for e in models if isinstance(e.get("ram_gib_by_tp"), dict)
                   for v in e["ram_gib_by_tp"].values()}
         if compared < 6:
@@ -340,7 +463,6 @@ def main(argv):
         if constants["one_card_w8_gib"] not in values:
             fail("<catalog>", "no catalog ram_gib_by_tp value equals the %d GiB one-card 8-bit rule"
                  % constants["one_card_w8_gib"])
-        # Qwen3.8 RAM and size drift against scripts/install.sh
         install_text = open(install_path, encoding="utf-8").read()
         q38_entry = next((e for e in models if isinstance(e, dict) and e.get("id") == "qwen38-flash-next-w4a16"), None)
         if q38_entry is not None:
@@ -359,7 +481,7 @@ def main(argv):
                         fail("qwen38-flash-next-w4a16", "%s is %r but %s=%s in %s"
                              % (field, q38_entry.get(field), var, m.group(1), INSTALL_SH))
 
-    # DeepSeek: the numbers scripts/install-ds41.sh and models/presets/deepseek41-flash-1214-iq.env use are the catalog's (drift check)
+    # DeepSeek drift check against scripts/install-ds41.sh and models/presets/deepseek41-flash-1214-iq.env
     ds = next((e for e in models if isinstance(e, dict) and e.get("id") == "deepseek41-flash-1214-iq"), None)
     if ds is not None:
         try:
@@ -395,7 +517,7 @@ def main(argv):
        % (constants["two_card_gib"], constants["one_card_w8_gib"], INSTALL_SH,
           constants["ENGRAM_GIB"], constants["RAM_MARGIN_GIB"],
           constants["W8_ONE_CARD_EXPERTS_GIB"], compared))
-    ok("credit is exactly %r; every preset and every non-null manifest exists" % CREDIT)
+    ok("credit is exactly %r; every preset, unified hub, UX field, and non-null manifest verified" % CREDIT)
     return 0
 
 

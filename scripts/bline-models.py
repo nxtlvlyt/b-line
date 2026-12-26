@@ -150,21 +150,22 @@ def load_lib():
     return lib
 
 
-def load_catalog():
+def load_catalog(path=None):
     """(catalog, entries) from scripts/data/models-catalog.json, checked only enough to fail loudly."""
+    cat_path = path or CATALOG_PATH
     try:
-        with open(CATALOG_PATH, encoding="utf-8") as fh:
+        with open(cat_path, encoding="utf-8") as fh:
             catalog = json.load(fh)
     except OSError as e:
-        die("cannot read the model catalog %s: %s" % (CATALOG_PATH, e.strerror or e))
+        die("cannot read the model catalog %s: %s" % (cat_path, e.strerror or e))
     except ValueError as e:
-        die("the model catalog %s is not valid JSON: %s" % (CATALOG_PATH, e))
+        die("the model catalog %s is not valid JSON: %s" % (cat_path, e))
     entries = catalog.get("models") if isinstance(catalog, dict) else None
     if not isinstance(entries, list) or not entries:
-        die('%s has no "models" list' % CATALOG_PATH)
+        die('%s has no "models" list' % cat_path)
     ids = [e.get("id") for e in entries if isinstance(e, dict)]
     if len(ids) != len(entries) or len(set(ids)) != len(ids) or not all(ID_RE.match(i or "") for i in ids):
-        die("%s has ids that are missing, repeated, or not [a-z0-9-]" % CATALOG_PATH)
+        die("%s has ids that are missing, repeated, or not [a-z0-9-]" % cat_path)
     return catalog, entries
 
 
@@ -314,15 +315,31 @@ def _card_vram_gib(card):
 def _tier_viable_tps(tier, hw):
     """Sorted list of TP values supported by `tier` that the detected cards can run."""
     cards = hw.get("cards") or []
-    min_vram = int(tier.get("min_vram_per_card_gib", 0) or 0)
+    any_igpu = any(isinstance(c, dict) and bool(c.get("integrated")) for c in cards)
+    min_vram = int(tier.get("min_igpu_vram_gib", 0) or 0) if any_igpu and tier.get("min_igpu_vram_gib") else int(tier.get("min_vram_per_card_gib", 0) or 0)
     vram_by_tp = tier.get("min_vram_per_card_gib_by_tp") or {}
+    comb_by_tp = tier.get("min_combined_mem_gib_by_tp") or {}
     supported = sorted({int(t) for t in (tier.get("cards_supported") or [1]) if int(t) > 0})
+    if any_igpu and tier.get("igpu_ok") is False:
+        return [], 0, min_vram, supported
+    min_ram = int(tier.get("min_ram_gib", 0) or 0)
+    ram_avail = int(hw.get("ram_available_gib") or hw.get("ram_total_gib") or 0)
+    if min_ram and ram_avail > 0 and ram_avail < min_ram:
+        return [], 0, min_vram, supported
     viable = []
     for t in supported:
         need_v = int(vram_by_tp.get(str(t), min_vram) or min_vram)
+        if any_igpu and int(tier.get("min_igpu_vram_gib", 0) or 0) > need_v:
+            need_v = int(tier.get("min_igpu_vram_gib", 0) or 0)
         elig_t = [c for c in cards if _card_vram_gib(c) >= need_v]
-        if len(elig_t) >= t:
-            viable.append(t)
+        if len(elig_t) < t:
+            continue
+        comb_need = int(comb_by_tp.get(str(t), 0) or 0) if not any_igpu else 0
+        if comb_need > 0 and ram_avail > 0:
+            top_vram = sum(sorted((_card_vram_gib(c) for c in elig_t), reverse=True)[:t])
+            if top_vram + ram_avail < comb_need:
+                continue
+        viable.append(t)
     eligible = [c for c in cards if _card_vram_gib(c) >= min_vram]
     return viable, len(eligible), min_vram, supported
 
@@ -331,6 +348,17 @@ def _validate_subfolder(name, label):
     if not isinstance(name, str) or not SUBFOLDER_RE.match(name):
         die("invalid subfolder %r in catalog (%s)" % (name, label), 2)
     return name
+
+
+def _match_token(tok, item):
+    low = str(tok or "").strip().lower()
+    if not low or not isinstance(item, dict):
+        return False
+    names = [str(item.get("id", "")).lower(), str(item.get("subfolder", "")).lower()]
+    for alias in item.get("aliases") or []:
+        if isinstance(alias, str) and alias.strip():
+            names.append(alias.strip().lower())
+    return low in names
 
 
 def select_unified_tier(entry, hw, requested="auto"):
@@ -348,13 +376,10 @@ def select_unified_tier(entry, hw, requested="auto"):
             if viable:
                 return tier, max(viable), None
         return None, None, "no GPU tier of %s fits %s" % (entry.get("id"), card_summary(hw))
-    # Explicit tier lookup by tier id (exact match) or subfolder (case-insensitive).
+    # Explicit tier lookup by tier id, subfolder, or alias (case-insensitive).
     # When multiple hardware tiers share a subfolder (e.g. INT4-Main pure-VRAM vs Hybrid),
     # prefer the first matching tier viable on `hw`.
-    matches = [
-        tier for tier in tiers
-        if req.lower() in (str(tier.get("subfolder", "")).lower(), str(tier.get("id", "")).lower())
-    ]
+    matches = [tier for tier in tiers if _match_token(req, tier)]
     if not matches:
         seen_sub = []
         for t in tiers:
@@ -370,9 +395,23 @@ def select_unified_tier(entry, hw, requested="auto"):
     _viable, n_elig, min_vram, supported = _tier_viable_tps(chosen, hw)
     need_c = min(supported) if supported else 1
     vram_by_tp = chosen.get("min_vram_per_card_gib_by_tp") or {}
+    any_igpu = any(isinstance(c, dict) and bool(c.get("integrated")) for c in (hw.get("cards") or []))
     need_v = int(vram_by_tp.get(str(need_c), min_vram) or min_vram)
-    reason = "tier %s needs at least %d x %d GB card%s (found %d eligible; %s)" % (
-        chosen["subfolder"], need_c, need_v, "" if need_c == 1 else "s", n_elig, card_summary(hw))
+    if any_igpu and int(chosen.get("min_igpu_vram_gib", 0) or 0) > need_v:
+        need_v = int(chosen.get("min_igpu_vram_gib", 0) or 0)
+    ram_avail = int(hw.get("ram_available_gib") or hw.get("ram_total_gib") or 0)
+    min_ram = int(chosen.get("min_ram_gib", 0) or 0)
+    comb_need = int((chosen.get("min_combined_mem_gib_by_tp") or {}).get(str(need_c), 0) or 0) if not any_igpu else 0
+    if any_igpu and chosen.get("igpu_ok") is False:
+        reason = "tier %s requires a discrete Intel Arc Pro GPU (%s)" % (chosen["subfolder"], card_summary(hw))
+    elif min_ram and ram_avail > 0 and ram_avail < min_ram:
+        reason = "tier %s needs at least %d GiB free RAM (found %d GiB)" % (chosen["subfolder"], min_ram, ram_avail)
+    elif comb_need and n_elig >= need_c and ram_avail > 0:
+        reason = "tier %s needs at least %d GiB combined GPU VRAM + free RAM (%s, %d GiB RAM)" % (
+            chosen["subfolder"], comb_need, card_summary(hw), ram_avail)
+    else:
+        reason = "tier %s needs at least %d x %d GB card%s (found %d eligible; %s)" % (
+            chosen["subfolder"], need_c, need_v, "" if need_c == 1 else "s", n_elig, card_summary(hw))
     return chosen, None, reason
 
 
@@ -394,19 +433,27 @@ def resolve_unified_addons(entry, with_raw):
             die("--with none cannot be combined with other add-ons", 2)
         return []
     if any(t.lower() == "all" for t in tokens):
-        return list(catalog_addons)
+        return [a for a in catalog_addons if a.get("default_in_all", True)]
     selected = []
     seen = set()
+    seen_slots = {}
     for tok in tokens:
         match = None
         for a in catalog_addons:
-            if tok.lower() in (str(a.get("id", "")).lower(), str(a.get("subfolder", "")).lower()):
+            if _match_token(tok, a):
                 match = a
                 break
         if match is None:
             valid = ", ".join(str(a.get("id")) for a in catalog_addons) or "(none)"
             die("unknown add-on %r for %s. Valid add-ons: %s (or all, none)" % (tok, entry.get("id"), valid), 2)
         if match["id"] not in seen:
+            slot = match.get("slot")
+            if isinstance(slot, str) and slot.strip():
+                prev = seen_slots.get(slot.strip())
+                if prev is not None:
+                    die("cannot combine add-ons %r (%s) and %r (%s): pick one %s option" % (
+                        prev["id"], prev["subfolder"], match["id"], match["subfolder"], slot.strip()), 2)
+                seen_slots[slot.strip()] = match
             seen.add(match["id"])
             selected.append(match)
     return selected
@@ -421,11 +468,20 @@ def plan_unified_hf(entry, tier, tp, addons, models_dir, engram_dir=None):
     if not isinstance(folder, str) or not NAME_RE.match(folder):
         die("the catalog's model folder for %s is not a single folder name" % entry.get("id"))
     tier_sub = _validate_subfolder(tier.get("subfolder"), "%s tier" % entry.get("id"))
+    serve_sub = _validate_subfolder(tier.get("serve_subfolder") or tier_sub, "%s serve_subfolder" % entry.get("id"))
     root = models_dir or os.environ.get("MODELS_DIR") or os.path.expanduser("~/models")
     target_dir = os.path.join(root, folder)
 
-    includes = [tier_sub]
-    seen_inc = {tier_sub}
+    includes = []
+    seen_inc = set()
+    for extra in (tier.get("also_includes") or []):
+        ex_sub = _validate_subfolder(extra, "%s tier also_includes" % entry.get("id"))
+        if ex_sub not in seen_inc:
+            seen_inc.add(ex_sub)
+            includes.append(ex_sub)
+    if tier_sub not in seen_inc:
+        seen_inc.add(tier_sub)
+        includes.append(tier_sub)
     dl_gib = float(tier.get("download_gib") or 0)
     disk_need_gib = float(tier.get("disk_need_gib") or dl_gib)
     for addon in addons:
@@ -452,7 +508,7 @@ def plan_unified_hf(entry, tier, tp, addons, models_dir, engram_dir=None):
 
     srv_argv = [
         "build/bline-server",
-        "--model", os.path.join(target_dir, tier_sub),
+        "--model", os.path.join(target_dir, serve_sub),
         "--tp", str(tp or 1),
         "--kv", str(tier.get("kv") or "int4"),
         "--context", str(tier.get("context") or 131072),
@@ -479,6 +535,7 @@ def plan_unified_hf(entry, tier, tp, addons, models_dir, engram_dir=None):
         "repo": repo,
         "target_dir": target_dir,
         "tier": tier_sub,
+        "serve_subfolder": serve_sub,
         "tier_label": tier.get("label", tier_sub),
         "tp": int(tp or 1),
         "addons": [a["id"] for a in addons],
@@ -495,23 +552,185 @@ def plan_unified_hf(entry, tier, tp, addons, models_dir, engram_dir=None):
     }
 
 
-def payload(entry, state, fit):
-    """One model as the picker reports it (the shape /ui/api/models serves too).
+def group_addons_by_slot(entry):
+    """Group a unified hub's add-ons by mutual-exclusion `slot` in catalog order.
+    Returns [{"slot": str, "exclusive": bool, "addons": [addon_dict, ...]}, ...] so the
+    setup wizard can render radio groups when `exclusive` is True and checkboxes otherwise."""
+    groups = []
+    by_slot = {}
+    for addon in (entry.get("addons") or []):
+        if not isinstance(addon, dict):
+            continue
+        slot = str(addon.get("slot") or addon.get("id") or "").strip()
+        if not slot:
+            continue
+        if slot not in by_slot:
+            row = {"slot": slot, "exclusive": False, "addons": []}
+            by_slot[slot] = row
+            groups.append(row)
+        by_slot[slot]["addons"].append(addon)
+        by_slot[slot]["exclusive"] = len(by_slot[slot]["addons"]) > 1
+    return groups
+
+
+def recommended_addons_for(entry, hw=None):
+    """Hardware-aware default add-on ids for a unified hub (used by setup wizard, /ui/api/models, and info)."""
+    if group_of(entry) != "unified_hf":
+        return []
+    addons = entry.get("addons") or []
+    by_id = {a.get("id"): a for a in addons if isinstance(a, dict) and a.get("id")}
+    hw = hw if isinstance(hw, dict) else {}
+    cards = [c for c in (hw.get("cards") or []) if isinstance(c, dict)]
+    any_igpu = any(bool(c.get("integrated")) for c in cards)
+    ram = int(hw.get("ram_total_gib") or hw.get("ram_available_gib") or 0)
+    max_vram = max([_card_vram_gib(c) for c in cards], default=0)
+
+    if entry.get("id") == "hy41-flash":
+        eng_id = "engram-nf4" if ((any_igpu or (0 < ram <= 64)) and "engram-nf4" in by_id) else "engram"
+        return [aid for aid in (eng_id, "drafter", "vision") if aid in by_id]
+    if entry.get("id") == "bline-mini" and 0 < max_vram <= 12:
+        return [aid for aid in ("selfspec", "vision") if aid in by_id]
+    return [a["id"] for a in addons if isinstance(a, dict) and a.get("recommended") and a.get("id")]
+
+
+def recommended_install_cmd_for(entry, hw=None, rec_tier=None, rec_addons=None):
+    """Path-free install command tailored to detected hardware (safe for /ui/api/models and setup wizard)."""
+    mid = entry.get("id", "")
+    if group_of(entry) != "unified_hf":
+        return entry.get("install_cmd") or ("scripts/bline-ctl.sh models install %s" % mid)
+    tier_arg = rec_tier.get("subfolder") if isinstance(rec_tier, dict) and rec_tier.get("subfolder") else "auto"
+    addons = rec_addons if rec_addons is not None else recommended_addons_for(entry, hw)
+    cmd = "scripts/bline-ctl.sh models install %s --tier %s" % (mid, tier_arg)
+    if addons:
+        cmd += " --with " + ",".join(addons)
+    return cmd
+
+
+def payload(entry, state, fit, hw=None):
+    """One model as the picker reports it (the shape /ui/api/models and setup wizard serve too).
     Never includes local filesystem paths (verified by tests/install/test-models.py)."""
     out = dict(entry)
     out.update(fit=fit, installed=bool(state.get("installed")), active=bool(state.get("active")))
+    if hw is not None and isinstance(hw, dict):
+        if group_of(entry) == "unified_hf":
+            rec_tier, rec_tp, _ = select_unified_tier(entry, hw, "auto")
+            rec_addons = recommended_addons_for(entry, hw)
+            out["recommended_tier"] = rec_tier["subfolder"] if rec_tier else None
+            out["recommended_tier_id"] = rec_tier.get("id") if rec_tier else None
+            out["recommended_tier_label"] = rec_tier.get("label") if rec_tier else None
+            out["recommended_tier_summary"] = rec_tier.get("summary") if rec_tier else None
+            out["recommended_tier_tp"] = rec_tp
+            out["recommended_tier_download_gib"] = rec_tier.get("download_gib") if rec_tier else entry.get("download_gib")
+            out["recommended_tier_disk_need_gib"] = rec_tier.get("disk_need_gib") if rec_tier else entry.get("disk_need_gib")
+            out["recommended_addons"] = rec_addons
+            out["recommended_install_cmd"] = recommended_install_cmd_for(entry, hw, rec_tier=rec_tier, rec_addons=rec_addons)
+        else:
+            out["recommended_tier"] = None
+            out["recommended_tier_id"] = None
+            out["recommended_tier_label"] = None
+            out["recommended_tier_summary"] = None
+            out["recommended_tier_tp"] = fit.get("recommended_tp")
+            out["recommended_tier_download_gib"] = entry.get("download_gib")
+            out["recommended_tier_disk_need_gib"] = entry.get("disk_need_gib")
+            out["recommended_addons"] = []
+            out["recommended_install_cmd"] = recommended_install_cmd_for(entry, hw)
     return out
+
+
+def recommend_model_for_box(models_payloads, hw=None):
+    """Pick the single best default flagship model id for first-launch setup on `hw`."""
+    hw = hw if isinstance(hw, dict) else {}
+    cards = [c for c in (hw.get("cards") or []) if isinstance(c, dict)]
+    n_cards = len(cards)
+    max_vram = max([_card_vram_gib(c) for c in cards], default=0)
+    any_igpu = any(bool(c.get("integrated")) for c in cards)
+    by_id = {m.get("id"): m for m in (models_payloads or []) if isinstance(m, dict) and m.get("id")}
+
+    def viable(mid):
+        m = by_id.get(mid)
+        if not m:
+            return False
+        st = (m.get("fit") or {}).get("status")
+        if st not in ("fits", "fits-slower"):
+            return False
+        if group_of(m) == "unified_hf" and not m.get("recommended_tier"):
+            return False
+        return True
+
+    if any_igpu:
+        order = ("hy41-flash", "cascade3", "bline-mini", "qwen4-35b-a3b-int4", "dory2")
+    elif n_cards >= 4 and max_vram >= 32:
+        order = ("hy41-flash", "nemochonk", "qwen38-flash-next-w4a16", "deepseek41-flash-1214-iq",
+                 "muse-glimmer", "qwen4-35b-a3b-int4", "cascade3")
+    elif n_cards == 3 or (n_cards >= 4 and max_vram >= 24):
+        order = ("hy41-flash", "muse-glimmer", "qwen4-35b-a3b-int4", "cascade3")
+    elif n_cards == 2:
+        order = ("qwen4-35b-a3b-int4", "hy41-flash", "muse-glimmer", "nemochonk", "cascade3", "bline-mini")
+    elif max_vram >= 24:
+        order = ("qwen4-35b-a3b-int4", "hy41-flash", "cascade3", "bline-mini", "muse-glimmer", "dory2")
+    elif max_vram >= 12:
+        order = ("cascade3", "bline-mini", "hy41-flash", "dory2")
+    else:
+        order = ("dory2", "bline-mini", "cascade3")
+
+    for mid in order:
+        if viable(mid):
+            return mid
+    for m in (models_payloads or []):
+        if isinstance(m, dict) and viable(m.get("id")):
+            return m["id"]
+    return None
+
+
+def build_wizard_catalog(models_dir=None, sysfs=None, meminfo=None, bline_home=None, include_non_fitting=False):
+    """Zero-duplication catalog + hardware fit snapshot for `bline-ctl.sh setup` (First-Launch Setup Wizard).
+    Returns {"schema_version": 1, "credit": str, "hardware": dict, "hardware_banner": str,
+    "engram_tables_dir": str|None, "recommended_model_id": str|None, "models": [payload, ...]}."""
+    catalog, entries = load_catalog()
+    lib = load_lib()
+    hw = call(lib.detect_hardware, sysfs=sysfs, meminfo=meminfo, models_root=models_dir,
+              bline_home=bline_home or os.environ.get("BLINE_HOME"))
+    hw = hw if isinstance(hw, dict) else {}
+    view = call(lib.detect_installed_models, models_root=models_dir,
+                bline_home=bline_home or os.environ.get("BLINE_HOME"))
+    view_map = {}
+    if isinstance(view, dict):
+        for folder, row in view.items():
+            if isinstance(row, dict):
+                view_map[str(folder)] = {"installed": bool(row.get("installed", True)),
+                                         "active": bool(row.get("active")),
+                                         "path": str(row.get("path") or "")}
+    all_payloads = []
+    for entry in entries:
+        st = state_of(entry, view_map)
+        ft = fit_of(lib, entry, hw, st)
+        all_payloads.append(payload(entry, st, ft, hw=hw))
+    shown = [m for m in all_payloads if include_non_fitting or (m.get("fit") or {}).get("status") != "does-not-fit"]
+    settings = load_settings()
+    engram_dir = settings.get("engram_tables_dir")
+    return {
+        "schema_version": 1,
+        "credit": catalog.get("credit"),
+        "hardware": hw,
+        "hardware_banner": banner(hw),
+        "engram_tables_dir": engram_dir,
+        "recommended_model_id": recommend_model_for_box(all_payloads, hw=hw),
+        "models": shown,
+    }
 
 
 def print_row(entry, state, fit, hw=None):
     status = str(fit.get("status"))
+    flag_tag = " [flagship]" if entry.get("flagship") else ""
     say("ok" if status == "fits" else "stop" if status == "does-not-fit" else "warn",
-        "%-14s %s  %s" % (BADGES.get(status, status), entry.get("id"), entry.get("name", "")))
+        "%-14s %s  %s%s" % (BADGES.get(status, status), entry.get("id"), entry.get("name", ""), flag_tag))
+    if entry.get("best_for"):
+        say("info", "    best for: %s" % entry["best_for"])
     if group_of(entry) == "unified_hf":
         tiers = entry.get("tiers") or []
         addons = entry.get("addons") or []
         rec_tier, rec_tp, _ = select_unified_tier(entry, hw or {}, "auto")
-        rec_str = ("%s (tp %d)" % (rec_tier["subfolder"], rec_tp)) if rec_tier else "none on this box"
+        rec_str = ("%s (tp %d, ~%s GB)" % (rec_tier["subfolder"], rec_tp, rec_tier.get("download_gib", "?"))) if rec_tier else "none on this box"
         say("info", "    %d GPU tiers (recommended: %s); optional add-ons: %s" % (
             len(tiers), rec_str, ", ".join(a["id"] for a in addons) or "none"))
     else:
@@ -535,8 +754,10 @@ def cmd_list(args, lib, catalog, entries):
         rows.append((entry, state, fit_of(lib, entry, hw, state)))
     shown = [r for r in rows if args.all or r[2].get("status") != "does-not-fit"]
     if args.json:
+        all_pl = [payload(e, s, f, hw=hw) for e, s, f in rows]
         print(json.dumps({"credit": catalog.get("credit"), "hardware": hw, "all": bool(args.all),
-                          "models": [payload(e, s, f) for e, s, f in shown]}, indent=2))
+                          "recommended_model_id": recommend_model_for_box(all_pl, hw=hw),
+                          "models": [payload(e, s, f, hw=hw) for e, s, f in shown]}, indent=2))
         return 0
     print(banner(hw))
     print()
@@ -561,10 +782,11 @@ def cmd_info(args, lib, catalog, entries):
     state = state_of(entry, installed_map(lib, args.models_dir))
     fit = fit_of(lib, entry, hw, state)
     is_unified = group_of(entry) == "unified_hf"
-    rec_tier, rec_tp, rec_reason = (select_unified_tier(entry, hw, getattr(args, "tier", "auto") or "auto")
+    req_tier = getattr(args, "tier", "auto") or "auto"
+    rec_tier, rec_tp, rec_reason = (select_unified_tier(entry, hw, req_tier)
                                     if is_unified else (None, None, None))
     if args.json:
-        out = dict(payload(entry, state, fit), hardware=hw)
+        out = dict(payload(entry, state, fit, hw=hw), hardware=hw)
         if is_unified:
             out["recommended_tier"] = rec_tier["subfolder"] if rec_tier else None
             out["recommended_tier_tp"] = rec_tp
@@ -572,12 +794,19 @@ def cmd_info(args, lib, catalog, entries):
         return 0
     status = str(fit.get("status"))
     print("%s - %s" % (entry.get("id"), entry.get("name", "")))
+    if entry.get("summary"):
+        say("info", "%-13s %s" % ("summary:", entry.get("summary")))
+    if entry.get("best_for"):
+        say("info", "%-13s %s" % ("best for:", entry.get("best_for")))
     for label, value in (("variant", entry.get("variant")), ("tier", entry.get("tier")), ("arch", entry.get("arch")),
                          ("preset", entry.get("preset")), ("model folder", entry.get("local_dir_name")),
                          ("repository", entry.get("repo")), ("drafter", entry.get("drafter_repo")),
-                         ("manifest", entry.get("manifest")), ("licence", entry.get("license_note"))):
+                         ("manifest", entry.get("manifest")), ("recommended:", entry.get("recommended_hardware")),
+                         ("footprint", entry.get("footprint_summary")), ("kv cache", entry.get("kv_note")),
+                         ("licence", entry.get("license_note"))):
         if value:
-            say("info", "%-13s %s" % (label + ":", value))
+            hdr = label if label.endswith(":") else (label + ":")
+            say("info", "%-13s %s" % (hdr, value))
     say("info", "%-13s %s" % ("size:", sizes(entry)))
     say("info", "%-13s %s" % ("cards:", card_line(entry)))
     for line in speed_lines(entry):
@@ -586,13 +815,23 @@ def cmd_info(args, lib, catalog, entries):
         print()
         say("info", "GPU tiers (--tier auto|<subfolder>):")
         for t in entry.get("tiers") or []:
-            mark = "*" if (rec_tier and t["subfolder"] == rec_tier["subfolder"]) else " "
+            mark = "*" if (rec_tier and t.get("id") == rec_tier.get("id")) else " "
             say("info", "  %s %-26s %2s GB  %s" % (mark, t["subfolder"], t.get("download_gib", "?"), t.get("label", "")))
+            if t.get("summary"):
+                say("info", "      %s" % t["summary"])
         say("info", "Optional add-ons (--with id1,id2 | all | none):")
         for a in entry.get("addons") or []:
-            say("info", "    %-10s -> %-22s (%s GB) %s" % (a["id"], a["subfolder"], a.get("download_gib", "?"), a.get("label", "")))
+            say("info", "    %-11s -> %-22s (%s GB) %s" % (a["id"], a["subfolder"], a.get("download_gib", "?"), a.get("label", "")))
+            if a.get("summary"):
+                say("info", "        %s" % a["summary"])
         eng = load_settings().get("engram_tables_dir")
         say("info", "Shared Engram tables dir: %s" % (eng if eng else "not set (run: scripts/bline-ctl.sh models set-engram-dir <DIR>)"))
+    elif entry.get("feature_notes"):
+        print()
+        say("info", "Built-in & optional features:")
+        for fn in entry.get("feature_notes") or []:
+            if isinstance(fn, dict) and fn.get("name") and fn.get("summary"):
+                say("info", "  - %s: %s" % (fn["name"], fn["summary"]))
     print()
     say("ok" if status == "fits" else "stop" if status == "does-not-fit" else "warn", "fit on this box: %s" % BADGES.get(status, status))
     for reason in fit.get("reasons") or []:
@@ -608,10 +847,11 @@ def cmd_info(args, lib, catalog, entries):
     say("info", "  on disk: %s" % (on_disk if state.get("installed") else "not installed on this box"))
     print()
     if is_unified:
-        say("plan", "install: scripts/bline-ctl.sh models install %s --tier %s --with drafter --dry-run" % (
-            entry.get("id"), rec_tier["subfolder"] if rec_tier else "auto"))
+        rec_cmd = recommended_install_cmd_for(entry, hw, rec_tier=rec_tier)
+        say("plan", "install: %s --dry-run" % rec_cmd)
         if rec_tier and rec_tp:
-            plan = plan_unified_hf(entry, rec_tier, rec_tp, [], args.models_dir, load_settings().get("engram_tables_dir"))
+            def_addons = resolve_unified_addons(entry, recommended_addons_for(entry, hw))
+            plan = plan_unified_hf(entry, rec_tier, rec_tp, def_addons, args.models_dir, load_settings().get("engram_tables_dir"))
             say("info", "  fetch: %s" % plan["hf_cmd"])
             say("info", "  serve: %s" % plan["launch_cmd"])
         return 0
@@ -695,8 +935,10 @@ def choose_unified_interactive(entry, hw, default_tier, default_tp, settings):
     addons_cat = entry.get("addons") or []
     print("\nChoose Your Own Adventure — %s (%s)" % (entry.get("name"), card_summary(hw)))
     for idx, t in enumerate(tiers, 1):
-        mark = " [recommended]" if (default_tier and t["subfolder"] == default_tier["subfolder"]) else ""
+        mark = " [recommended]" if (default_tier and t.get("id") == default_tier.get("id")) else ""
         print("  %d) %-26s (%s GB) %s%s" % (idx, t["subfolder"], t.get("download_gib", "?"), t.get("label", ""), mark))
+        if t.get("summary"):
+            print("       %s" % t["summary"])
     try:
         raw_t = input("Select GPU tier [Enter = %s]: " % default_tier["subfolder"]).strip()
     except EOFError:
@@ -704,7 +946,7 @@ def choose_unified_interactive(entry, hw, default_tier, default_tp, settings):
     tier, tp = default_tier, default_tp
     if raw_t:
         if raw_t.isdigit() and 1 <= int(raw_t) <= len(tiers):
-            req_name = tiers[int(raw_t) - 1]["subfolder"]
+            req_name = tiers[int(raw_t) - 1].get("id") or tiers[int(raw_t) - 1]["subfolder"]
         else:
             req_name = raw_t
         tier, tp, reason = select_unified_tier(entry, hw, req_name)
@@ -714,14 +956,21 @@ def choose_unified_interactive(entry, hw, default_tier, default_tp, settings):
 
     selected_addons = []
     if addons_cat:
-        print("\nOptional add-ons (comma-separated ids/numbers, 'all', or Enter for none):")
+        rec_ids = recommended_addons_for(entry, hw)
+        def_hint = ",".join(rec_ids) if rec_ids else "none"
+        print("\nOptional add-ons (comma-separated ids/numbers, 'all', 'none', or Enter for %s):" % def_hint)
         for idx, a in enumerate(addons_cat, 1):
-            print("  %d) %-10s (%s GB) %s" % (idx, a["id"], a.get("download_gib", "?"), a.get("label", "")))
+            rmark = " [recommended]" if a.get("id") in rec_ids else ""
+            print("  %d) %-11s (%s GB) %s%s" % (idx, a["id"], a.get("download_gib", "?"), a.get("label", ""), rmark))
+            if a.get("summary"):
+                print("       %s" % a["summary"])
         try:
-            raw_a = input("Add-ons [none]: ").strip()
+            raw_a = input("Add-ons [%s]: " % def_hint).strip()
         except EOFError:
             raw_a = ""
-        if raw_a:
+        if not raw_a and rec_ids:
+            selected_addons = resolve_unified_addons(entry, rec_ids)
+        elif raw_a:
             mapped = []
             for p in raw_a.split(","):
                 p = p.strip()
