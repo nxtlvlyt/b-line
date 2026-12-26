@@ -175,6 +175,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
+  bc.adaptive_prefill = xenithium::util::env_flag("XEN_ADAPTIVE_PREFILL");  // opt-in: off = the static stall budget
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
   bc.pf_burst_min = o.pf_burst_min;
   bc.pf_burst_ms = o.pf_burst_ms;

@@ -41,6 +41,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -435,6 +436,14 @@ struct BatchConfig {
   // (ms), from a cost model (fixed + per row) fitted to the engine's own recent prefill calls.
   // 0 = off: full prefill_chunk calls always.
   double prefill_stall_ms = 0;
+  // XEN_ADAPTIVE_PREFILL (opt-in, off by default): while any request decodes, the prefill call's target duration
+  // is the call's fixed cost (the cheapest measured call since warm-up) plus one measured decode step (median of the
+  // last 16 steps, at least 8 ms); prefill_stall_ms above 0 caps the added part. The row budget moves one 64-row
+  // quantum per completed call (up when the call's measured time is under the target by more than a dead band, down
+  // when over, hold inside it; a call over twice the target cuts the budget proportionally at once), and stays
+  // within [256 rows or the chunk, prefill_chunk]. One managed quantity: the effective prefill row budget.
+  // Off: every decision is exactly the static stall-budget path (prefill_stall_ms <= 0 = whole chunks).
+  bool adaptive_prefill = false;
   // While any request decodes, a prompt prefilled in one call (it fits the call: a short
   // prompt) whose call is predicted longer than this (ms) runs in parts of whole layers with a decode
   // step between them (bit-identical to one call; its first token comes those steps later). Longer
@@ -643,6 +652,18 @@ class BatchEngine final : public Engine {
   // Rows of the next prefill call while requests decode (the stall budget through the cost model).
   int budget_rows() const;
   std::pair<double, double> pf_fit() const;  // prefill call ms = a + b rows, from the recent calls
+  // Adaptive budget (XEN_ADAPTIVE_PREFILL): rows for the next call starting at prompt position start_pos while
+  // others decode, from the measured decode step time and the completed calls' measured times. adaptive_rows() also
+  // applies the hysteresis to the budget in force (one decision per prefill call); adaptive_rows_at() is pure.
+  int adaptive_rows(int64_t start_pos);
+  int adaptive_rows_at(int64_t start_pos) const;
+  // The adaptive cost fit at start_pos: call ms = a + b * rows (b includes the context term c * start_pos).
+  std::pair<double, double> adaptive_fit(int64_t start_pos) const;
+  double adaptive_fixed_ms() const;  // the cost model's fixed part (cheapest recent call)
+  double adaptive_call_median_ms() const;  // median ms of the recent budget-limited calls at the budget in force
+  double decode_step_median_ms() const;  // median of the recent measured decode steps (0: none yet)
+  void record_prefill_adaptive(int rows, double ms, int64_t start_pos);  // a completed call's adaptive sample
+  void record_step_ms(double ms);  // one measured decode step (engine thread; public for host tests like pf_fit)
 
  private:
   // A prompt token's logprob target: an image id (>= the vocabulary) scores the image token (the input id of an image
@@ -971,6 +992,22 @@ class BatchEngine final : public Engine {
   std::vector<float> cand_vals_;
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)
   bool pf_skipped_ = false;  // the last call's sample was left out of the fit (record_prefill)
+  // XEN_ADAPTIVE_PREFILL state (untouched while the switch is off)
+  struct PfSamplePos {
+    int rows = 0;
+    double ms = 0;
+    int64_t pos = 0;  // prompt position the call started at
+  };
+  std::deque<PfSamplePos> apf_samples_;  // recent completed calls for the context-aware fit (kPfSamples)
+  bool apf_skipped_ = false;             // the last adaptive sample was left out (first use / page fault)
+  int apf_budget_ = 0;                   // the budget in force (rows; 0 = not chosen yet)
+  double adaptive_last_ms_ = 0.0;        // the last completed adaptive call's measured time
+  double apf_floor_ms_ = 0.0;            // cheapest adaptive call since warm-up (the call's fixed part)
+  std::array<double, 8> apf_call_ms_{};  // recent budget-limited calls' ms at apf_budget_ (the newest 3 are the median)
+  int apf_call_n_ = 0, apf_call_i_ = 0;
+  static constexpr int kStepRing = 16;   // decode step samples kept (median window)
+  std::array<double, kStepRing> step_ring_{};
+  int step_ring_n_ = 0, step_ring_i_ = 0;
   struct PfPending {  // a prefill call split into parts
     bool active = false;
     uint64_t id = 0;   // its request

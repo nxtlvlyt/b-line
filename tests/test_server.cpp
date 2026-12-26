@@ -7653,6 +7653,310 @@ void test_prefix_policy() {
 
 // The prefill cost fit (BatchEngine:record_prefill): one call far over its prediction (a first use) stays out of the fit,
 // so the prompts after it are not cut into many more parts than their cost asks for.
+// XEN_ADAPTIVE_PREFILL (BatchConfig::adaptive_prefill): host-only, deterministic checks of the closed loop.
+// 1) OFF keeps the static stall-budget path bit for bit: same sample call sizes as a static engine.
+// 2) The cost fit learns a context term from calls at two positions: the budget shrinks where rows cost more.
+// 3) A slower decode step (more streams) shrinks the budget; a faster one grows it by at most one quantum per call.
+// 4) bounds, quantization, cold-start and last partial chunk; the output tokens do not depend on the callback.
+void test_adaptive_prefill() {
+  constexpr int V = kVocab;
+  const int chunk = 2048;  // like production: whole-chunk default would be 2048 rows
+  // wait for one request id to finish (the decoding stream id 1 runs to max_tokens and is cancelled afterwards)
+  auto wait_id = [](Collect &c, uint64_t id, double s = 30) {
+    std::unique_lock<std::mutex> lk(c.mu);
+    return c.cv.wait_for(lk, std::chrono::duration<double>(s), [&] { return c.fin.count(id) > 0; });
+  };
+  // ---- 1. OFF == static budget path (same pf_log sizes and tokens) ----
+  {
+    auto run = [&](bool adaptive) {
+      FakeModel fm(3, 16384, chunk, V);
+      fm.pf_us_fixed = 2000;  // 2 ms + 0.05 ms/row: a 6 ms budget fits 80 rows -> 64
+      fm.pf_us_row = 50;
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefix_cache = false;
+      bc.prefill_stall_ms = 6;
+      bc.adaptive_prefill = adaptive;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams dp;
+      dp.temperature = 0;
+      dp.ignore_eos = true;
+      dp.max_tokens = 1 << 20;
+      e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+      for (int w = 0; w < 5000; ++w) {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = true;
+      p.max_tokens = 6;
+      e.submit(2, prompt_of(11, 600), p);
+      wait_id(c, 2);
+      e.cancel(1);
+      e.stop();
+      std::vector<int> sizes;
+      for (const auto &pc : fm.pf_log)
+        if (pc.slot != 0) sizes.push_back(pc.n);
+      return std::make_pair(sizes, c.toks[2]);
+    };
+    const auto off = run(false);
+    const auto on = run(true);
+    // With adaptive ON and no measured cost sample at 64..2048 rows the static fallback fit (29 ms + 0.32 ms/row)
+    // gives no rows at a 6 ms target, so the loop floors at one quantum (64 rows): the same as the static 6 ms
+    // budget on this fake cost. (Upstream tests the static path; here only OFF must be exactly static.)
+    const bool off_static = !off.first.empty() && std::all_of(off.first.begin(), off.first.end() - 1, [](int n) { return n == 64; }) &&
+                            off.first.back() == 600 - 64 * (static_cast<int>(off.first.size()) - 1);
+    const bool on_bounded = !on.first.empty() && std::all_of(on.first.begin(), on.first.end() - 1, [&](int n) { return n >= 64 && n <= chunk && n % 64 == 0; });
+    expect(off_static && on_bounded && off.second == on.second,
+           "adaptive prefill: OFF is the static 6 ms budget (every call 64 rows, last partial; " + std::to_string(off.first.size()) +
+               " calls), ON gives budgeted calls and the same tokens");
+  }
+  // ---- 2. unit-level: decode step ring + context-aware fit + hysteresis ----
+  {
+    // A fake model with a context-dependent cost: ms = 2 + rows * (0.05 + 0.001 * start_pos), fed directly through
+    // the public hooks (no threads): the fit must find the context term and shrink rows at a deeper start position.
+    FakeModel fm(2, 1 << 20, chunk, V);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = 100;
+    bc.adaptive_prefill = true;
+    core::BatchEngine e(fm, bc);
+    auto cost = [](int rows, int64_t pos) { return 2.0 + rows * (0.05 + 0.001 * static_cast<double>(pos)); };
+    for (int i = 0; i < 16; ++i) {
+      const int rows = (i % 2 ? 64 : 256);
+      const int64_t pos = (i / 2) * 2048;
+      fm.pf_us_fixed = 0;
+      fm.pf_us_row = 0;
+      e.record_prefill_adaptive(rows, cost(rows, pos), pos);
+    }
+    const auto f0 = e.adaptive_fit(0), fdeep = e.adaptive_fit(65536);
+    // ms = 2 + rows * (0.05 + 0.001 * pos): at pos 0 b = 0.05, at pos 65536 b = 0.05 + 65.536 = 65.586
+    expect(std::fabs(f0.first - 2.0) < 0.01 && std::fabs(f0.second - 0.05) < 1e-4 && std::fabs(fdeep.second - 65.586) < 0.02,
+           "adaptive prefill: context-aware cost fit (a=" + std::to_string(f0.first) + " ms, b(0)=" + std::to_string(f0.second) + " ms/row, b(64K)=" +
+               std::to_string(fdeep.second) + " ms/row; expected 2, 0.05, 65.586)");
+  }
+  // ---- 3. integration: cold start, then the closed loop settles at the call that fits the target ----
+  {
+    FakeModel fm(2, 1 << 20, chunk, V);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefix_cache = false;
+    bc.prefill_stall_ms = 100;
+    bc.adaptive_prefill = true;
+    core::BatchEngine e(fm, bc);
+    auto cost = [](int rows, int64_t pos) { return 2.0 + rows * (0.05 + 0.001 * static_cast<double>(pos)); };
+    for (int i = 0; i < 16; ++i) {
+      const int rows = (i % 2 ? 64 : 256);
+      const int64_t pos = (i / 2) * 2048;
+      e.record_prefill_adaptive(rows, cost(rows, pos), pos);
+    }
+    // cold start: no measured decode step -> the static stall budget (pf_samples_ empty: defaults 29 ms +
+    // 0.32 ms/row at a 100 ms target -> 192 rows)
+    const int cold = e.adaptive_rows(0);
+    // The static stall budget (192 rows) is under the 256-row floor (the TP2 BCS AllReduce path starts there), so
+    // the cold budget is the floor.
+    expect(cold == 256, "adaptive prefill: cold start (no decode step measured) falls back to the stall budget, at least the 256-row floor (" + std::to_string(cold) + " rows)");
+    // cold start with no cap: a moderate first budget (256 rows here), never a whole-chunk call
+    core::BatchConfig bc2 = bc;
+    bc2.prefill_stall_ms = 0;
+    core::BatchEngine e2(fm, bc2);
+    const int cold2 = e2.adaptive_rows(0);
+    expect(cold2 == 256, "adaptive prefill: cold start without a stall cap begins at a moderate budget (" + std::to_string(cold2) + " rows)");
+  }
+  // ---- 4. decode step time and prompt depth move the budget; over-target shrinks, under-target grows one quantum ----
+  {
+    struct Probe : core::StepModel {
+      int slots() const override { return 2; }
+      int64_t capacity() const override { return 1 << 20; }
+      int64_t vocab() const override { return V; }
+      int max_rows() const override { return 4; }
+      int prefill_chunk() const override { return chunk; }
+      void begin(int) override {}
+      void prefill(int, const int32_t *, int, int32_t) override {}
+      int32_t prefill_pick() override { return 1; }
+      void prefill_logits(std::vector<float> &) override {}
+      void step(const std::vector<int> &, const int32_t *) override {}
+      void picks(int, int32_t *) override {}
+      void logits(int, std::vector<float> &) override {}
+    } pm;
+    auto make = [&](double stall) {
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefix_cache = false;
+      bc.prefill_stall_ms = stall;
+      bc.adaptive_prefill = true;
+      return core::BatchEngine(pm, bc);
+    };
+    // Synthetic cost ms = 2 + rows * (0.05 + 0.001 * pos): a = 2 ms, b(0) = 0.05 ms/row.
+    auto cost = [](int rows, int64_t pos) { return 2.0 + rows * (0.05 + 0.001 * static_cast<double>(pos)); };
+    // The fixed part is the cheapest small call (64 rows at pos 0: 5.2 ms).
+    // Step 30 ms, no stall cap: target = 5.2 + 30 = 35.2 ms. A 384-row call at pos 0 costs 21.2 ms (under target):
+    // the budget starts at the 256-row cold value and grows one quantum per completed call, never more.
+    {
+      auto e = make(0.0);
+      for (int i = 0; i < 8; ++i) e.record_step_ms(30.0);
+      e.record_prefill_adaptive(384, cost(384, 0), 0);  // the cheap small-call estimate needs one small sample too
+      e.record_prefill_adaptive(64, cost(64, 0), 0);
+      const int b0 = e.adaptive_rows(0);
+      e.record_prefill_adaptive(384, cost(384, 0), 0);
+      const int b1 = e.adaptive_rows(0);
+      e.record_prefill_adaptive(384, cost(384, 0), 0);
+      const int b2 = e.adaptive_rows(0);
+      expect(b0 == 320 && b1 == 384 && b2 == 448 && b0 % 64 == 0 && b1 == b0 + 64 && b2 == b1 + 64,
+             "adaptive prefill: an under-target call grows the budget by at most one quantum (" + std::to_string(b0) + " -> " +
+                 std::to_string(b1) + " -> " + std::to_string(b2) + " rows)");
+    }
+    // A deep position costs more per row: a 384-row call at pos 32768 costs 2 + 384 * 32.818 = 12605 ms. It is far
+    // over target, so the budget drops to the 256-row floor at the next decision, and the pure value repeats.
+    {
+      auto e = make(0.0);
+      for (int i = 0; i < 8; ++i) e.record_step_ms(30.0);
+      e.record_prefill_adaptive(64, cost(64, 0), 0);
+      e.record_prefill_adaptive(384, cost(384, 32768), 32768);
+      const int deep = e.adaptive_rows(32768);
+      const int p0 = e.adaptive_rows_at(32768), p1 = e.adaptive_rows_at(32768);
+      expect(deep == 256 && p0 == p1 && p0 == 256,
+             "adaptive prefill: a deeper prompt position shrinks the budget (384 -> " + std::to_string(deep) + " rows; pure " +
+                 std::to_string(p0) + " repeated)");
+    }
+    // A very slow step is bounded by prefill_stall_ms: with a 50 ms cap the target is 5.2 + 50 = 55.2 ms. Growth
+    // stops once a completed call's measured time exceeds that target (no fit inversion: the call itself is the
+    // observation).
+    {
+      auto e = make(50.0);
+      for (int i = 0; i < 8; ++i) e.record_step_ms(500.0);
+      e.record_prefill_adaptive(64, cost(64, 0), 0);
+      int prev = e.adaptive_rows(0);
+      int peak = prev;
+      bool bounded = true;
+      for (int k = 0; k < 40; ++k) {
+        const int rows = e.adaptive_rows(0);
+        if (rows > peak) peak = rows;
+        // feed the measured time of the budget in force (the loop sees its own call)
+        e.record_prefill_adaptive(rows, cost(rows, 0), 0);
+        const int next = e.adaptive_rows_at(0);
+        if (next > peak + 64) bounded = false;
+        prev = rows;
+      }
+      expect(bounded && peak >= 64 && peak <= chunk && prev > 64 && prev < chunk,
+             "adaptive prefill: a very slow step settles below prefill_chunk at the stall cap (peak " + std::to_string(peak) +
+                 " rows, final " + std::to_string(prev) + " rows)");
+    }
+  }
+  // ---- 5. live integration: with a decode stream and a long prompt, ON produces budgeted calls whose sizes are
+  //         bounded by the chunk and the output tokens equal OFF. ----
+  {
+    auto run = [&](bool adaptive) {
+      FakeModel fm(3, 16384, chunk, V);
+      fm.pf_us_fixed = 2000;
+      fm.pf_us_row = 50;
+      fm.step_us = 4000;  // 4 ms decode step: rows = (2 + max(8, 4)) / 0.05 = 200 -> 192-row calls
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefix_cache = false;
+      bc.prefill_stall_ms = 100;
+      bc.adaptive_prefill = adaptive;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams dp;
+      dp.temperature = 0;
+      dp.ignore_eos = true;
+      dp.max_tokens = 1 << 20;
+      e.submit(1, prompt_of(8, 5), dp);
+      for (int w = 0; w < 5000; ++w) {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = true;
+      p.max_tokens = 8;
+      e.submit(2, prompt_of(13, 700), p);
+      wait_id(c, 2);
+      e.cancel(1);
+      e.stop();
+      std::vector<int> sizes;
+      int total = 0;
+      for (const auto &pc : fm.pf_log)
+        if (pc.slot != 0) sizes.push_back(pc.n), total += pc.n;
+      return std::make_tuple(sizes, total, c.toks[2]);
+    };
+    const auto off = run(false);
+    const auto on = run(true);
+    const auto &sz = std::get<0>(on);
+    // every call but the prompt's last partial chunk is a positive multiple of 64 and <= the chunk
+    const bool bounded = !sz.empty() && std::all_of(sz.begin(), sz.end() - 1, [&](int n) { return n >= 64 && n <= chunk && n % 64 == 0; }) &&
+                         sz.back() >= 1 && sz.back() <= chunk;
+    const bool same = std::get<2>(on) == std::get<2>(off);
+    {
+      std::string ss;
+      for (int v : sz) ss += (ss.empty() ? "" : " ") + std::to_string(v);
+      std::printf("  adaptive live: ON total %d sizes %s (%zu calls) tok %zu vs OFF tok %zu; OFF first call %d\n", std::get<1>(on), ss.c_str(), sz.size(),
+                  std::get<2>(on).size(), std::get<2>(off).size(), std::get<0>(off).empty() ? -1 : std::get<0>(off)[0]);
+    }
+    expect(bounded && std::get<1>(on) == 700 && same,
+           "adaptive prefill: live mixed workload: ON prefills 700 tokens in calls of 64.." + std::to_string(chunk) +
+               " rows (" + (sz.empty() ? std::string("none") : std::to_string(sz[0])) + " first, " + std::to_string(sz.size()) + " calls) and yields the same tokens as OFF");
+  }
+  // ---- 6. live: the observed call size follows the measured decode step time (the closed loop moves the chunk) ----
+  {
+    auto probe = [&](int step_us) {
+      FakeModel fm(3, 16384, chunk, V);
+      fm.pf_us_fixed = 2000;  // 2 ms + 0.05 ms/row
+      fm.pf_us_row = 50;
+      fm.step_us = step_us;
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefix_cache = false;
+      bc.prefill_stall_ms = 100;
+      bc.adaptive_prefill = true;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams dp;
+      dp.temperature = 0;
+      dp.ignore_eos = true;
+      dp.max_tokens = 1 << 20;
+      e.submit(1, prompt_of(8, 5), dp);
+      for (int w = 0; w < 5000; ++w) {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // let enough decode steps measure the step time: the ring holds 8 samples, one is added per step, and each
+      // 4/60 ms fake step costs that much wall time (plus a millisecond or so of host work)
+      std::this_thread::sleep_for(std::chrono::milliseconds(step_us / 1000 * 10 + 80));
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = true;
+      p.max_tokens = 4;
+      e.submit(2, prompt_of(13, 8192), p);
+      wait_id(c, 2);
+      e.cancel(1);
+      e.stop();
+      int mx = -1;
+      for (const auto &pc : fm.pf_log)
+        if (pc.slot != 0) mx = std::max(mx, pc.n);
+      return mx;
+    };
+    const int fast = probe(4000);   // 4 ms step: target = fixed + max(8, 4) ms
+    const int slow = probe(60000);  // 60 ms step: target = fixed + 60 ms (a much larger budget)
+    const int fast2 = probe(4000);  // a fast step again: the target drops back
+    // The fake model's step has host overhead on top of step_us; the point is the ordering: a step 15x longer
+    // settles at a larger budget, and a fast step settles low again, both positive multiples of 64 within the chunk.
+    expect(fast <= 512 && fast2 <= 512 && slow >= 512 && slow <= chunk && fast < slow && slow % 64 == 0,
+           "adaptive prefill: live chunk follows the decode step time (4 ms step: largest call " + std::to_string(fast) + " / " +
+               std::to_string(fast2) + " rows; 60 ms step: " + std::to_string(slow) + " rows)");
+  }
+}
+
 void test_prefill_fit() {
   FakeModel fm(3, 8192, 256, kVocab);
   fm.split_layers = 32;
@@ -7793,6 +8097,7 @@ int main() {
   test_prefix_policy();
   test_snap_evict_under_load();
   test_prefill_fit();
+  test_adaptive_prefill();
   test_spill_engine();
   test_warm_up();
   test_constraint(dir);
