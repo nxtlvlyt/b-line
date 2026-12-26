@@ -1175,7 +1175,7 @@ const char *brief_of(std::string_view key) {
       {"XEN_HY41_PF_PCIE_STREAM",
        "Hy4.1 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams cold experts over PCIe via Battlemage BCS copy engines into a VRAM ping-pong slab for GPU XMX/ESIMD prefill. Decode stays on CPU AVX2.\n"
        "\n"
-       "`empty`  auto: on for discrete TP=1 when cold_ram > 0, off for TP>1 (the default)\n"
+       "`empty`  auto: on for discrete GPUs when cold_ram > 0 (and cold_ram pinned), off on integrated GPUs / WSL2 low-pin / pure VRAM (the default)\n"
        "`0`  off\n"
        "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
        "\n"
@@ -2899,7 +2899,7 @@ std::vector<Spec> schema() {
     s.choices = {"", "peer", "all", "none"};
     s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
   }
-  {  // BCS PCIe cold-expert prefill streaming (auto-ON for discrete TP=1 when cold_ram > 0)
+  {  // BCS PCIe cold-expert prefill streaming (auto-ON for discrete GPUs when cold_ram > 0 & pinned)
     auto &s = add("XEN_HY41_PF_PCIE_STREAM", "Hy4.1 BCS PCIe prefill stream", dg, Kind::Bool);
     s.diag = true;
     s.allow_empty = true;

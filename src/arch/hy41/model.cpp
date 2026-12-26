@@ -457,6 +457,7 @@ struct CardScratch {
     pf_repack_valid[0] = pf_repack_valid[1] = false;
     pf_grp_done_valid[0] = pf_grp_done_valid[1] = false;
     cpu_out_direct_valid[0] = cpu_out_direct_valid[1] = false;
+    pf_jobs64_h2d_live = false;
     for (void *p : dev_allocs) sycl::free(p, *q);
     for (void *p : host_allocs) sycl::free(p, *q);
     dev_allocs.clear();
@@ -925,7 +926,7 @@ struct Model::Impl {
                                            plan_has_dfly, use_cpu_moe, plan_has_idx, plan_has_bulk_bcs);
         const int e_local0 = cfg.expert_range(0, tp).count;
         const auto pf_budget = rt::compute_bcs_stream_budget(
-            pf_pcie_stream_opt, any_integrated, e_local0 - hot_e, pf_stream_slab_mb, 8u, 64u,
+            pf_pcie_stream_opt && mb_plan.pin_cold_ram, any_integrated, e_local0 - hot_e, pf_stream_slab_mb, 8u, 64u,
             /*need_third_work_slab=*/true);
         double extra_res_gib = pf_budget.enabled ? (static_cast<double>(pf_budget.total_vram_bytes) / 1073741824.0) : 0.0;
         if (dyn_cache_opt && hot_e > 0 && hot_e < e_local0) {
@@ -1299,7 +1300,7 @@ struct Model::Impl {
           }
         }
       }
-      if (any_cold && pf_pcie_stream_opt && !any_integrated) {
+      if (any_cold && pf_pcie_stream_opt && !any_integrated && cw[static_cast<size_t>(r)].cold_ram_pinned) {
         const size_t slab_bytes = pf_stream_slab_mb * 1024u * 1024u;
         if (s.pf_streamer.init(*fab, static_cast<size_t>(r), slab_bytes, /*need_third_work_slab=*/true)) {
           for (int b = 0; b < 2; ++b) {
@@ -2457,8 +2458,10 @@ struct Model::Impl {
         if (all_direct_bf16) {
           const int nj = static_cast<int>(pf64_jobs_buf.size());
           if (nj > 0) {
+            if (s.pf_jobs64_h2d_live) { s.pf_jobs64_h2d_ev.wait(); s.pf_jobs64_h2d_live = false; }
             std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
-            q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_live = true;
           }
           k_hy41_moe_int4_soa16_prefill64_xmx(
               q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
@@ -2467,11 +2470,13 @@ struct Model::Impl {
               s.moe_post_in, post_stride, cfg.hadamard_block);
         } else if (pf64_jobs_buf.empty()) {
           q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
-        } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && pf64_jobs_buf.size() <= 1024u) {
+        } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && pf64_jobs_buf.size() <= 2048u) {
           const int H = static_cast<int>(pf64_jobs_buf.size());
           const int K = static_cast<int>(s.pf_groups.size());
+          if (s.pf_jobs64_h2d_live) { s.pf_jobs64_h2d_ev.wait(); s.pf_jobs64_h2d_live = false; }
           std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
-          q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+          s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+          s.pf_jobs64_h2d_live = true;
           const int slice = std::clamp((H + K) / (K + 1), 1, 128);
           const int cnt0 = std::min(slice, H);
           k_hy41_moe_int4_soa16_prefill64_xmx(
@@ -2486,10 +2491,12 @@ struct Model::Impl {
           s.pf_hot_interleave_is_iq = false;
           s.pf_hot_interleave_need_int4 = true;
         } else {
-          for (size_t b0 = 0; b0 < pf64_jobs_buf.size(); b0 += 1024u) {
-            const size_t bn = std::min<size_t>(1024u, pf64_jobs_buf.size() - b0);
+          for (size_t b0 = 0; b0 < pf64_jobs_buf.size(); b0 += 2048u) {
+            const size_t bn = std::min<size_t>(2048u, pf64_jobs_buf.size() - b0);
+            if (s.pf_jobs64_h2d_live) { s.pf_jobs64_h2d_ev.wait(); s.pf_jobs64_h2d_live = false; }
             std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill64Job));
-            q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_ev = q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
+            s.pf_jobs64_h2d_live = true;
             for (size_t w0 = 0; w0 < bn; w0 += 128u) {
               const int nj = static_cast<int>(std::min<size_t>(128u, bn - w0));
               k_hy41_moe_int4_soa16_prefill64_xmx(
