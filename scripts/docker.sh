@@ -2,7 +2,7 @@
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
 #   scripts/docker.sh pull | up -d server | logs -f server | down | run --rm tools CMD ...
 #   scripts/docker.sh --profile ui up -d        # the server + the Web UI (127.0.0.1:8001 by default; XEN_UI_PORT moves it)
-# compose.yaml runs the prebuilt image ghcr.io/nxtlvlyt/b-line:v1.0.0 by default: `pull` fetches it (no local
+# compose.yaml runs the prebuilt image ghcr.io/nxtlvlyt/b-line:latest by default: `pull` fetches it (no local
 # compile), XEN_IMAGE overrides the image name (any tag or registry), and `build` stays opt-in: it compiles the
 # image here (first build ~6 min on 32 cores). Every argument goes to `docker compose` unchanged.
 # Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), makes ./api-key once

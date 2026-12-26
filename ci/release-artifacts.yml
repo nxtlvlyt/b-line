@@ -21,6 +21,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/nxtlvlyt/b-line
+  DOCKER_BUILDKIT: "1"
 
 jobs:
   engine-tarballs:
@@ -69,13 +70,16 @@ jobs:
       - name: Free runner disk space
         run: |
           set -euo pipefail
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost || true
+          docker system prune -af || true
           df -h
       - name: Build the runtime image
         run: |
           set -euo pipefail
           docker build -f docker/Dockerfile --target runtime \
+            --progress=plain \
             --build-arg "XEN_BUILD_REV=${GITHUB_REF_NAME}" \
+            --build-arg "XEN_LINK_JOBS=2" \
             --tag "${IMAGE}:${GITHUB_REF_NAME}" .
       - name: Check the OCI labels and LICENSE/NOTICE
         run: |
@@ -103,7 +107,7 @@ jobs:
               sys.exit(1)
           print("all six labels are the expected values")
           PY
-          docker run --rm --entrypoint /bin/sh "$img" -c 'test -s /opt/xenithium/LICENSE && test -s /opt/xenithium/NOTICE && echo "LICENSE and NOTICE ship in the image"'
+          docker run --rm --entrypoint /bin/sh "$img" -c 'test -s /opt/xenithium/LICENSE && test -s /opt/xenithium/NOTICE && test -x /opt/xenithium/build/bline-server && test -x /opt/xenithium/build/xenithium-server && echo "LICENSE, NOTICE, and bline-server ship in the image"'
       - name: Check the Web UI runs in the image (python3 + bline-ui.py)
         run: |
           set -euo pipefail

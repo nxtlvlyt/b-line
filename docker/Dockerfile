@@ -37,20 +37,23 @@ RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in t
 # ---------------------------------------------------------------- build
 FROM deps AS build
 ARG XEN_BUILD_REV=
+ARG XEN_LINK_JOBS=4
 COPY . /opt/xenithium
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 # Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
-# gates need the cards: run scripts/test.sh on the host or in the container). Every host test is a hard gate now:
-# any host test failure aborts the image build.
+# gates need the cards: run scripts/test.sh on the host or in the container). Skip building unused GPU-only test
+# binaries so CI runners stay fast and within disk/RAM limits. Every host test is a hard gate: any failure aborts.
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
-      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}"; \
+      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
+        -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" -DXENITHIUM_BUILD_GPU_TESTS=OFF -DXENITHIUM_LINK_JOBS="${XEN_LINK_JOBS}"; \
       cmake --build build -j "$(nproc)"; \
       ctest --test-dir build -L host --output-on-failure'
-# What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
+# What the runtime image takes: the tools, bline-* symlinks (bline-server, bline-bench), and the shared libraries from build/.
 RUN mkdir -p /stage/build && \
-    find build -maxdepth 1 -type f \( -name 'xenithium-*' ! -name 'xenithium-test-*' -o -name '*.so' \) \
+    find build -maxdepth 1 \( -type f -o -type l \) \
+      \( -name 'xenithium-*' ! -name 'xenithium-test-*' -o -name 'bline-*' ! -name 'bline-test-*' -o -name '*.so' \) \
       -exec cp -a {} /stage/build/ \; && \
-    ls /stage/build
+    ls -la /stage/build
 
 # ---------------------------------------------------------------- runtime
 FROM ${BASE} AS runtime
@@ -88,9 +91,10 @@ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2 ZE_ENABLE_VALIDATION_LAYER=0
 # Every library the binaries and the SYCL Level Zero adapters load must resolve (a missing libumf / libhwloc makes SYCL
 # report "no device" while Level Zero works), and the OpenCL ICD oneDNN builds its GPU kernels through must be there.
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
+      test -x build/bline-server && test -x build/xenithium-server; \
       missing=$(ldd build/xenithium-* build/*.so "$CMPLR_ROOT"/lib/libur_adapter_level_zero*.so.0 | grep "not found" || true); \
       [[ -z "$missing" ]] || { echo "unresolved libraries:"; echo "$missing"; exit 1; }; \
       ls /etc/OpenCL/vendors/intel*.icd; \
-      ldd build/xenithium-server | grep -E "dnnl|sycl"'
+      ldd build/bline-server | grep -E "dnnl|sycl"'
 ENTRYPOINT ["/opt/xenithium/docker/entrypoint.sh"]
 CMD ["scripts/start-server.sh"]

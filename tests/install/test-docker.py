@@ -10,7 +10,7 @@
 #   - docker/Dockerfile: the five OCI labels with their values, org.xenithium=1, ARG XEN_BUILD_REV=v1.0.0 and the
 #     LICENSE/NOTICE copy in the runtime stage, no oneCCL (only the guard may mention it), and no
 #     thinking-budget-host|launch exclusion (ctest -L host runs every host test);
-#   - compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}, the build: block still there for the opt-in
+#   - compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:latest}, the build: block still there for the opt-in
 #     local build, the ui service (profiles ["ui"], loopback-only port, bline-ui.py command with the API key), the
 #     shared hardening (cap_drop ALL, no-new-privileges, the user, the read-only api-key), no docker socket and no
 #     $HOME mount anywhere, and `devices: []` on ui (the Web UI opens no card, so it must not inherit the anchor's
@@ -88,10 +88,14 @@ check("Dockerfile: no ctest -E/-R exclusion and no 'known branch host test failu
       ctest_lines and all("-E" not in l and "-R" not in l for l in ctest_lines) and "known branch host test failure" not in df, df)
 check("Dockerfile: ctest --test-dir build -L host --output-on-failure runs every host test (once)",
       df.count("ctest --test-dir build -L host --output-on-failure") == 1, df)
+check("Dockerfile: stages bline-* symlinks (bline-server, bline-bench) into /stage/build/",
+      "-type l" in df and "-name 'bline-*'" in df, df)
+check("Dockerfile: runtime stage verifies build/bline-server and build/xenithium-server",
+      "test -x build/bline-server && test -x build/xenithium-server" in runtime, runtime)
 
 # ---- compose.yaml --------------------------------------------------------------------------------------------------
-check("compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}",
-      "image: ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}" in cy, cy)
+check("compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:latest}",
+      "image: ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:latest}" in cy, cy)
 check("compose.yaml: the build: block stays for the opt-in local build (runtime target)",
       "dockerfile: docker/Dockerfile" in cy and "target: runtime" in cy and "context: ." in cy, cy)
 ui = cy[cy.index("\n  ui:"):] if "\n  ui:" in cy else ""
@@ -143,6 +147,26 @@ check("workflow: the built image is checked for python3 + bline-ui.py (the ui se
 secret_like = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9_+/.\-]{12,}")
 hits = [l for l in wf.splitlines() if secret_like.search(l)]
 check("workflow: zero hardcoded secrets (no literal value behind a secret-like name)", not hits, hits)
+
+# ---- .github/workflows/docker-image.yml ----------------------------------------------------------------------------
+ghwf_path = os.path.join(REPO, ".github", "workflows", "docker-image.yml")
+ghwf = open(ghwf_path).read() if os.path.isfile(ghwf_path) else ""
+check(".github/workflows/docker-image.yml exists", os.path.isfile(ghwf_path), ghwf_path)
+check("docker-image.yml: triggers on push tags v* and workflow_dispatch (with tag + publish inputs)",
+      "tags: ['v*']" in ghwf and "workflow_dispatch:" in ghwf and "tag:" in ghwf and "publish:" in ghwf, ghwf)
+check("docker-image.yml: permissions are contents: read and packages: write",
+      re.search(r"(?m)^permissions:\n  contents: read\n  packages: write\n", ghwf) is not None, ghwf)
+check("docker-image.yml: runs strictly on GitHub-hosted ubuntu-latest (no self-hosted)",
+      "runs-on: ubuntu-latest" in ghwf and "self-hosted" not in ghwf, ghwf)
+for ref in ("ghcr.io/nxtlvlyt/b-line", "DOCKER_BUILDKIT", "GITHUB_TOKEN", "${{ github.token }}",
+            "--build-arg \"XEN_BUILD_REV=", "--build-arg \"XEN_LINK_JOBS=2\"", "--target runtime",
+            "org.opencontainers.image", "LICENSE", "NOTICE", "build/bline-server", ":latest",
+            "docker run --rm --entrypoint python3 \"$img\" -I scripts/bline-ui.py --help"):
+    check("docker-image.yml: references %r" % ref, ref in ghwf, ghwf)
+check("docker-image.yml: :latest only on non-prerelease v* tags",
+      re.search(r"(?m)\s+v\*-\*\)", ghwf) is not None and "no :latest" in ghwf, ghwf)
+gh_hits = [l for l in ghwf.splitlines() if secret_like.search(l)]
+check("docker-image.yml: zero hardcoded secrets", not gh_hits, gh_hits)
 
 
 # ---- c643 F16: the ui service keeps its chats on the host, and the release CI frees the runner's disk ----
@@ -201,6 +225,22 @@ if yaml is not None:
                 if p.returncode != 0:
                     bad_run.append("%s step %d: %s" % (job_name, i, (p.stderr or "").strip()))
     check("workflow (parsed): every run: block in the file passes bash -n", not bad_run, bad_run)
+    ghdoc = yaml.safe_load(ghwf)
+    gh_steps = ((ghdoc.get("jobs") or {}).get("docker-image") or {}).get("steps") or []
+    gh_names = [s.get("name") for s in gh_steps if isinstance(s, dict)]
+    check("docker-image.yml (parsed): frees runner disk space BEFORE building runtime image",
+          "Free runner disk space" in gh_names and "Build the runtime image" in gh_names
+          and gh_names.index("Free runner disk space") < gh_names.index("Build the runtime image"), gh_names)
+    gh_bad_run = []
+    for job_name, job in ((ghdoc.get("jobs") or {})).items():
+        check("docker-image.yml (parsed): job %s runs-on ubuntu-latest" % job_name,
+              job.get("runs-on") == "ubuntu-latest", job.get("runs-on"))
+        for i, s in enumerate((job.get("steps") or [])):
+            if isinstance(s, dict) and isinstance(s.get("run"), str):
+                p = subprocess.run(["bash", "-n"], input=s["run"], capture_output=True, text=True, timeout=30)
+                if p.returncode != 0:
+                    gh_bad_run.append("%s step %d: %s" % (job_name, i, (p.stderr or "").strip()))
+    check("docker-image.yml (parsed): every run: block passes bash -n", not gh_bad_run, gh_bad_run)
 
 dm_f16 = read("docs/docker.md")
 check("docs/docker.md: the ui section names the host key path ./api-key and the ./.bline-home disk chat store",

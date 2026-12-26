@@ -1,6 +1,6 @@
 # Xenithium with Docker Compose, safe defaults (README.md, "Run with Docker Compose"):
 #
-#   scripts/docker.sh pull                      # the prebuilt image ghcr.io/nxtlvlyt/b-line:v1.0.0 (no local compile;
+#   scripts/docker.sh pull                      # the prebuilt image ghcr.io/nxtlvlyt/b-line:latest (no local compile;
 #                                               # XEN_IMAGE overrides the image name)
 #   scripts/docker.sh up -d server              # the OpenAI-compatible server, settings from ./server.env
 #   scripts/docker.sh --profile ui up -d        # the server + the Web UI on 127.0.0.1:8001 (XEN_UI_PORT moves it)
@@ -27,7 +27,7 @@
 x-xenithium: &xenithium
   # the prebuilt image by default (scripts/docker.sh pull fetches it; XEN_IMAGE overrides the name); the build:
   # block stays for the opt-in local build (scripts/docker.sh build)
-  image: ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}
+  image: ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:latest}
   build:
     context: .
     dockerfile: docker/Dockerfile

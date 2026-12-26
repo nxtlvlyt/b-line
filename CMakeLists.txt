@@ -37,6 +37,7 @@ if(NOT XENITHIUM_DEVICE_COMPILER_NOTES)
   set(CMAKE_CXX_LINKER_LAUNCHER ${PROJECT_SOURCE_DIR}/scripts/quiet-device-link.sh)
 endif()
 option(XENITHIUM_BUILD_TESTS "Build the gates" ON)
+option(XENITHIUM_BUILD_GPU_TESTS "Build GPU test binaries by default (needs cards to run)" ON)
 # Device-code AOT at link time runs one backend compile per split module; the jobs run them in parallel (the same
 # device images, a much shorter link).
 set(XENITHIUM_LINK_JOBS "16" CACHE STRING "parallel device-code compiles per SYCL link")
