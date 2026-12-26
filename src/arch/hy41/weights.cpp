@@ -17,6 +17,16 @@ namespace xenithium::arch::hy41 {
 
 namespace {
 
+thread_local Hy41ShardFdCache *tls_shard_fd_cache = nullptr;
+
+struct ScopedTlsFdCache {
+  Hy41ShardFdCache *prev = nullptr;
+  explicit ScopedTlsFdCache(Hy41ShardFdCache *cur) : prev(tls_shard_fd_cache) { tls_shard_fd_cache = cur; }
+  ~ScopedTlsFdCache() { tls_shard_fd_cache = prev; }
+  ScopedTlsFdCache(const ScopedTlsFdCache &) = delete;
+  ScopedTlsFdCache &operator=(const ScopedTlsFdCache &) = delete;
+};
+
 std::vector<uint8_t> read_raw_slice(const model::Checkpoint &ck, const model::TensorInfo &ti,
                                     uint64_t rel_byte_off, uint64_t nbytes) {
   if (rel_byte_off > ti.bytes || nbytes > ti.bytes - rel_byte_off) {
@@ -25,25 +35,8 @@ std::vector<uint8_t> read_raw_slice(const model::Checkpoint &ck, const model::Te
   const auto &sh = ck.shards().at(ti.shard);
   std::vector<uint8_t> buf(static_cast<size_t>(nbytes));
   if (nbytes == 0) return buf;
-  int fd = ::open(sh.path.c_str(), O_RDONLY);
-  if (fd < 0) throw std::runtime_error("hy41: cannot open shard " + sh.path);
-  uint64_t done = 0;
-  const uint64_t base_off = ti.offset + rel_byte_off;
-  while (done < nbytes) {
-    const ssize_t got = ::pread(fd, buf.data() + done, static_cast<size_t>(nbytes - done),
-                                static_cast<off_t>(base_off + done));
-    if (got > 0) {
-      done += static_cast<uint64_t>(got);
-    } else if (got < 0 && errno == EINTR) {
-      continue;
-    } else {
-      const int e = (got < 0) ? errno : 0;
-      ::close(fd);
-      throw std::runtime_error("hy41: short read on " + ti.name + " (got=" + std::to_string(done) +
-                               "/" + std::to_string(nbytes) + ", errno=" + std::to_string(e) + ")");
-    }
-  }
-  ::close(fd);
+  hy41_pread_exact_with_retry(sh.path, buf.data(), static_cast<size_t>(nbytes),
+                              ti.offset + rel_byte_off, ti.name, tls_shard_fd_cache);
   return buf;
 }
 
@@ -169,15 +162,26 @@ void CardWeights::free_all() {
 void CardWeights::upload_pinned(void *dst_dev, const void *src_host, size_t nbytes) {
   if (nbytes == 0) return;
   std::lock_guard<std::mutex> lk(upload_mu);
-  if (nbytes > stage_cap) {
-    if (stage_buf) sycl::free(stage_buf, *q);
-    const size_t cap = std::max(nbytes, size_t{64} * 1024 * 1024);
-    stage_buf = sycl::malloc_host(cap, *q);
+  // Allocate the pinned USM-host staging buffer ONCE at a fixed 64 MiB cap and chunk larger
+  // uploads instead of growing+freeing stage_buf mid-load. Multi-device Intel NEO Level-Zero
+  // contexts can triple-close internal DMA-BUF fds during sycl::free(malloc_host), which under
+  // concurrent TP=4 loading races with low-fd shard opens and causes EBADF; keeping stage_buf
+  // fixed eliminates sycl::free during loading and saves ~424 MiB pinned host RAM on TP=4.
+  static constexpr size_t kStageBufBytes = size_t{64} * 1024 * 1024;
+  if (!stage_buf) {
+    stage_buf = sycl::malloc_host(kStageBufBytes, *q);
     if (!stage_buf) throw std::runtime_error("hy41: sycl::malloc_host staging failed");
-    stage_cap = cap;
+    stage_cap = kStageBufBytes;
   }
-  std::memcpy(stage_buf, src_host, nbytes);
-  q->memcpy(dst_dev, stage_buf, nbytes).wait();
+  auto *dst_b = static_cast<uint8_t *>(dst_dev);
+  const auto *src_b = static_cast<const uint8_t *>(src_host);
+  size_t off = 0;
+  while (off < nbytes) {
+    const size_t chunk = std::min(nbytes - off, stage_cap);
+    std::memcpy(stage_buf, src_b + off, chunk);
+    q->memcpy(dst_b + off, stage_buf, chunk).wait();
+    off += chunk;
+  }
 }
 
 void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
@@ -185,7 +189,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                        sycl::queue &q, CardWeights &out,
                        const Hy41HotRanker *hot_ranker,
                        bool use_dense_i8,
-                       bool keep_all_host_experts) {
+                       bool keep_all_host_experts,
+                       Hy41ShardFdCache *fd_cache) {
+  Hy41ShardFdCache local_fd_cache;
+  Hy41ShardFdCache *active_fds = fd_cache ? fd_cache : &local_fd_cache;
+  ScopedTlsFdCache tls_fd_guard(active_fds);
   out.rank = rank;
   out.tp = tp;
   out.q = &q;
@@ -870,7 +878,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           std::vector<int32_t> all_ids(static_cast<size_t>(e_local));
           for (int i = 0; i < e_local; ++i) all_ids[static_cast<size_t>(i)] = map_ckpt_expert(er.begin + i);
           const auto all_exp = load_hy41_layer_experts_host(
-              ck, lid, all_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
+              ck, lid, all_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true, active_fds);
           lw.host_all_experts = true;
           const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
           const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
@@ -972,7 +980,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           std::vector<int32_t> hot_ids(static_cast<size_t>(hot_e));
           for (int s = 0; s < hot_e; ++s) hot_ids[static_cast<size_t>(s)] = map_ckpt_expert(place.slot_to_global[static_cast<size_t>(s)]);
           const auto host_exp = load_hy41_layer_experts_host(
-              ck, lid, hot_ids, cfg.moe_hidden, cfg.moe_intermediate);
+              ck, lid, hot_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/false, active_fds);
           if (hy41_fmt_is_iq(lw.gu_fmt)) {
             lw.gu_iq_expert_u16 = host_exp.gu_iq_soa16.size() / static_cast<size_t>(hot_e);
             lw.gu_iq_soa16_dev = out.alloc_dev<uint16_t>(host_exp.gu_iq_soa16.size());
@@ -1018,7 +1026,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           std::vector<int32_t> cold_ids(static_cast<size_t>(cold_e));
           for (int c = 0; c < cold_e; ++c) cold_ids[static_cast<size_t>(c)] = map_ckpt_expert(place.slot_to_global[static_cast<size_t>(hot_e + c)]);
           const auto cold_exp = load_hy41_layer_experts_host(
-              ck, lid, cold_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
+              ck, lid, cold_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true, active_fds);
           if (hy41_fmt_is_iq(lw.gu_fmt)) {
             lw.gu_iq_raw_host = out.alloc_host<uint8_t>(cold_exp.gu_iq_raw.size());
             std::memcpy(lw.gu_iq_raw_host, cold_exp.gu_iq_raw.data(), cold_exp.gu_iq_raw.size());

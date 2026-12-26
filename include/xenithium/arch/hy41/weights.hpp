@@ -246,6 +246,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                        sycl::queue &q, CardWeights &out,
                        const Hy41HotRanker *hot_ranker = nullptr,
                        bool use_dense_i8 = true,
-                       bool keep_all_host_experts = false);
+                       bool keep_all_host_experts = false,
+                       Hy41ShardFdCache *fd_cache = nullptr);
 
 }  // namespace xenithium::arch::hy41

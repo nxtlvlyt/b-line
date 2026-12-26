@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -221,6 +222,20 @@ EngramWorkerPool &shared_engram_pool() {
     return n;
   }());
   return pool;
+}
+
+int open_readonly_isolated_engram_fd(const std::string &path) {
+  constexpr int kMinIsolatedFd = 256;
+  const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (raw_fd < 0) return -1;
+  if (raw_fd < kMinIsolatedFd) {
+    const int hi_fd = ::fcntl(raw_fd, F_DUPFD_CLOEXEC, kMinIsolatedFd);
+    if (hi_fd >= 0) {
+      ::close(raw_fd);
+      return hi_fd;
+    }
+  }
+  return raw_fd;
 }
 
 uint64_t read_mem_available_bytes() {
@@ -631,7 +646,7 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
     }
   }
 
-  fd_ = ::open(bin_path.c_str(), O_RDONLY);
+  fd_ = open_readonly_isolated_engram_fd(bin_path);
   if (fd_ < 0) throw std::runtime_error("hy41::EngramLayerReader: cannot open " + bin_path);
 
   try {
@@ -835,7 +850,155 @@ void EngramLayerReader::lookup_rows_bf16(const int64_t *flat_indices, int n_indi
   });
 }
 
-void EngramStore::open(const std::string &engram_dir, EngramBackend backend, size_t pread_cache_mb) {
+EngramPrefaultMode parse_engram_prefault_env(const char *env) {
+  if (!env || !env[0]) return EngramPrefaultMode::auto_mode;
+  std::string s;
+  for (const char *p = env; *p; ++p) {
+    if (!std::isspace(static_cast<unsigned char>(*p))) {
+      s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+  }
+  if (s.empty() || s == "auto") return EngramPrefaultMode::auto_mode;
+  if (s == "0" || s == "off" || s == "false" || s == "no") return EngramPrefaultMode::off;
+  if (s == "1" || s == "on" || s == "true" || s == "yes") return EngramPrefaultMode::on;
+  return EngramPrefaultMode::auto_mode;
+}
+
+bool should_prefault_engram(EngramBackend backend, EngramPrefaultMode mode,
+                            uint64_t total_bytes, uint64_t mem_avail_bytes,
+                            uint64_t headroom_bytes) {
+  if (backend != EngramBackend::mmap || total_bytes == 0) return false;
+  if (mode == EngramPrefaultMode::off) return false;
+  if (mode == EngramPrefaultMode::on) return true;
+  if (mem_avail_bytes < headroom_bytes) return false;
+  return (mem_avail_bytes - headroom_bytes) >= total_bytes;
+}
+
+struct EngramStore::PrefaultState {
+  struct Region {
+    const uint8_t *base = nullptr;
+    size_t len = 0;
+  };
+  std::vector<Region> regions;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> bytes_touched{0};
+  std::thread thr;
+
+  PrefaultState(std::vector<Region> regs, double total_gib, const char *mode_label, double avail_gib)
+      : regions(std::move(regs)) {
+    thr = std::thread([this, total_gib, mode_label, avail_gib]() {
+      const size_t page_sz = []() -> size_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0) ? static_cast<size_t>(ps) : size_t{4096};
+      }();
+      // 2 MiB pipelined chunks: MADV_WILLNEED lookahead + Linux 5.14+ MADV_POPULATE_READ (~6-10 GiB/s,
+      // batching 512 page faults into one kernel call with ~0.3-0.6 ms/chunk so ~EngramStore() joins in < 2 ms!),
+      // falling back cleanly to 4 KiB strided volatile touches on older kernels returning EINVAL/ENOSYS.
+      constexpr size_t kChunkBytes = size_t{2} * 1024 * 1024;
+      constexpr size_t kStopCheckPages = 64;
+      constexpr size_t kYieldEveryChunks = 8;  // yield politely every 16 MiB
+#if defined(__linux__)
+#ifndef MADV_POPULATE_READ
+      constexpr int kMadvPopulateRead = 22;
+#else
+      constexpr int kMadvPopulateRead = MADV_POPULATE_READ;
+#endif
+      bool use_populate_read = true;
+#else
+      bool use_populate_read = false;
+#endif
+      uint64_t sink = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      bool aborted = false;
+      size_t chunks_done = 0;
+
+      for (const auto &reg : regions) {
+        if (stop.load(std::memory_order_relaxed)) {
+          aborted = true;
+          break;
+        }
+        if (!reg.base || reg.len == 0) continue;
+
+        size_t off = 0;
+        const size_t first_len = std::min(kChunkBytes, reg.len);
+        (void)::madvise(const_cast<uint8_t *>(reg.base), first_len, MADV_WILLNEED);
+
+        while (off < reg.len) {
+          if (stop.load(std::memory_order_relaxed)) {
+            aborted = true;
+            break;
+          }
+          const size_t chunk = std::min(kChunkBytes, reg.len - off);
+          const size_t next_off = off + chunk;
+          if (next_off < reg.len) {
+            const size_t next_len = std::min(kChunkBytes, reg.len - next_off);
+            (void)::madvise(const_cast<uint8_t *>(reg.base + next_off), next_len, MADV_WILLNEED);
+          }
+          bool populated = false;
+#if defined(__linux__)
+          if (use_populate_read) {
+            if (::madvise(const_cast<uint8_t *>(reg.base + off), chunk, kMadvPopulateRead) == 0) {
+              populated = true;
+            } else {
+              use_populate_read = false;  // Older kernel (< 5.14) or unsupported VMA: fall back cleanly.
+            }
+          }
+#endif
+          if (!populated) {
+            const volatile uint8_t *vp = reg.base + off;
+            size_t pages_since_check = 0;
+            size_t pos = 0;
+            for (; pos < chunk; pos += page_sz) {
+              sink += vp[pos];
+              ++pages_since_check;
+              if (pages_since_check >= kStopCheckPages) {
+                pages_since_check = 0;
+                if (stop.load(std::memory_order_relaxed)) {
+                  aborted = true;
+                  break;
+                }
+              }
+            }
+            if (aborted) {
+              bytes_touched.fetch_add(pos, std::memory_order_relaxed);
+              break;
+            }
+            if (chunk > 0 && ((chunk - 1) % page_sz) != 0) {
+              sink += vp[chunk - 1];
+            }
+          }
+          bytes_touched.fetch_add(chunk, std::memory_order_relaxed);
+          off += chunk;
+          if ((++chunks_done % kYieldEveryChunks) == 0) {
+            std::this_thread::yield();
+          }
+        }
+        if (aborted) break;
+      }
+
+      static std::atomic<uint64_t> g_engram_prefault_sink{0};
+      g_engram_prefault_sink.fetch_xor(sink, std::memory_order_relaxed);
+      done.store(true, std::memory_order_release);
+      if (!aborted && total_gib >= 0.1) {
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double gbps = (sec > 1e-6) ? (total_gib / sec) : 0.0;
+        std::fprintf(stderr,
+                     "hy41: Engram mmap background prefault done (%.2f GiB in %.2fs, %.2f GiB/s; mode=%s, MemAvail=%.1f GiB)\n",
+                     total_gib, sec, gbps, mode_label, avail_gib);
+      }
+    });
+  }
+
+  ~PrefaultState() {
+    stop.store(true, std::memory_order_relaxed);
+    if (thr.joinable()) thr.join();
+  }
+};
+
+void EngramStore::open(const std::string &engram_dir, EngramBackend backend, size_t pread_cache_mb,
+                       bool auto_start_prefault, uint64_t mem_avail_override) {
+  prefault_.reset();
   wait_async();
   namespace fs = std::filesystem;
   const fs::path meta_p = fs::path(engram_dir) / "engram_meta.json";
@@ -899,7 +1062,62 @@ void EngramStore::open(const std::string &engram_dir, EngramBackend backend, siz
     } else {
       std::fprintf(stderr, "hy41: Engram pread RowCache: disabled (XEN_HY41_ENGRAM_CACHE_MB=0)\n");
     }
+  } else if (auto_start_prefault) {
+    (void)start_prefault(mem_avail_override);
   }
+}
+
+bool EngramStore::start_prefault(uint64_t mem_avail_override) {
+  if (prefault_) return true;
+  if (backend_ != EngramBackend::mmap || layers_.empty()) return false;
+  const EngramPrefaultMode mode = parse_engram_prefault_env(std::getenv("XEN_HY41_ENGRAM_PREFAULT"));
+  const uint64_t total_b = total_bytes();
+  const uint64_t avail_b = (mem_avail_override != kMemAvailFromProc) ? mem_avail_override : read_mem_available_bytes();
+  if (!should_prefault_engram(backend_, mode, total_b, avail_b)) return false;
+
+  std::vector<PrefaultState::Region> regs;
+  regs.reserve(layers_.size());
+  for (const auto &lr : layers_) {
+    if (lr.mm_ && lr.mm_len_ > 0) {
+      regs.push_back({static_cast<const uint8_t *>(lr.mm_), lr.mm_len_});
+    }
+  }
+  if (regs.empty()) return false;
+
+  const double total_gib = static_cast<double>(total_b) / 1073741824.0;
+  const double avail_gib = static_cast<double>(avail_b) / 1073741824.0;
+  const char *mode_lbl = (mode == EngramPrefaultMode::on) ? "on" : "auto";
+  if (total_gib >= 0.1) {
+    std::fprintf(stderr,
+                 "hy41: Engram mmap background prefault started (%.2f GiB, mode=%s, MemAvail=%.1f GiB; 0 ms boot stall)\n",
+                 total_gib, mode_lbl, avail_gib);
+  }
+  prefault_ = std::make_unique<PrefaultState>(std::move(regs), total_gib, mode_lbl, avail_gib);
+  return true;
+}
+
+void EngramStore::stop_prefault() noexcept {
+  if (!prefault_) return;
+  prefault_->stop.store(true, std::memory_order_relaxed);
+  if (prefault_->thr.joinable()) {
+    try { prefault_->thr.join(); } catch (...) {}
+  }
+  prefault_.reset();
+}
+
+void EngramStore::wait_prefault() {
+  if (!prefault_) return;
+  if (prefault_->thr.joinable()) prefault_->thr.join();
+}
+
+bool EngramStore::prefault_started() const { return prefault_ != nullptr; }
+
+bool EngramStore::prefault_done() const {
+  return prefault_ ? prefault_->done.load(std::memory_order_acquire) : false;
+}
+
+uint64_t EngramStore::prefault_bytes_touched() const {
+  return prefault_ ? prefault_->bytes_touched.load(std::memory_order_relaxed) : 0u;
 }
 
 EngramCacheStats EngramStore::cache_stats() const {
@@ -969,11 +1187,14 @@ struct EngramStore::AsyncState {
 
 EngramStore::EngramStore() = default;
 EngramStore::~EngramStore() {
+  // Always join background prefault thread strictly BEFORE layers_ can munmap()!
+  prefault_.reset();
   if (async_) {
     try { wait_async(); } catch (...) {}
   }
 }
 EngramStore::EngramStore(EngramStore &&o) noexcept {
+  o.prefault_.reset();
   if (o.async_) {
     try { o.wait_async(); } catch (...) {}
   }
@@ -988,6 +1209,8 @@ EngramStore::EngramStore(EngramStore &&o) noexcept {
 }
 EngramStore &EngramStore::operator=(EngramStore &&o) noexcept {
   if (this != &o) {
+    prefault_.reset();
+    o.prefault_.reset();
     if (async_) {
       try { wait_async(); } catch (...) {}
     }

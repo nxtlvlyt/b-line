@@ -7,40 +7,124 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
 namespace xenithium::arch::hy41 {
-namespace {
 
-void pread_exact(int fd, void *dst, size_t nbytes, uint64_t offset, const std::string &ctx) {
+int hy41_open_readonly_isolated_fd(const std::string &path, int min_fd) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (raw_fd < 0) {
+      throw std::runtime_error("hy41_iq_loader: open failed: " + path + ": " + std::strerror(errno));
+    }
+    if (min_fd > 0 && raw_fd < min_fd) {
+      const int hi_fd = ::fcntl(raw_fd, F_DUPFD_CLOEXEC, min_fd);
+      if (hi_fd >= 0) {
+        ::close(raw_fd);
+        return hi_fd;
+      }
+      if (errno == EBADF) {
+        // raw_fd was invalidated externally before F_DUPFD_CLOEXEC; never double-close it.
+        if (attempt == 0) continue;
+        throw std::runtime_error("hy41_iq_loader: fcntl(F_DUPFD_CLOEXEC) failed with EBADF after retry: " + path);
+      }
+    }
+    return raw_fd;
+  }
+  throw std::runtime_error("hy41_iq_loader: open failed after EBADF retry: " + path);
+}
+
+Hy41ShardFdCache::~Hy41ShardFdCache() { close_all(); }
+
+int Hy41ShardFdCache::get_fd(const std::string &path) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = fds_.find(path);
+  if (it != fds_.end() && it->second >= 0) return it->second;
+  const int fd = hy41_open_readonly_isolated_fd(path, min_fd_);
+  fds_[path] = fd;
+  return fd;
+}
+
+int Hy41ShardFdCache::reopen_on_ebadf(const std::string &path, int bad_fd) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = fds_.find(path);
+  if (it != fds_.end() && it->second >= 0 && it->second != bad_fd) {
+    return it->second;  // Already refreshed by another thread.
+  }
+  const int fresh_fd = hy41_open_readonly_isolated_fd(path, min_fd_);
+  // Intentionally do NOT ::close(bad_fd): EBADF confirms it was already closed externally and the slot may
+  // already have been reassigned to another thread.
+  fds_[path] = fresh_fd;
+  return fresh_fd;
+}
+
+size_t Hy41ShardFdCache::size() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return fds_.size();
+}
+
+void Hy41ShardFdCache::close_all() {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto &kv : fds_) {
+    if (kv.second >= 0) {
+      ::close(kv.second);
+      kv.second = -1;
+    }
+  }
+  fds_.clear();
+}
+
+void hy41_pread_exact_with_retry(const std::string &shard_path, void *dst, size_t nbytes,
+                                 uint64_t offset, const std::string &ctx,
+                                 Hy41ShardFdCache *fd_cache) {
+  if (nbytes == 0) return;
+  struct ScopedIsolatedFd {
+    int fd = -1;
+    explicit ScopedIsolatedFd(int f) : fd(f) {}
+    ~ScopedIsolatedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+    ScopedIsolatedFd(const ScopedIsolatedFd &) = delete;
+    ScopedIsolatedFd &operator=(const ScopedIsolatedFd &) = delete;
+  };
+
+  ScopedIsolatedFd local_fd(fd_cache ? -1 : hy41_open_readonly_isolated_fd(shard_path));
+  int fd = fd_cache ? fd_cache->get_fd(shard_path) : local_fd.fd;
   uint8_t *p = reinterpret_cast<uint8_t *>(dst);
   size_t done = 0;
+  bool retried_ebadf = false;
   while (done < nbytes) {
     const ssize_t r = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(offset + done));
+    if (r > 0) {
+      done += static_cast<size_t>(r);
+      continue;
+    }
     if (r < 0) {
       if (errno == EINTR) continue;
+      if (errno == EBADF && !retried_ebadf) {
+        retried_ebadf = true;
+        std::fprintf(stderr,
+                     "hy41_iq_loader: warn: EBADF on fd=%d (%s, ctx=%s); reopening isolated fd and retrying\n",
+                     fd, shard_path.c_str(), ctx.c_str());
+        if (fd_cache) {
+          fd = fd_cache->reopen_on_ebadf(shard_path, fd);
+        } else {
+          // Do not ::close(local_fd.fd) after EBADF; detach and open a fresh isolated descriptor.
+          local_fd.fd = -1;
+          local_fd.fd = hy41_open_readonly_isolated_fd(shard_path);
+          fd = local_fd.fd;
+        }
+        continue;
+      }
       throw std::runtime_error("hy41_iq_loader: pread failed on " + ctx + ": " + std::strerror(errno));
     }
-    if (r == 0) {
-      throw std::runtime_error("hy41_iq_loader: unexpected EOF on " + ctx);
-    }
-    done += static_cast<size_t>(r);
+    throw std::runtime_error("hy41_iq_loader: unexpected EOF on " + ctx);
   }
 }
 
-struct ScopedFd {
-  int fd = -1;
-  explicit ScopedFd(const std::string &path) {
-    fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("hy41_iq_loader: open failed: " + path + ": " + std::strerror(errno));
-  }
-  ~ScopedFd() {
-    if (fd >= 0) ::close(fd);
-  }
-  ScopedFd(const ScopedFd &) = delete;
-  ScopedFd &operator=(const ScopedFd &) = delete;
-};
+namespace {
 
 std::string iq_tensor_name(const std::string &base_name, Hy41MatrixFmt fmt) {
   return base_name + "_" + hy41_matrix_fmt_name(fmt);
@@ -48,7 +132,7 @@ std::string iq_tensor_name(const std::string &base_name, Hy41MatrixFmt fmt) {
 
 void read_expert_slices(const model::Checkpoint &ck, const std::string &tensor_name,
                         const std::vector<int32_t> &slot_to_global, size_t bytes_per_expert,
-                        uint8_t *dst_buf) {
+                        uint8_t *dst_buf, Hy41ShardFdCache *fd_cache) {
   const model::TensorInfo &ti = ck.at(tensor_name);
   if (ti.shape.empty()) {
     throw std::runtime_error("hy41_iq_loader: scalar tensor unexpected for " + tensor_name);
@@ -58,14 +142,14 @@ void read_expert_slices(const model::Checkpoint &ck, const std::string &tensor_n
     throw std::runtime_error("hy41_iq_loader: byte size mismatch for " + tensor_name);
   }
   const std::string &shard_path = ck.shards().at(ti.shard).path;
-  ScopedFd sfd(shard_path);
   for (size_t slot = 0; slot < slot_to_global.size(); ++slot) {
     const int32_t ge = slot_to_global[slot];
     if (ge < 0 || ge >= n_exp_total) {
       throw std::out_of_range("hy41_iq_loader: expert index out of range for " + tensor_name);
     }
     const uint64_t off = ti.offset + static_cast<uint64_t>(ge) * bytes_per_expert;
-    pread_exact(sfd.fd, dst_buf + slot * bytes_per_expert, bytes_per_expert, off, tensor_name);
+    hy41_pread_exact_with_retry(shard_path, dst_buf + slot * bytes_per_expert, bytes_per_expert, off,
+                                tensor_name, fd_cache);
   }
 }
 
@@ -75,7 +159,8 @@ void read_expert_slices(const model::Checkpoint &ck, const std::string &tensor_n
 
 Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, int lid,
                                                   const std::vector<int32_t> &slot_to_global,
-                                                  int moe_hidden, int moe_inter, bool keep_raw_iq) {
+                                                  int moe_hidden, int moe_inter, bool keep_raw_iq,
+                                                  Hy41ShardFdCache *fd_cache) {
   if (slot_to_global.empty()) throw std::invalid_argument("load_hy41_layer_experts_host: empty slot_to_global");
   if ((moe_hidden % 256) != 0 || (moe_inter % 256) != 0) {
     throw std::invalid_argument("load_hy41_layer_experts_host: dims must be multiples of 256");
@@ -87,6 +172,8 @@ Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, i
   out.e_local = static_cast<int>(slot_to_global.size());
   out.slot_to_global = slot_to_global;
 
+  Hy41ShardFdCache local_fd_cache;
+  Hy41ShardFdCache *active_fds = fd_cache ? fd_cache : &local_fd_cache;
   const std::string pfx = "model.layers." + std::to_string(lid) + ".mlp.experts.";
 
   // 1. gate_up_proj [2 * moe_inter, moe_hidden]
@@ -96,14 +183,14 @@ Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, i
     out.gu_int4_packed.resize(static_cast<size_t>(out.e_local) * pk_e);
     out.gu_int4_scale.resize(static_cast<size_t>(out.e_local) * sc_e);
     read_expert_slices(ck, pfx + "gate_up_proj_packed", slot_to_global, pk_e * 4u,
-                       reinterpret_cast<uint8_t *>(out.gu_int4_packed.data()));
+                       reinterpret_cast<uint8_t *>(out.gu_int4_packed.data()), active_fds);
     read_expert_slices(ck, pfx + "gate_up_proj_scale", slot_to_global, sc_e * 2u,
-                       reinterpret_cast<uint8_t *>(out.gu_int4_scale.data()));
+                       reinterpret_cast<uint8_t *>(out.gu_int4_scale.data()), active_fds);
   } else {
     const Hy41IqFmt iq = hy41_to_iq_fmt(out.fmt.gu_fmt);
     const size_t exp_b = hy41_matrix_expert_bytes(2 * moe_inter, moe_hidden, out.fmt.gu_fmt);
     std::vector<uint8_t> raw(static_cast<size_t>(out.e_local) * exp_b);
-    read_expert_slices(ck, iq_tensor_name(pfx + "gate_up_proj", out.fmt.gu_fmt), slot_to_global, exp_b, raw.data());
+    read_expert_slices(ck, iq_tensor_name(pfx + "gate_up_proj", out.fmt.gu_fmt), slot_to_global, exp_b, raw.data(), active_fds);
     if (keep_raw_iq) {
       out.gu_iq_raw = std::move(raw);
     } else {
@@ -120,14 +207,14 @@ Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, i
     out.dn_int4_packed.resize(static_cast<size_t>(out.e_local) * pk_e);
     out.dn_int4_scale.resize(static_cast<size_t>(out.e_local) * sc_e);
     read_expert_slices(ck, pfx + "down_proj_packed", slot_to_global, pk_e * 4u,
-                       reinterpret_cast<uint8_t *>(out.dn_int4_packed.data()));
+                       reinterpret_cast<uint8_t *>(out.dn_int4_packed.data()), active_fds);
     read_expert_slices(ck, pfx + "down_proj_scale", slot_to_global, sc_e * 2u,
-                       reinterpret_cast<uint8_t *>(out.dn_int4_scale.data()));
+                       reinterpret_cast<uint8_t *>(out.dn_int4_scale.data()), active_fds);
   } else {
     const Hy41IqFmt iq = hy41_to_iq_fmt(out.fmt.dn_fmt);
     const size_t exp_b = hy41_matrix_expert_bytes(moe_hidden, moe_inter, out.fmt.dn_fmt);
     std::vector<uint8_t> raw(static_cast<size_t>(out.e_local) * exp_b);
-    read_expert_slices(ck, iq_tensor_name(pfx + "down_proj", out.fmt.dn_fmt), slot_to_global, exp_b, raw.data());
+    read_expert_slices(ck, iq_tensor_name(pfx + "down_proj", out.fmt.dn_fmt), slot_to_global, exp_b, raw.data(), active_fds);
     if (keep_raw_iq) {
       out.dn_iq_raw = std::move(raw);
     } else {

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -793,6 +794,178 @@ void test_engram_pread_row_cache() {
   fs::remove_all(tmpdir, ec);
 }
 
+void test_engram_background_prefault() {
+  // 1) Env parser checks
+  CHECK(parse_engram_prefault_env(nullptr) == EngramPrefaultMode::auto_mode, "prefault env nullptr -> auto");
+  CHECK(parse_engram_prefault_env("") == EngramPrefaultMode::auto_mode, "prefault env empty -> auto");
+  CHECK(parse_engram_prefault_env("auto") == EngramPrefaultMode::auto_mode, "prefault env auto -> auto");
+  CHECK(parse_engram_prefault_env("AUTO") == EngramPrefaultMode::auto_mode, "prefault env AUTO -> auto");
+  CHECK(parse_engram_prefault_env("1") == EngramPrefaultMode::on, "prefault env 1 -> on");
+  CHECK(parse_engram_prefault_env("on") == EngramPrefaultMode::on, "prefault env on -> on");
+  CHECK(parse_engram_prefault_env("true") == EngramPrefaultMode::on, "prefault env true -> on");
+  CHECK(parse_engram_prefault_env("0") == EngramPrefaultMode::off, "prefault env 0 -> off");
+  CHECK(parse_engram_prefault_env("off") == EngramPrefaultMode::off, "prefault env off -> off");
+  CHECK(parse_engram_prefault_env("false") == EngramPrefaultMode::off, "prefault env false -> off");
+  CHECK(parse_engram_prefault_env("bogus") == EngramPrefaultMode::auto_mode, "prefault env unknown -> auto");
+
+  // 2) Pure policy checks (128+ GB ON, <= 64 GB OFF, pread strictly OFF, overflow-safe)
+  constexpr uint64_t GiB = uint64_t{1} << 30;
+  const uint64_t kEngram61 = static_cast<uint64_t>(61.5 * static_cast<double>(GiB));
+  CHECK(should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, kEngram61, 120 * GiB),
+        "auto prefault ON for 61.5 GiB Engram on 128 GB host (120 GiB MemAvail)");
+  CHECK(!should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, kEngram61, 58 * GiB),
+        "auto prefault strictly OFF for 61.5 GiB Engram on 64 GB host (58 GiB MemAvail)");
+  CHECK(should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, kEngram61,
+                               kEngram61 + kEngramPrefaultAutoHeadroomBytes),
+        "auto prefault ON at exact total + 32 GiB boundary");
+  CHECK(!should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, kEngram61,
+                                kEngram61 + kEngramPrefaultAutoHeadroomBytes - 1),
+        "auto prefault OFF 1 byte below total + 32 GiB boundary");
+  CHECK(!should_prefault_engram(EngramBackend::pread, EngramPrefaultMode::on, kEngram61, 512 * GiB),
+        "prefault strictly OFF in pread mode even when forced ON");
+  CHECK(!should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::off, kEngram61, 512 * GiB),
+        "prefault strictly OFF when mode == off");
+  CHECK(should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::on, kEngram61, 16 * GiB),
+        "prefault explicit ON enables mmap prefault regardless of MemAvail");
+  CHECK(!should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, 0u, 512 * GiB),
+        "prefault OFF when total_bytes == 0");
+  CHECK(!should_prefault_engram(EngramBackend::mmap, EngramPrefaultMode::auto_mode, ~uint64_t{0} - 10u, ~uint64_t{0}),
+        "prefault policy overflow-safe on huge total_bytes");
+
+  // 3) Live synthetic 4-layer EngramStore tests (4 x ~8 MiB = 32 MiB)
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / ("hy41_engram_prefault_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  struct EnvGuard {
+    std::string prev;
+    bool had_prev = false;
+    EnvGuard() {
+      if (const char *v = std::getenv("XEN_HY41_ENGRAM_PREFAULT")) {
+        had_prev = true;
+        prev = v;
+      }
+      ::unsetenv("XEN_HY41_ENGRAM_PREFAULT");
+    }
+    ~EnvGuard() {
+      if (had_prev) ::setenv("XEN_HY41_ENGRAM_PREFAULT", prev.c_str(), 1);
+      else ::unsetenv("XEN_HY41_ENGRAM_PREFAULT");
+    }
+  } env_guard;
+
+  auto write_u32_le = [](uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+  };
+  auto write_u64_le = [](uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+  };
+
+  // 16 heads x 5120 rows = 81920 rows x 100 B = 8.192 MiB per layer (~32.8 MiB total across 4 layers)
+  constexpr int kVocabPerHead = 5120;
+  constexpr uint64_t kRowsPerLayer = 16ull * static_cast<uint64_t>(kVocabPerHead);
+  constexpr int kLayerIds[4] = {1, 11, 21, 31};
+  std::vector<int32_t> lut(256);
+  for (int i = 0; i < 256; ++i) lut[static_cast<size_t>(i)] = i;
+  const std::vector<uint8_t> payload(static_cast<size_t>(kRowsPerLayer) * 100u, 0x3Cu);
+
+  std::ostringstream mj;
+  mj << "{\n  \"engram_pad_id\": 0,\n  \"layers\": {\n";
+  for (int s = 0; s < 4; ++s) {
+    const int lid = kLayerIds[s];
+    const std::string bname = "engram_L" + std::to_string(lid) + ".bin";
+    const std::string lname = "engram_L" + std::to_string(lid) + "_lut.bin";
+    {
+      std::ofstream lf(tmp / lname, std::ios::binary);
+      lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+    }
+    {
+      uint8_t hdr[64] = {};
+      std::memcpy(hdr, "HY41ENG1", 8);
+      write_u32_le(hdr + 8, 1);
+      write_u32_le(hdr + 12, 1);
+      write_u32_le(hdr + 16, static_cast<uint32_t>(lid));
+      write_u64_le(hdr + 20, kRowsPerLayer);
+      write_u32_le(hdr + 28, 96);
+      write_u32_le(hdr + 32, 100);
+      std::ofstream bf(tmp / bname, std::ios::binary);
+      bf.write(reinterpret_cast<const char *>(hdr), 64);
+      bf.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    mj << "    \"" << lid << "\": {\n"
+       << "      \"file\": \"" << bname << "\",\n"
+       << "      \"lookup_table_file\": \"" << lname << "\",\n"
+       << "      \"head_vocab_sizes\": [";
+    for (int h = 0; h < 16; ++h) mj << (h ? "," : "") << kVocabPerHead;
+    mj << "],\n      \"head_offsets\": [";
+    for (int h = 0; h < 16; ++h) mj << (h ? "," : "") << (h * kVocabPerHead);
+    mj << "],\n      \"hash_multipliers\": [1000003, 1000033, 1000037]\n    }" << (s < 3 ? "," : "") << "\n";
+  }
+  mj << "  }\n}\n";
+  {
+    std::ofstream mf(tmp / "engram_meta.json");
+    mf << mj.str();
+  }
+
+  // Case A: auto + 128 GiB mock RAM -> prefault starts and touches 100% of all 4 mmap layers!
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::mmap, EngramStore::kCacheMbFromEnv, true, 128 * GiB);
+    CHECK(st.prefault_started(), "auto + 128 GiB mock RAM launches background prefault");
+    st.wait_prefault();
+    CHECK(st.prefault_done(), "background prefault reaches done == true");
+    CHECK(st.prefault_bytes_touched() == st.total_bytes(),
+          "background prefault touches 100% of total_bytes across all 4 mmap layers");
+  }
+
+  // Case B: auto + 16 GiB mock RAM (<= 64 GB host / below total + 32 GiB) -> strictly OFF!
+  {
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::mmap, EngramStore::kCacheMbFromEnv, true, 16 * GiB);
+    CHECK(!st.prefault_started(), "auto + <= 64 GB mock RAM keeps prefault strictly OFF");
+    CHECK(st.prefault_bytes_touched() == 0u, "prefault_bytes_touched == 0 when disabled");
+  }
+
+  // Case C: pread backend + forced XEN_HY41_ENGRAM_PREFAULT=1 + 512 GiB mock RAM -> strictly OFF!
+  {
+    ::setenv("XEN_HY41_ENGRAM_PREFAULT", "1", 1);
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::pread, EngramStore::kCacheMbFromEnv, true, 512 * GiB);
+    CHECK(!st.prefault_started(), "pread mode keeps prefault strictly OFF even with PREFAULT=1");
+  }
+
+  // Case D: explicit XEN_HY41_ENGRAM_PREFAULT=0 + 512 GiB mock RAM -> strictly OFF!
+  {
+    ::setenv("XEN_HY41_ENGRAM_PREFAULT", "0", 1);
+    EngramStore st;
+    st.open(tmp.string(), EngramBackend::mmap, EngramStore::kCacheMbFromEnv, true, 512 * GiB);
+    CHECK(!st.prefault_started(), "XEN_HY41_ENGRAM_PREFAULT=0 disables prefault even on 512 GiB RAM");
+  }
+
+  // Case E: Immediate ~EngramStore() + move-assign interrupt mid-prefault joins cleanly without leak/hang!
+  {
+    ::unsetenv("XEN_HY41_ENGRAM_PREFAULT");
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+      EngramStore st;
+      st.open(tmp.string(), EngramBackend::mmap, EngramStore::kCacheMbFromEnv, true, 128 * GiB);
+      CHECK(st.prefault_started(), "mid-prefault interrupt test started prefault");
+      EngramStore moved(std::move(st));
+      CHECK(moved.is_open(), "move-constructing EngramStore mid-prefault safely stops prefault and preserves store");
+      CHECK(moved.start_prefault(128 * GiB), "moved EngramStore can cleanly restart background prefault");
+      // Destructor runs immediately mid-prefault!
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 1000.0, "mid-prefault move + ~EngramStore() interrupt joins quickly with zero hang");
+  }
+
+  fs::remove_all(tmp);
+  std::printf("[PASS] Engram background mmap prefault (policy + 128G/16G/pread + mid-prefault destroy)\n");
+}
+
 void test_carbon_audit_p1_fixes() {
   // ---- P1-1: Fail-closed cold-expert policy on IQ / Hadamard packs ----
   auto expect_throw = [](auto fn, const char *msg) {
@@ -1056,6 +1229,7 @@ int main() {
   test_engram_fp8_and_store();
   test_engram_nf4_g32();
   test_engram_pread_row_cache();
+  test_engram_background_prefault();
   test_carbon_audit_p1_fixes();
   test_quant_and_ihc_ops();
   test_dense_quant_and_banding();

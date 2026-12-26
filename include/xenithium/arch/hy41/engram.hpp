@@ -12,6 +12,23 @@ namespace xenithium::arch::hy41 {
 
 enum class EngramBackend { mmap, pread };
 
+enum class EngramPrefaultMode { off, on, auto_mode };
+
+// Minimum host MemAvailable headroom ABOVE total_bytes() required for XEN_HY41_ENGRAM_PREFAULT=auto
+// (32 GiB -> enables automatically on 128 GB+ hosts for 61.5 GiB Engram-FP8; strictly OFF on <= 64 GB hosts).
+inline constexpr uint64_t kEngramPrefaultAutoHeadroomBytes = uint64_t{32} << 30;
+
+// Parse XEN_HY41_ENGRAM_PREFAULT ("auto" / "1" / "on" / "true" / "0" / "off" / "false"; unset/unknown -> auto_mode).
+EngramPrefaultMode parse_engram_prefault_env(const char *env);
+
+// Pure policy helper (shared by EngramStore and unit tests):
+// - Strictly OFF when backend != EngramBackend::mmap or total_bytes == 0.
+// - mode == off -> false; mode == on -> true.
+// - mode == auto_mode -> true iff mem_avail_bytes >= total_bytes + headroom_bytes (overflow-safe).
+bool should_prefault_engram(EngramBackend backend, EngramPrefaultMode mode,
+                            uint64_t total_bytes, uint64_t mem_avail_bytes,
+                            uint64_t headroom_bytes = kEngramPrefaultAutoHeadroomBytes);
+
 // Runtime telemetry for the pread 2-way set-associative decoded BF16 row cache
 // (allocated ONLY in EngramBackend::pread mode; 0 bytes / 0 overhead in mmap/mlock mode).
 struct EngramCacheStats {
@@ -132,9 +149,24 @@ class EngramStore {
   EngramStore &operator=(EngramStore &&) noexcept;
 
   static constexpr size_t kCacheMbFromEnv = ~size_t{0};
+  static constexpr uint64_t kMemAvailFromProc = ~uint64_t{0};
 
   void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap,
-            size_t pread_cache_mb = kCacheMbFromEnv);
+            size_t pread_cache_mb = kCacheMbFromEnv, bool auto_start_prefault = true,
+            uint64_t mem_avail_override = kMemAvailFromProc);
+
+  // Start polite background mmap prefaulting (MADV_WILLNEED + strided 4 KiB page touches) if enabled by
+  // XEN_HY41_ENGRAM_PREFAULT and host MemAvailable headroom. Strictly a no-op returning false in pread mode
+  // or when policy declines; 0 ms blocking on caller.
+  bool start_prefault(uint64_t mem_avail_override = kMemAvailFromProc);
+  // Cooperatively interrupt and join the background prefault thread (typically < 5 ms; owning-thread lifecycle).
+  // Safe to call repeatedly.
+  void stop_prefault() noexcept;
+  // Wait for the background prefault thread to finish naturally (primarily for unit tests / benchmarks).
+  void wait_prefault();
+  bool prefault_started() const;
+  bool prefault_done() const;
+  uint64_t prefault_bytes_touched() const;
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
   bool is_mmap() const { return backend_ == EngramBackend::mmap; }
@@ -179,10 +211,13 @@ class EngramStore {
 
  private:
   struct AsyncState;
+  struct PrefaultState;
   std::string dir_;
   EngramBackend backend_ = EngramBackend::mmap;
   std::vector<EngramLayerReader> layers_;
   std::unique_ptr<AsyncState> async_;
+  // Declared LAST so C++ reverse member destruction joins prefault_ strictly BEFORE layers_ munmap()!
+  std::unique_ptr<PrefaultState> prefault_;
 };
 
 }  // namespace xenithium::arch::hy41

@@ -932,7 +932,9 @@ struct Model::Impl {
                    static_cast<double>(engram_probe_bytes) / 1073741824.0,
                    static_cast<unsigned long long>(dyn_min_free_gib));
     }
-    engram.open(ed, effective_engram_backend);
+    // Defer background mmap prefault until AFTER load_card_weights + release_weight_page_cache
+    // so (a) weight loading gets 100% NVMe bandwidth and (b) MemAvailable reflects post-load host RAM.
+    engram.open(ed, effective_engram_backend, EngramStore::kCacheMbFromEnv, /*auto_start_prefault=*/false);
     const size_t min_avail_vram = mb_plan.effective_vram_bytes;
     if (any_integrated && dyn_cache_opt && !mb_plan.dyn_cache_enabled) {
       std::fprintf(stderr,
@@ -1000,6 +1002,9 @@ struct Model::Impl {
     cw.resize(static_cast<size_t>(tp));
     for (int r = 0; r < tp; ++r) cw[static_cast<size_t>(r)].cold_ram_pinned = mb_plan.pin_cold_ram;
     {
+      // Open each safetensors shard at most ONCE across all TP loader threads (isolated fd >= 256, FD_CLOEXEC),
+      // and close all shard fds at scope exit strictly BEFORE release_weight_files_page_cache().
+      Hy41ShardFdCache shard_fds;
       std::vector<std::thread> ths;
       std::exception_ptr err;
       std::mutex err_mu;
@@ -1007,7 +1012,8 @@ struct Model::Impl {
         ths.emplace_back([&, r]() {
           try {
             load_card_weights(cfg, ck, r, tp, hot_e, *qs[static_cast<size_t>(r)], cw[static_cast<size_t>(r)],
-                              has_hot_ranker ? &hot_ranker : nullptr, use_dense_i8, keep_all_host_for_dyn);
+                              has_hot_ranker ? &hot_ranker : nullptr, use_dense_i8, keep_all_host_for_dyn,
+                              &shard_fds);
           } catch (...) {
             std::lock_guard<std::mutex> lk(err_mu);
             if (!err) err = std::current_exception();
@@ -1015,6 +1021,7 @@ struct Model::Impl {
         });
       }
       for (auto &t : ths) t.join();
+      shard_fds.close_all();
       if (err) std::rethrow_exception(err);
     }
     if (opt.release_weight_page_cache) {
@@ -1667,6 +1674,10 @@ struct Model::Impl {
                    n_warm, single_graph_mode(1) ? (has_gpu_draft && !single_graph_mode(4) ? "single1+3st-slab" : "1-stage-SINGLE") : "3-stage-slab", tp,
                    has_gpu_draft ? (bucket_pad ? "1,4,8-pad" : "1..8-exact") : "1", wsecs);
     }
+    // Launch polite background Engram mmap prefaulting AFTER weights, scratch, KV, drafter, and L0 graph
+    // pre-warming finish so boot suffers 0.00s mmap_lock contention and MemAvailable reflects full post-load RAM
+    // (auto-enabled ONLY on 128 GB+ hosts where MemAvailable >= engram_bytes + 32 GiB; strictly OFF in pread).
+    (void)engram.start_prefault();
   }
 
   ~Impl() {

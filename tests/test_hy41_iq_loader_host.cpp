@@ -6,8 +6,14 @@
 #include "xenithium/arch/hy41/hy41_iq_loader.hpp"
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
 
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -284,6 +290,94 @@ int main() {
     sycl::free(iqj_d, q); sycl::free(i4j_d, q); sycl::free(out_d, q); sycl::free(part_d, q); sycl::free(act_d, q); sycl::free(in_d, q);
   } else {
     std::printf("[SKIP] Live GPU mixed-layer check (set XEN_HY41_IQ_LOADER_GPU=1)\n");
+  }
+
+  // 3.5. High-FD isolation, 8-thread x 64-round concurrent Hy41ShardFdCache stress + low-FD churn,
+  //      and simulated external EBADF 1-shot reopen recovery.
+  {
+    const std::string shard0 = ck.shards().at(0).path;
+    struct rlimit rl {};
+    const bool high_nofile = (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 512);
+    const int iso_fd = hy41_open_readonly_isolated_fd(shard0);
+    check(iso_fd >= 0, "hy41_open_readonly_isolated_fd opens shard cleanly");
+    const int fd_flags = ::fcntl(iso_fd, F_GETFD);
+    check(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0, "isolated shard fd has FD_CLOEXEC set");
+    if (high_nofile) {
+      check(iso_fd >= kHy41IsolatedFdMin, "isolated shard fd >= 256 (disjoint from low NEO DRM/PRIME range)");
+    }
+    ::close(iso_fd);
+
+    Hy41ShardFdCache shared_fds;
+    constexpr int kWorkers = 8;
+    constexpr int kRounds = 64;
+    std::atomic<int> err_cnt{0};
+    std::atomic<int> mismatch_cnt{0};
+    std::atomic<bool> stop_churn{false};
+
+    // 2 background threads hammering low-fd open/close (/dev/null) concurrently with 8 loader threads
+    std::vector<std::thread> churners;
+    for (int c = 0; c < 2; ++c) {
+      churners.emplace_back([&]() {
+        while (!stop_churn.load(std::memory_order_relaxed)) {
+          const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+          if (fd >= 0) ::close(fd);
+        }
+      });
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (int w = 0; w < kWorkers; ++w) {
+      workers.emplace_back([&, w]() {
+        try {
+          for (int r = 0; r < kRounds; ++r) {
+            const int idx = (w + r) % 4;
+            const auto lh = load_hy41_layer_experts_host(ck, specs[idx].layer_id, perm, H, I, false, &shared_fds);
+            const auto &ref = loaded[static_cast<size_t>(idx)];
+            if (lh.gu_int4_packed != ref.gu_int4_packed || lh.gu_int4_scale != ref.gu_int4_scale ||
+                lh.gu_iq_soa16 != ref.gu_iq_soa16 || lh.dn_int4_packed != ref.dn_int4_packed ||
+                lh.dn_int4_scale != ref.dn_int4_scale || lh.dn_iq_soa16 != ref.dn_iq_soa16) {
+              mismatch_cnt.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        } catch (...) {
+          err_cnt.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (auto &t : workers) t.join();
+    stop_churn.store(true, std::memory_order_relaxed);
+    for (auto &t : churners) t.join();
+
+    check(err_cnt.load() == 0, "8-thread x 64-round concurrent shard pread stress: 0 EBADF/exceptions");
+    check(mismatch_cnt.load() == 0, "8-thread x 64-round concurrent shard pread stress: 100% byte-exact");
+    check(shared_fds.size() == 4u, "Hy41ShardFdCache opened each of the 4 shards exactly once");
+    shared_fds.close_all();
+    check(shared_fds.size() == 0u, "Hy41ShardFdCache::close_all releases all cached descriptors");
+
+    // Simulate an external rogue ::close(fd) causing EBADF and verify clean 1-shot reopen recovery!
+    Hy41ShardFdCache ebadf_cache;
+    const int bad_fd = ebadf_cache.get_fd(shard0);
+    check(bad_fd >= 0, "ebadf_cache opened shard0");
+    ::close(bad_fd);  // Artificially inject external close -> EBADF on next pread!
+    bool recovered = false;
+    bool exact_after_recover = false;
+    try {
+      const auto lh = load_hy41_layer_experts_host(ck, specs[0].layer_id, perm, H, I, false, &ebadf_cache);
+      recovered = true;
+      exact_after_recover = (lh.gu_int4_packed == loaded[0].gu_int4_packed &&
+                             lh.gu_int4_scale == loaded[0].gu_int4_scale &&
+                             lh.dn_int4_packed == loaded[0].dn_int4_packed &&
+                             lh.dn_int4_scale == loaded[0].dn_int4_scale);
+    } catch (...) {
+      recovered = false;
+    }
+    const int new_fd = ebadf_cache.get_fd(shard0);
+    check(recovered, "hy41_pread_exact_with_retry recovers cleanly from simulated external EBADF");
+    check(exact_after_recover, "data read after EBADF reopen recovery is 100% byte-exact");
+    check(new_fd >= 0 && (::fcntl(new_fd, F_GETFD) & FD_CLOEXEC) != 0,
+          "reopened fd after EBADF recovery is valid and has FD_CLOEXEC");
+    std::printf("[PASS] Hy41ShardFdCache 8T x 64R concurrent stress + FD>=256 isolation + EBADF recovery verified\n");
   }
 
   std::error_code ec;

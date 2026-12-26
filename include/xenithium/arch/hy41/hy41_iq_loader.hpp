@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -46,12 +48,50 @@ struct Hy41LayerExpertsHost {
   std::vector<uint8_t> dn_iq_raw;
 };
 
+// Minimum isolated FD number for Hy4.1 safetensors shard reads so loader descriptors stay disjoint
+// from low fd slots (0..127) where multi-device Level-Zero/NEO DRM/PRIME handles are allocated/closed.
+inline constexpr int kHy41IsolatedFdMin = 256;
+
+// Open `path` read-only with O_CLOEXEC and relocate to >= `min_fd` via F_DUPFD_CLOEXEC whenever
+// RLIMIT_NOFILE permits (falls back cleanly to the original fd on low-nofile environments).
+int hy41_open_readonly_isolated_fd(const std::string &path, int min_fd = kHy41IsolatedFdMin);
+
+// Thread-safe open-once shard FD cache shared across concurrent TP=1..4 loader threads.
+// Each safetensors shard is opened at most once (isolated >= 256, FD_CLOEXEC) and read concurrently
+// via lock-free POSIX pread(). Destroy only after all concurrent reader threads have joined.
+class Hy41ShardFdCache {
+ public:
+  explicit Hy41ShardFdCache(int min_fd = kHy41IsolatedFdMin) : min_fd_(min_fd) {}
+  ~Hy41ShardFdCache();
+  Hy41ShardFdCache(const Hy41ShardFdCache &) = delete;
+  Hy41ShardFdCache &operator=(const Hy41ShardFdCache &) = delete;
+
+  int get_fd(const std::string &path);
+  // Recover from an unexpected external EBADF on `bad_fd` WITHOUT calling ::close(bad_fd)
+  // (avoids double-closing a descriptor already closed and potentially reused by another thread).
+  int reopen_on_ebadf(const std::string &path, int bad_fd);
+  size_t size() const;
+  void close_all();
+
+ private:
+  int min_fd_ = kHy41IsolatedFdMin;
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, int> fds_;
+};
+
+// Exact POSIX pread helper with EINTR loop and 1-shot EBADF reopen recovery.
+// Uses `fd_cache` when non-null; otherwise opens a scoped isolated descriptor.
+void hy41_pread_exact_with_retry(const std::string &shard_path, void *dst, size_t nbytes,
+                                 uint64_t offset, const std::string &ctx,
+                                 Hy41ShardFdCache *fd_cache = nullptr);
+
 // Read local experts for layer `lid` directly from `ck` via POSIX pread (supporting arbitrary hot-ranker
 // `slot_to_global` ordering!) and repack any IQ matrices into SOA-16 in-memory (+0 B VRAM).
 Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, int lid,
                                                   const std::vector<int32_t> &slot_to_global,
                                                   int moe_hidden = 1536, int moe_inter = 1536,
-                                                  bool keep_raw_iq = false);
+                                                  bool keep_raw_iq = false,
+                                                  Hy41ShardFdCache *fd_cache = nullptr);
 
 // Device-resident expert buffers for ONE layer on ONE card (plugs directly into LayerWeights / Model).
 struct Hy41LayerExpertsDev {
