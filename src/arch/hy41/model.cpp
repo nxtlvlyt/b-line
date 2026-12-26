@@ -619,6 +619,8 @@ struct Model::Impl {
   uint32_t p2p_slot_words = 0;
   int p2p_max_rows = kMaxP2pRows;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint32_t *dfly_p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
+  uint32_t dfly_p2p_slot_words = 0;
   bool bulk_bcs_on_ = false;
   bool bulk_bcs_i8_on_ = false;
   bool pf_pcie_stream_opt = false;
@@ -869,9 +871,10 @@ struct Model::Impl {
     const auto ck = model::Checkpoint::open(opt.model_dir);
 
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
+    const bool plan_dfly_tp = dfly_gpu && (tp == 2 || tp == 4) && fab->all_direct_peer() && env_flag_on("XEN_HY41_DFLY_TP", true);
     std::vector<uint16_t> lm_head_ref_rows;
     bool can_share_dfly_lm = false;
-    if (dfly_gpu && tp == 1 && use_dense_i8 && (cfg.vocab % 16) == 0 && (cfg.hidden % 128) == 0 &&
+    if (dfly_gpu && (tp == 1 || plan_dfly_tp) && use_dense_i8 && (cfg.vocab % 16) == 0 && (cfg.hidden % 128) == 0 &&
         parse_hy41_dense_quant_mode() != Hy41DenseQuantMode::nvfp4_eng_lm) {
       lm_head_ref_rows = read_lm_head_ref_rows_bf16(ck, cfg.vocab, cfg.hidden, 64);
       if (!lm_head_ref_rows.empty()) {
@@ -880,9 +883,12 @@ struct Model::Impl {
             cfg.vocab, cfg.hidden);
       }
     }
-    const double dfly_gib =
+    const double dfly_gib_1x =
         !dfly_gpu ? 0.0
                   : (opt.drafter_int4 ? (can_share_dfly_lm ? 0.56 : 0.76) : (can_share_dfly_lm ? 0.96 : 1.35));
+    const double dfly_gib =
+        !dfly_gpu ? 0.0
+                  : (plan_dfly_tp ? (dfly_gib_1x / static_cast<double>(tp) + 0.06) : dfly_gib_1x);
     const char *v2_env_plan = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
     const bool is_l0_v1_plan = (v2_env_plan != nullptr && std::string_view(v2_env_plan) == "0");
     const bool plan_tp1_graphs = (tp == 1) && opt.graphs && !is_l0_v1_plan && env_flag_on("XEN_HY41_GRAPHS", true);
@@ -1205,7 +1211,10 @@ struct Model::Impl {
       sspec.has_hadamard = (cfg.hadamard_block > 0);
       sspec.has_cpu_moe = (r == 0 && cpu_moe != nullptr);
       sspec.has_indexer = rank_has_idx;
-      sspec.has_dfly = (r == 0 && !dfly_path.empty());
+      const bool alloc_dfly_rank =
+          !dfly_path.empty() &&
+          (r == 0 || (dfly_gpu && use_p2p_ar && (tp == 2 || tp == 4) && env_flag_on("XEN_HY41_DFLY_TP", true)));
+      sspec.has_dfly = alloc_dfly_rank;
       bool rank_needs_legacy = need_legacy_onednn;
       if (!rank_needs_legacy) {
         for (const auto &lw : cw[static_cast<size_t>(r)].layers) {
@@ -1397,16 +1406,22 @@ struct Model::Impl {
           s.cpu_lat_out_dev = s.slice_arena<float>(plan.cpu_lat_out_dev);
         }
         if (!dfly_path.empty()) {
-          s.slot_h_norm_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(cfg.hidden));
-          for (int dl = 0; dl < 5; ++dl) {
-            s.dfly_lat_dev[dl] = s.alloc_dev<float>(static_cast<size_t>(mr) * 576u);
-          }
-          if (dfly_gpu && env_flag_on("XEN_HY41_DFLY_FULL_GRAPH", false) && !cw[0].embed_host_bf16.empty() &&
+          const bool want_dfly_fg_default =
+              !any_integrated && CardWeights::want_pinned_cold_ram() &&
+              host_avail_ram >= (16ULL << 30) && (tp > 1 || opt.drafter_cut <= 0.10);
+          if (dfly_gpu && env_flag_on("XEN_HY41_DFLY_FULL_GRAPH", want_dfly_fg_default) &&
+              !cw[0].embed_host_bf16.empty() &&
               qs[0]->get_device().has(sycl::aspect::usm_host_allocations)) {
             s.embed_usm_host = s.alloc_host<uint16_t>(cw[0].embed_host_bf16.size());
             std::memcpy(s.embed_usm_host, cw[0].embed_host_bf16.data(), cw[0].embed_host_bf16.size() * sizeof(uint16_t));
             qs[0]->wait();
           }
+        }
+      }
+      if (alloc_dfly_rank) {
+        s.slot_h_norm_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(cfg.hidden));
+        for (int dl = 0; dl < 5; ++dl) {
+          s.dfly_lat_dev[dl] = s.alloc_dev<float>(static_cast<size_t>(mr) * 576u);
         }
       }
 
@@ -1520,7 +1535,7 @@ struct Model::Impl {
     if (!dfly_path.empty()) {
       Dfly21SharedLmHead shared_lm{};
       const Dfly21SharedLmHead *shared_lm_ptr = nullptr;
-      if (dfly_gpu && tp == 1 && !cw[0].lm_head_sharded && cw[0].lm_head_vpc == cfg.vocab &&
+      if (dfly_gpu && !cw[0].lm_head_sharded && cw[0].lm_head_vpc == cfg.vocab &&
           cw[0].lm_head_w.fmt == DenseFmt::q8_g32 && cw[0].lm_head_w.vnni &&
           cw[0].lm_head_w.i8_w != nullptr && cw[0].lm_head_w.i8_sc != nullptr && !lm_head_ref_rows.empty()) {
         shared_lm.d_vnni_w = cw[0].lm_head_w.i8_w;
@@ -1531,8 +1546,42 @@ struct Model::Impl {
         shared_lm.h_ref_n_rows = static_cast<int>(lm_head_ref_rows.size() / static_cast<size_t>(cfg.hidden));
         shared_lm_ptr = &shared_lm;
       }
+      Dfly21TpConfig dfly_tp_cfg{};
+      const Dfly21TpConfig *dfly_tp_ptr = nullptr;
+      if (dfly_gpu && use_p2p_ar && (tp == 2 || tp == 4) && env_flag_on("XEN_HY41_DFLY_TP", true)) {
+        dfly_p2p_slot_words = static_cast<uint32_t>((8 * cfg.hidden) / 2);
+        dfly_p2p_slot_words = (dfly_p2p_slot_words + 31u) & ~31u;
+        const size_t dmb_words = static_cast<size_t>(Hy41Dfly21Drafter::kP2pMailboxSlots) *
+                                 static_cast<size_t>(tp) * static_cast<size_t>(dfly_p2p_slot_words);
+        const size_t dmb_bytes = dmb_words * sizeof(uint32_t);
+        std::vector<uint32_t> init_empty(dmb_words, Hy41Dfly21Drafter::kP2pEmptyWord);
+        dfly_tp_cfg.tp = tp;
+        dfly_tp_cfg.direct_peer = true;
+        dfly_tp_cfg.mb_slot_words = dfly_p2p_slot_words;
+        if (!lm_head_ref_rows.empty()) {
+          dfly_tp_cfg.h_lm_ref_rows_bf16 = lm_head_ref_rows.data();
+          dfly_tp_cfg.h_lm_ref_n_rows = static_cast<int>(lm_head_ref_rows.size() / static_cast<size_t>(cfg.hidden));
+        }
+        for (int r = 0; r < tp; ++r) {
+          dfly_p2p_mb[r] = static_cast<uint32_t *>(fab->alloc_mailbox(static_cast<size_t>(r), dmb_bytes));
+          qs[static_cast<size_t>(r)]->memcpy(dfly_p2p_mb[r], init_empty.data(), dmb_bytes).wait();
+          auto &tr = dfly_tp_cfg.ranks[r];
+          tr.q = qs[static_cast<size_t>(r)];
+          tr.p2p_mb = dfly_p2p_mb[r];
+          tr.p2p_err_dev = cs[static_cast<size_t>(r)].p2p_err_dev;
+          const auto &lm = cw[static_cast<size_t>(r)].lm_head_w;
+          if (cw[static_cast<size_t>(r)].lm_head_sharded && lm.fmt == DenseFmt::q8_g32 && lm.vnni &&
+              lm.i8_w != nullptr && lm.i8_sc != nullptr) {
+            tr.d_lm_vnni_w = lm.i8_w;
+            tr.d_lm_vnni_sc_u16 = reinterpret_cast<const uint16_t *>(lm.i8_sc);
+            tr.lm_v0 = cw[static_cast<size_t>(r)].lm_head_v0;
+            tr.lm_vpc = cw[static_cast<size_t>(r)].lm_head_vpc;
+          }
+        }
+        dfly_tp_ptr = &dfly_tp_cfg;
+      }
       dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16,
-                                                   opt.drafter_int4, shared_lm_ptr);
+                                                   opt.drafter_int4, shared_lm_ptr, dfly_tp_ptr);
       if (!dfly21->stats().cpu_mode) {
         const int rcap = (opt.slots > 8) ? 1024 : Hy41Dfly21Drafter::kDefaultRingCap;
         dfly21->init_gpu_kv_ring(opt.slots, rcap);
@@ -1549,9 +1598,11 @@ struct Model::Impl {
       }
       const auto &dst = dfly21->stats();
       std::fprintf(stderr,
-                   "hy41: DFly2.1 drafter loaded (%s, mode=%s%s, v4_tail=%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   "hy41: DFly2.1 drafter loaded (%s, mode=%s%s%s, tp=%d, v4_tail=%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB/card, host=%.2f GiB, %.2fs)\n",
                    dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU XMX-Q8+INT4+Ring",
                    dst.shared_lm_head ? "+SharedLM" : "",
+                   cs[0].embed_usm_host ? "+FullGraph" : "",
+                   dst.tp_shards,
                    dst.has_v4_tail ? "ON" : "off",
                    dfly21->gpu_kv_ring_cap(),
                    opt.drafter_depth, opt.drafter_cut, opt.drafter_adaptive_cut,
@@ -1685,6 +1736,8 @@ struct Model::Impl {
   ~Impl() {
     full_graphs.clear();
     hybrid_graphs.clear();
+    if (fab) fab->drain();
+    dfly21.reset();
     spill_.close();
     if (fab) {
       fab->drain();
@@ -1710,6 +1763,10 @@ struct Model::Impl {
         if (p2p_mb[r]) {
           fab->release(p2p_mb[r]);
           p2p_mb[r] = nullptr;
+        }
+        if (dfly_p2p_mb[r]) {
+          fab->release(dfly_p2p_mb[r]);
+          dfly_p2p_mb[r] = nullptr;
         }
       }
     }
@@ -3704,7 +3761,7 @@ struct Model::Impl {
           const bf16 *h_norm_tile = s.h_norm + static_cast<size_t>(r0) * static_cast<size_t>(H);
           const int32_t *slots_tile = s.d_slots + r0;
           const int32_t *pos_tile = s.d_pos + r0;
-          float *dfly_tap = (rank == 0 && dslot >= 0) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
+          float *dfly_tap = (dslot >= 0 && s.dfly_lat_dev[dslot] != nullptr) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
           bf16 *idx_ktok_ptr = s.idx_k_tok;
 
           lin(q, s, tr, n_qkvg, H, h_norm_tile, lw.qkvg_proj, nullptr, s.qkvg_out);
@@ -3914,7 +3971,7 @@ struct Model::Impl {
         const int32_t *pos_tile = s.d_pos + r0;
         const int32_t *rope_pos_tile = is_tree ? rope_pos_ptr : pos_tile;
         bf16 *attn_out_tile = s.attn_out + static_cast<size_t>(r0) * static_cast<size_t>(H);
-        float *dfly_tap = (rank == 0 && dslot >= 0) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
+        float *dfly_tap = (dslot >= 0 && s.dfly_lat_dev[dslot] != nullptr) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
 
         // Fused [linear_gate ; q_a_proj ; kv_a_proj (; idx_wk on DSA)] -> 1 launch instead of 4!
         // tr<=8 uses persistent 8-row qkvg_m1 (~284 KiB) so gate_ptr stays valid without colliding with arena q_abs/o_gated,
@@ -5383,11 +5440,16 @@ struct Model::Impl {
     std::array<std::vector<float>, 5> dfly_lat_tmp;
     if (dfly21) {
       if (!dfly21->stats().cpu_mode) {
-        if (!is_tree) dfly21->append_gpu_kv_ring(rows, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
-        if (!compute_logits_all) {
-          const int sl = slots_h[rows - 1];
-          q0.memcpy(s0.slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
-                    s0.h_norm, static_cast<size_t>(H) * sizeof(bf16));
+        const int n_dr = dfly21->is_tp_sharded() ? tp : 1;
+        for (int dr = 0; dr < n_dr; ++dr) {
+          auto &sr = cs[static_cast<size_t>(dr)];
+          if (!is_tree) dfly21->append_gpu_kv_ring_rank(dr, rows, sr.d_slots, sr.d_pos, sr.dfly_lat_dev);
+          if (!compute_logits_all) {
+            const int sl = slots_h[rows - 1];
+            qs[static_cast<size_t>(dr)]->memcpy(
+                sr.slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
+                sr.h_norm, static_cast<size_t>(H) * sizeof(bf16));
+          }
         }
       } else {
         last_h_norm_f32.resize(static_cast<size_t>(log_rows) * static_cast<size_t>(H));
@@ -5523,10 +5585,14 @@ struct Model::Impl {
     std::string err;
     bool ok = false;
     if (!dfly21->stats().cpu_mode) {
-      const uint16_t *d_h_tgt = reinterpret_cast<const uint16_t *>(
-          cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H));
-      ok = dfly21->draft_block_resident_gpu(
-          slot, anchor_tok, ctx_len, ctx_len, d_h_tgt,
+      const uint16_t *d_h_tgt_ranks[4] = {nullptr, nullptr, nullptr, nullptr};
+      const int n_dr = dfly21->is_tp_sharded() ? tp : 1;
+      for (int dr = 0; dr < n_dr; ++dr) {
+        d_h_tgt_ranks[dr] = reinterpret_cast<const uint16_t *>(
+            cs[static_cast<size_t>(dr)].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H));
+      }
+      ok = dfly21->draft_block_resident_gpu_tp(
+          slot, anchor_tok, ctx_len, ctx_len, d_h_tgt_ranks,
           cw[0].embed_host_bf16.data(), std::min<int>(cfg.vocab, static_cast<int>(cw[0].embed_host_bf16.size() / static_cast<size_t>(H))), dfly_steps, static_cast<float>(opt.drafter_cut),
           use_graphs, dout, dms, err, cs[0].embed_usm_host);
     } else {
@@ -5873,21 +5939,28 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
         }
       }
       if (m_->dfly21 && !m_->dfly21->stats().cpu_mode) {
-        auto &q0 = *m_->qs[0];
-        auto &s0 = m_->cs[0];
-        q0.memcpy(s0.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
-        q0.memcpy(s0.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
-        m_->dfly21->append_gpu_kv_ring(n, s0.d_slots, s0.d_pos, s0.dfly_lat_dev,
-                                       any_shift ? s0.d_tree_path : nullptr, seg.rows);
+        const int n_dr = m_->dfly21->is_tp_sharded() ? m_->tp : 1;
+        for (int dr = 0; dr < n_dr; ++dr) {
+          auto &qr = *m_->qs[static_cast<size_t>(dr)];
+          auto &sr = m_->cs[static_cast<size_t>(dr)];
+          qr.memcpy(sr.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          qr.memcpy(sr.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          m_->dfly21->append_gpu_kv_ring_rank(dr, n, sr.d_slots, sr.d_pos, sr.dfly_lat_dev,
+                                              any_shift ? sr.d_tree_path : nullptr, seg.rows);
+        }
       }
     }
 
     if (m_->dfly21) {
       const size_t h_off = static_cast<size_t>(seg.row_offset + last_row_rel) * static_cast<size_t>(H);
       if (!m_->dfly21->stats().cpu_mode) {
-        // Device-to-device copy of last accepted row h_norm on Card 0 (ring handles rollback automatically!)
-        m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
-                          m_->cs[0].h_norm + h_off, static_cast<size_t>(H) * sizeof(bf16));
+        // Device-to-device copy of last accepted row h_norm on all active DFly2.1 ranks!
+        const int n_dr = m_->dfly21->is_tp_sharded() ? m_->tp : 1;
+        for (int dr = 0; dr < n_dr; ++dr) {
+          m_->qs[static_cast<size_t>(dr)]->memcpy(
+              m_->cs[static_cast<size_t>(dr)].slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
+              m_->cs[static_cast<size_t>(dr)].h_norm + h_off, static_cast<size_t>(H) * sizeof(bf16));
+        }
       } else {
         for (int dl = 0; dl < 5; ++dl) {
           m_->slot_dfly_kv[static_cast<size_t>(sl)][dl].resize(static_cast<size_t>(new_pos) * 576u);

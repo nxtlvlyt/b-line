@@ -78,6 +78,7 @@ struct Dfly21Stats {
   size_t v4_tail_gpu_bytes = 0;
   bool shared_lm_head = false;
   bool squeeze_int4 = false;
+  int tp_shards = 1;
 };
 
 // Optional non-owning view of target Card-0 Q8_G32 VNNI lm_head (TP=1 only) for Tier-B zero-duplicate aliasing.
@@ -89,6 +90,27 @@ struct Dfly21SharedLmHead {
   int hidden = 0;
   const uint16_t *h_ref_rows_bf16 = nullptr;
   int h_ref_n_rows = 0;
+};
+
+// Optional multi-card TP=2/4 direct-peer sharding config for DFly2.1:
+// Shards 5L Attn (32H/tp) + 5L MLP (9216/tp) + Target SharedLM Q8 (V/tp, 0 extra VRAM) + L2-resident LC (13.8/6.9 MB < 18 MiB L2).
+struct Dfly21TpRank {
+  sycl::queue *q = nullptr;
+  const int8_t *d_lm_vnni_w = nullptr;
+  const uint16_t *d_lm_vnni_sc_u16 = nullptr;
+  int lm_v0 = 0;
+  int lm_vpc = 0;
+  uint32_t *p2p_mb = nullptr;
+  uint32_t *p2p_err_dev = nullptr;
+};
+
+struct Dfly21TpConfig {
+  int tp = 1;
+  bool direct_peer = false;
+  uint32_t mb_slot_words = 0;
+  Dfly21TpRank ranks[4];
+  const uint16_t *h_lm_ref_rows_bf16 = nullptr;
+  int h_lm_ref_n_rows = 0;
 };
 
 // Host-side view of target layers [25, 29, 33, 37, 41] compressed MLA KV caches & sparse index lists.
@@ -131,7 +153,8 @@ class Hy41Dfly21Drafter {
   // gpu_q may be nullptr when cpu_mode == true (0.000 GiB GPU VRAM).
   // pack_dir may be a directory containing dfly21.safetensors + dfly_config.json or direct path to dfly21.safetensors.
   Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack_dir, bool cpu_mode = false, int threads = 16,
-                    bool int4_weights = false, const Dfly21SharedLmHead *shared_lm_head = nullptr);
+                    bool int4_weights = false, const Dfly21SharedLmHead *shared_lm_head = nullptr,
+                    const Dfly21TpConfig *tp_cfg = nullptr);
 
   // Fail-closed check: returns true ONLY when pack_dir's dfly_config.json has
   // dfly_lm_head_provenance.source=="base" AND dfly21.safetensors lm_head matches
@@ -147,6 +170,10 @@ class Hy41Dfly21Drafter {
   const Dfly21Config &config() const;
   const Dfly21Stats &stats() const;
   bool has_v4_causal_tail() const;
+  bool is_tp_sharded() const;
+  int tp_shards() const;
+  static constexpr uint32_t kP2pEmptyWord = 0x7FC17FC1u;
+  static constexpr uint32_t kP2pMailboxSlots = 4u;  // 3 alternating + 1 dedicated final slot (100% single-graph race-free!)
 
   static constexpr int kDefaultRingCap = 2048;
   static constexpr int kRingSink = 16;
@@ -157,6 +184,8 @@ class Hy41Dfly21Drafter {
   int gpu_kv_ring_cap() const;
   void append_gpu_kv_ring(int rows, const int32_t *d_slots, const int32_t *d_pos, float *const dfly_lat_dev[5],
                           const int32_t *d_tree_path = nullptr, int src_rows = 0);
+  void append_gpu_kv_ring_rank(int rank, int rows, const int32_t *d_slots, const int32_t *d_pos,
+                               float *const dfly_lat_dev[5], const int32_t *d_tree_path = nullptr, int src_rows = 0);
   void save_kv_ring_slot(int slot, std::vector<uint16_t> &out_bf16) const;
   void restore_kv_ring_slot(int slot, const std::vector<uint16_t> &in_bf16);
   void fork_kv_ring_slot(int dst, int src);
@@ -171,6 +200,12 @@ class Hy41Dfly21Drafter {
                                 int max_steps, float conf_cut, bool use_graph,
                                 Dfly21DraftOutput &out, double &draft_ms, std::string &err,
                                 const uint16_t *d_embed_bf16 = nullptr);
+  bool draft_block_resident_gpu_tp(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
+                                   const uint16_t *const d_h_tgt_bf16_ranks[4],
+                                   const uint16_t *embed_host_bf16, int vocab_size,
+                                   int max_steps, float conf_cut, bool use_graph,
+                                   Dfly21DraftOutput &out, double &draft_ms, std::string &err,
+                                   const uint16_t *d_embed_bf16 = nullptr);
 
   // Run one full 8-slot DFly2.1 speculative draft block (5 absorbed MLA+SwiGLU layers + FP8 lm_head +
   // 7-step autoregressive INT4-g128 logit_correction + confidence_head).

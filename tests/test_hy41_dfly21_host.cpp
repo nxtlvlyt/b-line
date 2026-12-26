@@ -309,9 +309,61 @@ static int test_shared_lm_head_guard() {
   return 0;
 }
 
+int test_tp_sharding_contracts() {
+  // Verify 4-slot single-graph P2P parity mapping:
+  //   slot(e) = (e == E - 1) ? 3 : (e % 3)
+  // Guarantees:
+  //   1. Adjacent exchanges never share a mailbox slot: slot(e) != slot(e+1)
+  //   2. Wrap-around across consecutive graph replays never collides: slot(E-1) != slot(0)
+  //   3. All slots stay strictly in [0, kP2pMailboxSlots)
+  CHECK(Hy41Dfly21Drafter::kP2pMailboxSlots == 4);
+  for (int n_steps = 1; n_steps <= 7; ++n_steps) {
+    const int E = 5 * 2 + n_steps * 2;  // 5L (attn_ar + mlp_ar) + n_steps (z128_ar + top4_merge)
+    int prev = -1;
+    for (int e = 0; e < E; ++e) {
+      const int sl = (e == E - 1) ? 3 : (e % 3);
+      CHECK(sl >= 0 && sl < static_cast<int>(Hy41Dfly21Drafter::kP2pMailboxSlots));
+      if (prev >= 0) CHECK(sl != prev);
+      prev = sl;
+    }
+    const int first_sl = (0 == E - 1) ? 3 : 0;
+    const int last_sl = 3;
+    CHECK(first_sl != last_sl);
+  }
+
+  // Verify TP=2/4 shard divisibility & mailbox sizing for canonical Hy4.1 DFly2.1 geometry
+  Dfly21Config cfg{};
+  for (int tp : {2, 4}) {
+    CHECK(cfg.num_heads % tp == 0);
+    CHECK((cfg.num_heads / tp) % 8 == 0);  // grouped-8 XMX ring attention requirement
+    CHECK(cfg.intermediate_size % tp == 0);
+    CHECK((cfg.intermediate_size / tp) % 128 == 0);
+    CHECK(cfg.lc_intermediate_size % tp == 0);
+    CHECK((cfg.lc_intermediate_size / tp) % 128 == 0);
+    CHECK(cfg.vocab_size % tp == 0);
+    const uint32_t raw_words = static_cast<uint32_t>((8 * cfg.hidden_size) / 2);
+    const uint32_t slot_words = (raw_words + 31u) & ~31u;
+    CHECK(slot_words >= 12288u);
+    CHECK((slot_words & 31u) == 0u);  // 128B aligned per rank slot
+    const size_t mb_bytes = static_cast<size_t>(Hy41Dfly21Drafter::kP2pMailboxSlots) *
+                            static_cast<size_t>(tp) * static_cast<size_t>(slot_words) * sizeof(uint32_t);
+    CHECK(mb_bytes <= (1ULL << 20));  // <= 1 MiB mailbox per card!
+  }
+
+  // Verify Dfly21TpConfig default fail-safe state
+  Dfly21TpConfig tp_cfg{};
+  CHECK(tp_cfg.tp == 1);
+  CHECK(!tp_cfg.direct_peer);
+  Dfly21Stats st{};
+  CHECK(st.tp_shards == 1);
+  std::printf("[PASS] DFly2.1 TP=2/4 4-slot parity & shard alignment contracts verified\n");
+  return 0;
+}
+
 int main() {
   if (test_primitives() != 0) return 1;
   if (test_shared_lm_head_guard() != 0) return 1;
+  if (test_tp_sharding_contracts() != 0) return 1;
 
   const char *pack = std::getenv("XEN_HY41_DFLY_PACK");
   const char *gold = std::getenv("XEN_HY41_DFLY_GOLDEN");
