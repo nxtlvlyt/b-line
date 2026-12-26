@@ -200,8 +200,11 @@ void test_hot_ranker() {
       check(skew_after < 1.01, "greedy EP balance crushes skew below 1.01x");
     }
     check(hy41_tp_launch_jobs(64, 8, 1) == 64, "TP=1 launch_jobs preserves max_jobs");
-    check(hy41_tp_launch_jobs(64, 8, 2) == 44, "TP=2 launch_jobs caps rows<=8 to 44");
-    check(hy41_tp_launch_jobs(64, 8, 3) == 36, "TP=3 launch_jobs caps rows<=8 to 36");
+    check(hy41_tp_launch_jobs(64, 1, 2) == 24, "TP=2 launch_jobs caps rows<=1 to 24");
+    check(hy41_tp_launch_jobs(64, 4, 2) == 56, "TP=2 launch_jobs caps rows<=4 to 56");
+    check(hy41_tp_launch_jobs(96, 8, 2) == 88, "TP=2 launch_jobs caps rows=5..8 to 88");
+    check(hy41_tp_launch_jobs(64, 4, 3) == 36, "TP=3 launch_jobs caps rows<=4 to 36");
+    check(hy41_tp_launch_jobs(64, 8, 3) == 48, "TP=3 launch_jobs caps rows=5..8 to 48");
     check(hy41_tp_launch_jobs(64, 8, 4) == 32, "TP=4 launch_jobs caps rows<=8 to 32");
     check(hy41_tp_launch_jobs(16, 8, 4) == 16, "launch_jobs never exceeds max_jobs");
   }

@@ -188,6 +188,16 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
                        const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
                        bf16 *q_abs_576, const int32_t *positions = nullptr, float rope_theta = 0.0f);
 
+// Shared decode Split-K schedule so k_mla_attend_latent_sinks and fused merge+projV always match!
+inline int hy41_dec_mla_n_splits(int rows, int n_heads, bool tp2_opt) {
+  if (rows == 1) return (tp2_opt && n_heads == 32) ? 32 : 16;
+  if (rows <= 4) return 8;
+  return (tp2_opt && n_heads == 32) ? 8 : 4;
+}
+inline int hy41_dec_mla_split_stride(int n_splits) {
+  return (n_splits > 16) ? 32 : 16;
+}
+
 void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_rank, int qk_rope,
                                const bf16 *q_abs_576, const float *sinks_local,
                                const int32_t *slot_ids, const int32_t *positions,

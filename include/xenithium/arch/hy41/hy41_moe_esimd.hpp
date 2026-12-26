@@ -84,8 +84,15 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
 // Tight TP-aware persistent job-slot grid cap (preserves full max_jobs capacity via persistent loop).
 inline int hy41_tp_launch_jobs(int max_jobs, int rows, int tp) {
   if (max_jobs <= 0 || tp <= 1) return max_jobs;
-  const int cap = (rows <= 8) ? (tp >= 4 ? 32 : (tp == 3 ? 36 : 44))
-                              : (tp >= 4 ? 56 : (tp == 3 ? 64 : 80));
+  int cap = max_jobs;
+  if (tp >= 4) {
+    cap = (rows <= 8) ? 32 : 56;
+  } else if (tp == 3) {
+    cap = (rows <= 4) ? 36 : ((rows <= 8) ? 48 : 64);
+  } else {
+    // TP=2 (256 experts/card, top-16 -> up to ~75 unique experts at rows=8): cap=88 eliminates ALL 2nd-iter stragglers!
+    cap = (rows <= 1) ? 24 : ((rows <= 4) ? 56 : ((rows <= 8) ? 88 : 112));
+  }
   return (max_jobs < cap) ? max_jobs : cap;
 }
 

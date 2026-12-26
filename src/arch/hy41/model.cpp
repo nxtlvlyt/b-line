@@ -4017,7 +4017,9 @@ struct Model::Impl {
             use_fuse_mla_merge && (tr <= 8) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
             (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
             (s.mla_split_acc != nullptr) && (s.mla_split_ml != nullptr);
-        const int mla_n_splits = (tr == 1) ? 16 : ((tr <= 4) ? 8 : 4);
+        static const bool use_dec_mla_tp2_ns = env_flag_on("XEN_HY41_DEC_MLA_TP2_NS", true);
+        const int mla_n_splits = hy41_dec_mla_n_splits(tr, nh, use_dec_mla_tp2_ns);
+        const int mla_split_stride = hy41_dec_mla_split_stride(mla_n_splits);
         k_mla_attend_latent_sinks(
             q, tr, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
             slots_tile, pos_tile, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
@@ -4036,7 +4038,7 @@ struct Model::Impl {
         if (lw.kv_b_uv_i8) {
           if (fuse_merge_projv) {
             k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
-                                        s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, 16, gate_stride);
+                                        s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, mla_split_stride, gate_stride);
           } else {
             k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
                                         nullptr, nullptr, nullptr, 0, 16, gate_stride);
