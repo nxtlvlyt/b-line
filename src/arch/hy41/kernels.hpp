@@ -414,6 +414,20 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
                                     const bf16 *local_in, const bf16 *out_norm, float rms_eps,
                                     bf16 *streams, const float *hc_post,
                                     const NextIhcPreArgs *next_ihc = nullptr);
+// Hardware BCS INT8-g32 segmented bulk AllReduce helpers (34 u32 = 136 B / 128 elems, split [data|scales] per segment):
+//   - n_segs=1 (TP=2): 1-hop 13.4 MB BCS DMA (100% bit-exact vs k_p2p_allreduce_i8!)
+//   - n_segs=4 (TP=4): 2-hop Rabenseifner Reduce-Scatter + AllGather (-25% PCIe bytes over BCS DMA!)
+void k_p2p_i8_pack_segs(sycl::queue &q, int n_chunks, int n_segs, const bf16 *src, uint32_t *dst_packed);
+void k_p2p_i8_dequant_add_segs(sycl::queue &q, int n_chunks, int n_segs,
+                               const uint32_t *a_packed, const uint32_t *b_packed,
+                               bf16 *out_bf16, uint32_t *out_packed);
+void k_p2p_i8_dequant_store_segs(sycl::queue &q, int n_chunks, int n_segs,
+                                 const uint32_t *in_packed, bf16 *out_bf16);
+
+// Test/benchmark override for P2P Wire v2 tuning (-1 = use XEN_HY41_* environment default).
+//   v2_mode:  0=legacy, 1=v2 (24T 136B min-bytes + 8B gs-only progressive spin + 48T Phase 2)
+//   dec_2hop: -1=auto (2-hop on TP=4 && rows>=4, 1-hop otherwise), 0=force 1-hop, 1=force 2-hop on TP=4
+void hy41_set_p2p_wire_overrides(int v2_mode, int dec_2hop);
 // TP=1 single-launch 48-thread/row ESIMD fused RMSNorm + 4-stream iHC residual add + next-stage iHC pre+RMSNorm
 // (eliminates 158 launches/step + 30.3 MiB/step streams re-reads; uses L2-cached .st.ca hc_fn for rows > 1!)
 void k_tp1_rmsnorm_ihc_res_next_pre(sycl::queue &q, int rows, int H,

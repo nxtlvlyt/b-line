@@ -412,3 +412,11 @@ target_include_directories(xenithium-test-hy41-host-ar-host PRIVATE ${PROJECT_SO
 target_include_directories(xenithium-test-bcs-cold-stream-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 xenithium_test(hy41-cold-fastpath-host SOURCE test_hy41_cold_fastpath_host.cpp LIBS xenithium_hy41_cpu_moe Threads::Threads)
 target_include_directories(xenithium-test-hy41-cold-fastpath-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-p0-graph-bucket-host SOURCE test_hy41_p0_graph_bucket_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-hy41-p0-graph-bucket-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-p2p-v2-gpu GPU SOURCE test_hy41_p2p_v2_gpu.cpp TIMEOUT 300 LIBS xenithium_arch xenithium_rt xenithium_model Threads::Threads)
+target_include_directories(xenithium-test-hy41-p2p-v2-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-hy41-p2p-v2-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(xenithium-test-hy41-p2p-v2-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")

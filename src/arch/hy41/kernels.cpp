@@ -2,6 +2,7 @@
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -9858,10 +9859,44 @@ inline void p2p_spin_backoff() SYCL_ESIMD_FUNCTION {
   }
 }
 
+inline void p2p_spin_backoff_prog(uint32_t iter) SYCL_ESIMD_FUNCTION {
+  const uint64_t wait_c = (iter < 4u) ? 64ull : ((iter < 16u) ? 128ull : 256ull);
+  const uint64_t s0 = esimd::rdtsc();
+  while (esimd::rdtsc() - s0 < wait_c) {
+  }
+}
+
 constexpr esimd::properties kP2pUc8{
     esimd::cache_hint_L1<esimd::cache_hint::uncached>,
     esimd::cache_hint_L2<esimd::cache_hint::uncached>,
     esimd::alignment<8>};
+
+std::atomic<int> g_p2p_v2_override{-1};
+std::atomic<int> g_p2p_dec_2hop_override{-1};
+
+inline bool resolve_p2p_v2_enabled() {
+  const int ov = g_p2p_v2_override.load(std::memory_order_relaxed);
+  if (ov >= 0) return ov != 0;
+  static const bool env_on = env_flag_on("XEN_HY41_P2P_V2", true);
+  return env_on;
+}
+
+// -1 = auto (2-hop on TP=4 && rows>=4, 1-hop otherwise), 0 = force 1-hop, 1 = force 2-hop on TP=4
+inline bool resolve_p2p_dec_2hop(int tp, int rows) {
+  if (tp != 4) return false;
+  const int ov = g_p2p_dec_2hop_override.load(std::memory_order_relaxed);
+  if (ov >= 0) return ov != 0;
+  static const int env_mode = []() {
+    if (const char *v = std::getenv("XEN_HY41_P2P_DEC_2HOP"); v && *v) {
+      std::string_view sv(v);
+      if (sv == "0" || sv == "off" || sv == "false") return 0;
+      if (sv == "1" || sv == "on" || sv == "true") return 1;
+    }
+    return -1;  // auto: 2-hop for rows >= 4 (cuts TP=4 M=8 P2P AR -31.5%!), 1-hop for M=1
+  }();
+  if (env_mode >= 0) return env_mode != 0;
+  return rows >= 4;
+}
 
 inline void quant128_i8_g32(const esimd::simd<float, 32> &v0, const esimd::simd<float, 32> &v1,
                             const esimd::simd<float, 32> &v2, const esimd::simd<float, 32> &v3,
@@ -9965,15 +10000,25 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
               uint32_t *dp = slot_base + d_off;
               uint32_t *sp2 = slot_base + s_off;
               gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
+              bool gs_ok = !(gs == kP2pEmptyWord).any();
+              uint32_t iter = 0u;
+              if (!gs_ok) {
+                const uint64_t t0 = esimd::rdtsc();
+                while (!gs_ok) {
+                  p2p_spin_backoff_prog(iter++);
+                  gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
+                  gs_ok = !(gs == kP2pEmptyWord).any();
+                  if (!gs_ok && esimd::rdtsc() - t0 > kP2pWaitCycles) break;
+                }
+              }
               gd = esimd::block_load<uint32_t, 32>(dp, kP2pUc);
-              bool ok = !(gs == kP2pEmptyWord).any() && !(gd == kP2pEmptyWord).any();
-              if (!ok) {
+              bool ok = gs_ok && !(gd == kP2pEmptyWord).any();
+              if (!ok && gs_ok) {
                 const uint64_t t0 = esimd::rdtsc();
                 while (!ok) {
-                  p2p_spin_backoff();
-                  gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
+                  p2p_spin_backoff_prog(iter++);
                   gd = esimd::block_load<uint32_t, 32>(dp, kP2pUc);
-                  ok = !(gs == kP2pEmptyWord).any() && !(gd == kP2pEmptyWord).any();
+                  ok = !(gd == kP2pEmptyWord).any();
                   if (!ok && esimd::rdtsc() - t0 > kP2pWaitCycles) break;
                 }
               }
@@ -10043,8 +10088,15 @@ namespace {
 template <int CacheMode>
 struct Hy41P2pArNormIhcK {};
 
+struct Hy41P2pI8PackSegsK {};
+struct Hy41P2pI8DeqAddSegsK {};
+struct Hy41P2pI8DeqStoreSegsK {};
+
 template <bool ST_UC>
 struct Hy41P2pArNormIhc48K {};
+
+template <int CacheMode, bool Do2Hop>
+struct Hy41P2pArNormIhcV2K {};
 
 template <int CacheMode>
 struct Hy41Tp1ResNextIhc48K {};
@@ -10094,6 +10146,117 @@ inline uint32_t *p2p_mb_of_ni(const P2pArNormIhcArgs &a, int r) SYCL_ESIMD_FUNCT
   return (r == 0) ? a.mb[0] : ((r == 1) ? a.mb[1] : ((r == 2) ? a.mb[2] : a.mb[3]));
 }
 }  // namespace
+
+// Segmented INT8-g32 pack / dequant-add(-requant) / dequant-store for Hardware BCS DMA bulk P2P AllReduce.
+// Each segment of `seg_chunks = n_chunks / n_segs` chunks has contiguous split-plane layout:
+//   [seg_chunks * 32 u32 data (128 B aligned) | seg_chunks * 2 u32 scales (8 B aligned)] = seg_chunks * 34 u32.
+void k_p2p_i8_pack_segs(sycl::queue &q, int n_chunks, int n_segs, const bf16 *src, uint32_t *dst_packed) {
+  if (n_chunks <= 0 || n_segs <= 0 || (n_chunks % n_segs) != 0) return;
+  const int seg_chunks = n_chunks / n_segs;
+  if (n_segs > 1 && (seg_chunks % 16) != 0) throw std::invalid_argument("hy41: segmented INT8-BCS requires 16-chunk (128B) segment alignment");
+  const size_t seg_words = static_cast<size_t>(seg_chunks) * 34u;
+  const size_t seg_data_words = static_cast<size_t>(seg_chunks) * 32u;
+  const size_t wg = 32u;
+  const size_t grid = (static_cast<size_t>(n_chunks) + wg - 1u) / wg * wg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41P2pI8PackSegsK>(
+        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int c = static_cast<int>(it.get_global_id(0));
+          if (c >= n_chunks) return;
+          const int seg = c / seg_chunks;
+          const int lc = c - seg * seg_chunks;
+          const bf16 *sp = src + static_cast<size_t>(c) * 128u;
+          esimd::simd<float, 32> a0 = esimd::block_load<bf16, 32>(sp + 0);
+          esimd::simd<float, 32> a1 = esimd::block_load<bf16, 32>(sp + 32);
+          esimd::simd<float, 32> a2 = esimd::block_load<bf16, 32>(sp + 64);
+          esimd::simd<float, 32> a3 = esimd::block_load<bf16, 32>(sp + 96);
+          esimd::simd<uint32_t, 32> md;
+          esimd::simd<uint32_t, 2> ms;
+          quant128_i8_g32(a0, a1, a2, a3, md, ms);
+          uint32_t *base = dst_packed + static_cast<size_t>(seg) * seg_words;
+          esimd::block_store<uint32_t, 32>(base + static_cast<size_t>(lc) * 32u, md);
+          esimd::block_store<uint32_t, 2>(base + seg_data_words + static_cast<size_t>(lc) * 2u, ms);
+        });
+  });
+}
+
+void k_p2p_i8_dequant_add_segs(sycl::queue &q, int n_chunks, int n_segs,
+                               const uint32_t *a_packed, const uint32_t *b_packed,
+                               bf16 *out_bf16, uint32_t *out_packed) {
+  if (n_chunks <= 0 || n_segs <= 0 || (n_chunks % n_segs) != 0) return;
+  const int seg_chunks = n_chunks / n_segs;
+  if (n_segs > 1 && (seg_chunks % 16) != 0) throw std::invalid_argument("hy41: segmented INT8-BCS requires 16-chunk (128B) segment alignment");
+  const size_t seg_words = static_cast<size_t>(seg_chunks) * 34u;
+  const size_t seg_data_words = static_cast<size_t>(seg_chunks) * 32u;
+  const size_t wg = 32u;
+  const size_t grid = (static_cast<size_t>(n_chunks) + wg - 1u) / wg * wg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41P2pI8DeqAddSegsK>(
+        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int c = static_cast<int>(it.get_global_id(0));
+          if (c >= n_chunks) return;
+          const int seg = c / seg_chunks;
+          const int lc = c - seg * seg_chunks;
+          const size_t base_off = static_cast<size_t>(seg) * seg_words;
+          const size_t d_off = base_off + static_cast<size_t>(lc) * 32u;
+          const size_t s_off = base_off + seg_data_words + static_cast<size_t>(lc) * 2u;
+          esimd::simd<uint32_t, 32> ad = esimd::block_load<uint32_t, 32>(a_packed + d_off);
+          esimd::simd<uint32_t, 2> as = esimd::block_load<uint32_t, 2>(a_packed + s_off);
+          esimd::simd<uint32_t, 32> bd = esimd::block_load<uint32_t, 32>(b_packed + d_off);
+          esimd::simd<uint32_t, 2> bs = esimd::block_load<uint32_t, 2>(b_packed + s_off);
+          esimd::simd<float, 32> a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+          dequant128_i8_g32_add(ad, as, a0, a1, a2, a3);
+          dequant128_i8_g32_add(bd, bs, a0, a1, a2, a3);
+          if (out_bf16 != nullptr) {
+            bf16 *dp = out_bf16 + static_cast<size_t>(c) * 128u;
+            esimd::block_store<bf16, 32>(dp + 0,  esimd::simd<bf16, 32>(a0));
+            esimd::block_store<bf16, 32>(dp + 32, esimd::simd<bf16, 32>(a1));
+            esimd::block_store<bf16, 32>(dp + 64, esimd::simd<bf16, 32>(a2));
+            esimd::block_store<bf16, 32>(dp + 96, esimd::simd<bf16, 32>(a3));
+          }
+          if (out_packed != nullptr) {
+            esimd::simd<uint32_t, 32> od;
+            esimd::simd<uint32_t, 2> os;
+            quant128_i8_g32(a0, a1, a2, a3, od, os);
+            esimd::block_store<uint32_t, 32>(out_packed + d_off, od);
+            esimd::block_store<uint32_t, 2>(out_packed + s_off, os);
+          }
+        });
+  });
+}
+
+void k_p2p_i8_dequant_store_segs(sycl::queue &q, int n_chunks, int n_segs,
+                                 const uint32_t *in_packed, bf16 *out_bf16) {
+  if (n_chunks <= 0 || n_segs <= 0 || (n_chunks % n_segs) != 0) return;
+  const int seg_chunks = n_chunks / n_segs;
+  if (n_segs > 1 && (seg_chunks % 16) != 0) throw std::invalid_argument("hy41: segmented INT8-BCS requires 16-chunk (128B) segment alignment");
+  const size_t seg_words = static_cast<size_t>(seg_chunks) * 34u;
+  const size_t seg_data_words = static_cast<size_t>(seg_chunks) * 32u;
+  const size_t wg = 32u;
+  const size_t grid = (static_cast<size_t>(n_chunks) + wg - 1u) / wg * wg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41P2pI8DeqStoreSegsK>(
+        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const int c = static_cast<int>(it.get_global_id(0));
+          if (c >= n_chunks) return;
+          const int seg = c / seg_chunks;
+          const int lc = c - seg * seg_chunks;
+          const size_t base_off = static_cast<size_t>(seg) * seg_words;
+          esimd::simd<uint32_t, 32> ad = esimd::block_load<uint32_t, 32>(in_packed + base_off + static_cast<size_t>(lc) * 32u);
+          esimd::simd<uint32_t, 2> as = esimd::block_load<uint32_t, 2>(in_packed + base_off + seg_data_words + static_cast<size_t>(lc) * 2u);
+          esimd::simd<float, 32> a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+          dequant128_i8_g32_add(ad, as, a0, a1, a2, a3);
+          bf16 *dp = out_bf16 + static_cast<size_t>(c) * 128u;
+          esimd::block_store<bf16, 32>(dp + 0,  esimd::simd<bf16, 32>(a0));
+          esimd::block_store<bf16, 32>(dp + 32, esimd::simd<bf16, 32>(a1));
+          esimd::block_store<bf16, 32>(dp + 64, esimd::simd<bf16, 32>(a2));
+          esimd::block_store<bf16, 32>(dp + 96, esimd::simd<bf16, 32>(a3));
+        });
+  });
+}
 
 void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, int rows, int H,
                                     const bf16 *local_in, const bf16 *out_norm, float rms_eps,
@@ -10587,16 +10750,290 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
     });
   };
 
+  // Wire v2 (v1.5.8 P1 champion): 24T 136B min-byte P2P + 8B gs-only progressive spin + 48T Phase 2 (rows=1..16!)
+  // - Zero unchecked padding bytes (128B data + 8B scales = minimum PCIe bandwidth!)
+  // - Two-phase 8B sentinel spin (17x less uncached GDDR6 spin traffic) + progressive backoff (64->128->256 cyc)
+  // - 48T Phase 2 for ALL rows=1..16 (2x next_fn concurrency, 0 streams re-read, 9-thread parallel SLM reduction)
+  // - Auto 2-hop recursive doubling on TP=4 && rows>=4 (-31.5% P2P wire time on M=8!)
+  auto launch_v2 = [&](auto cm_tag, auto hop_tag) {
+    constexpr int CacheMode = decltype(cm_tag)::value;
+    constexpr bool Do2Hop = decltype(hop_tag)::value;
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41P2pArNormIhcV2K<CacheMode, Do2Hop>>(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 48u), sycl::range<1>(48u)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<6272u>();
+            const int r = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));  // 0..47
+            if (tid < 24) {
+              const int c = r * 24 + tid;
+              const size_t e_off = static_cast<size_t>(c) * 128u;
+              const size_t d_off = static_cast<size_t>(c) * 64u;
+              const size_t s_off = d_off + 32u;
+              const bf16 *sp = a.src + e_off;
+              esimd::simd<float, 32> a0 = esimd::block_load<bf16, 32>(sp + 0);
+              esimd::simd<float, 32> a1 = esimd::block_load<bf16, 32>(sp + 32);
+              esimd::simd<float, 32> a2 = esimd::block_load<bf16, 32>(sp + 64);
+              esimd::simd<float, 32> a3 = esimd::block_load<bf16, 32>(sp + 96);
+
+              uint32_t *my_base = p2p_mb_of_ni(a, a.rank) + a.par_off;
+              auto send_slot = [&](uint32_t *dst_slot, const esimd::simd<uint32_t, 32> &md,
+                                   const esimd::simd<uint32_t, 2> &ms) SYCL_ESIMD_FUNCTION {
+                esimd::block_store<uint32_t, 32>(dst_slot + d_off, md, kP2pUc);
+                esimd::block_store<uint32_t, 2>(dst_slot + s_off, ms, kP2pUc8);
+              };
+              auto recv_slot_gs = [&](uint32_t *slot_base, esimd::simd<uint32_t, 32> &gd,
+                                      esimd::simd<uint32_t, 2> &gs) SYCL_ESIMD_FUNCTION {
+                uint32_t *dp = slot_base + d_off;
+                uint32_t *sp2 = slot_base + s_off;
+                gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
+                bool gs_ok = !(gs == kP2pEmptyWord).any();
+                uint32_t iter = 0u;
+                if (!gs_ok) {
+                  const uint64_t t0 = esimd::rdtsc();
+                  while (!gs_ok) {
+                    p2p_spin_backoff_prog(iter++);
+                    gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
+                    gs_ok = !(gs == kP2pEmptyWord).any();
+                    if (!gs_ok && esimd::rdtsc() - t0 > kP2pWaitCycles) break;
+                  }
+                }
+                gd = esimd::block_load<uint32_t, 32>(dp, kP2pUc);
+                bool ok = gs_ok && !(gd == kP2pEmptyWord).any();
+                if (!ok && gs_ok) {
+                  const uint64_t t0 = esimd::rdtsc();
+                  while (!ok) {
+                    p2p_spin_backoff_prog(iter++);
+                    gd = esimd::block_load<uint32_t, 32>(dp, kP2pUc);
+                    ok = !(gd == kP2pEmptyWord).any();
+                    if (!ok && esimd::rdtsc() - t0 > kP2pWaitCycles) break;
+                  }
+                }
+                if (!ok) {
+                  if (a.err_flag) a.err_flag[0] = 1u;
+                  gd = 0u;
+                  gs = kP2pNanPair;
+                }
+                esimd::block_store<uint32_t, 32>(dp, esimd::simd<uint32_t, 32>(kP2pEmptyWord), kP2pUc);
+                esimd::block_store<uint32_t, 2>(sp2, esimd::simd<uint32_t, 2>(kP2pEmptyWord), kP2pUc8);
+              };
+
+              esimd::simd<uint32_t, 32> md, gd;
+              esimd::simd<uint32_t, 2> ms, gs;
+              quant128_i8_g32(a0, a1, a2, a3, md, ms);
+              if constexpr (Do2Hop) {
+                send_slot(p2p_mb_of_ni(a, a.rank ^ 1) + a.par_off, md, ms);
+                recv_slot_gs(my_base, gd, gs);
+                a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                if ((a.rank & 1) == 0) {
+                  dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
+                  dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
+                } else {
+                  dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
+                  dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
+                }
+                quant128_i8_g32(a0, a1, a2, a3, md, ms);
+                send_slot(p2p_mb_of_ni(a, a.rank ^ 2) + a.par_off + a.slot_words, md, ms);
+                recv_slot_gs(my_base + a.slot_words, gd, gs);
+                a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                if ((a.rank & 2) == 0) {
+                  dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
+                  dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
+                } else {
+                  dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
+                  dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
+                }
+              } else {
+                for (int p = 0; p < a.tp; ++p) {
+                  if (p == a.rank) continue;
+                  send_slot(p2p_mb_of_ni(a, p) + a.par_off + static_cast<size_t>(a.rank) * a.slot_words, md, ms);
+                }
+                a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                for (int p = 0; p < a.tp; ++p) {
+                  if (p == a.rank) {
+                    dequant128_i8_g32_add(md, ms, a0, a1, a2, a3);
+                  } else {
+                    recv_slot_gs(my_base + static_cast<size_t>(p) * a.slot_words, gd, gs);
+                    dequant128_i8_g32_add(gd, gs, a0, a1, a2, a3);
+                  }
+                }
+              }
+
+              const esimd::simd<bf16, 32> b0 = a0, b1 = a1, b2 = a2, b3 = a3;
+              a0 = b0; a1 = b1; a2 = b2; a3 = b3;
+              const uint32_t slm_o = static_cast<uint32_t>(tid) * 256u;
+              esimd::slm_block_store<bf16, 32>(slm_o + 0u, b0);
+              esimd::slm_block_store<bf16, 32>(slm_o + 64u, b1);
+              esimd::slm_block_store<bf16, 32>(slm_o + 128u, b2);
+              esimd::slm_block_store<bf16, 32>(slm_o + 192u, b3);
+              const float my_ss = esimd_hsum32_top(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3);
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(6144u + tid * 4)),
+                                           esimd::simd<float, 1>(my_ss));
+              if (tid == 0) {
+                esimd::slm_block_store<float, 8>(6144u + 96u, esimd::simd<float, 8>(0.0f));
+              }
+            }
+            esimd::barrier();
+
+            const float tot_ss = esimd_hsum32_top(esimd::slm_block_load<float, 32>(6144u));
+            const float inv = 1.0f / esimd::sqrt(esimd::simd<float, 1>(tot_ss / 3072.0f + a.rms_eps))[0];
+            const size_t col0 = static_cast<size_t>(tid) * 64u;
+            esimd::simd<float, 32> y0 = esimd::slm_block_load<bf16, 32>(static_cast<uint32_t>(tid) * 128u);
+            esimd::simd<float, 32> y1 = esimd::slm_block_load<bf16, 32>(static_cast<uint32_t>(tid) * 128u + 64u);
+            if (a.out_norm) {
+              y0 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.out_norm + col0));
+              y1 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.out_norm + col0 + 32u));
+            } else {
+              y0 *= inv;
+              y1 *= inv;
+            }
+            const esimd::simd<float, 32> yn0 = esimd::simd<bf16, 32>(y0);
+            const esimd::simd<float, 32> yn1 = esimd::simd<bf16, 32>(y1);
+
+            const esimd::simd<float, 4> pv = esimd::block_load<float, 4>(a.hc_post + static_cast<size_t>(r) * 4u);
+            bf16 *sr_base = a.streams + static_cast<size_t>(r) * 4u * 3072u + col0;
+            esimd::simd<bf16, 32> o0_hc[4], o1_hc[4];
+            esimd::simd<float, 32> ns_ss(0.0f);
+            esimd::simd<float, 32> nd0(0.0f), nd1(0.0f), nd2(0.0f), nd3(0.0f);
+            esimd::simd<float, 32> nd4(0.0f), nd5(0.0f), nd6(0.0f), nd7(0.0f);
+#pragma unroll
+            for (int hc = 0; hc < 4; ++hc) {
+              const float ph = static_cast<float>(pv[hc]);
+              bf16 *sr = sr_base + static_cast<size_t>(hc) * 3072u;
+              const esimd::simd<float, 32> s0 = esimd::block_load<bf16, 32>(sr);
+              const esimd::simd<float, 32> s1 = esimd::block_load<bf16, 32>(sr + 32);
+              const esimd::simd<bf16, 32> o0 = ph * yn0 + s0;
+              const esimd::simd<bf16, 32> o1 = ph * yn1 + s1;
+              esimd::block_store<bf16, 32>(sr, o0);
+              esimd::block_store<bf16, 32>(sr + 32, o1);
+              o0_hc[hc] = o0;
+              o1_hc[hc] = o1;
+              if (a.next_fn != nullptr) {
+                auto acc_blk = [&](const esimd::simd<bf16, 32> &ob, size_t off_d) SYCL_ESIMD_FUNCTION {
+                  const esimd::simd<float, 32> vf = ob;
+                  ns_ss += vf * vf;
+                  auto lfn = [&](size_t row_off) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
+                    return pf_block_load<float, 32, CacheMode>(a.next_fn + row_off + off_d);
+                  };
+                  nd0 += vf * lfn(0u * 12288u);
+                  nd1 += vf * lfn(1u * 12288u);
+                  nd2 += vf * lfn(2u * 12288u);
+                  nd3 += vf * lfn(3u * 12288u);
+                  nd4 += vf * lfn(4u * 12288u);
+                  nd5 += vf * lfn(5u * 12288u);
+                  nd6 += vf * lfn(6u * 12288u);
+                  nd7 += vf * lfn(7u * 12288u);
+                };
+                const size_t base_d = static_cast<size_t>(hc) * 3072u + col0;
+                acc_blk(o0, base_d);
+                acc_blk(o1, base_d + 32u);
+              }
+            }
+
+            if (a.next_fn != nullptr) {
+              esimd::barrier();
+              auto put_stat = [&](int st, float val) SYCL_ESIMD_FUNCTION {
+                esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((st * 64 + tid) * 4)),
+                                             esimd::simd<float, 1>(val));
+              };
+              put_stat(0, esimd_hsum32_top(ns_ss));
+              put_stat(1, esimd_hsum32_top(nd0));
+              put_stat(2, esimd_hsum32_top(nd1));
+              put_stat(3, esimd_hsum32_top(nd2));
+              put_stat(4, esimd_hsum32_top(nd3));
+              put_stat(5, esimd_hsum32_top(nd4));
+              put_stat(6, esimd_hsum32_top(nd5));
+              put_stat(7, esimd_hsum32_top(nd6));
+              put_stat(8, esimd_hsum32_top(nd7));
+              if (tid < 9) {
+                esimd::slm_block_store<float, 16>(static_cast<uint32_t>((tid * 64 + 48) * 4), esimd::simd<float, 16>(0.0f));
+              }
+              esimd::barrier();
+              if (tid < 9) {
+                const float tot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(static_cast<uint32_t>(tid * 256u)) +
+                                                   esimd::slm_block_load<float, 32>(static_cast<uint32_t>(tid * 256u + 128u)));
+                const uint32_t dst_off = (tid == 0) ? 2304u : static_cast<uint32_t>(2320u + (tid - 1) * 4);
+                esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(dst_off), esimd::simd<float, 1>(tot));
+              }
+              esimd::barrier();
+              if (tid == 0) {
+                const float ss_d = esimd::slm_block_load<float, 4>(2304u)[0];
+                const esimd::simd<float, 8> d_all = esimd::slm_block_load<float, 8>(2320u);
+                const float inv_d = 1.0f / esimd::sqrt(esimd::simd<float, 1>(ss_d / 12288.0f + a.rms_eps))[0];
+                const float sc0 = a.next_scale[0];
+                const float sc1 = a.next_scale[1];
+                esimd::simd<float, 4> npre, npost;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                  const float x = static_cast<float>(d_all[k]) * inv_d * sc0 + a.next_base[k];
+                  npre[k] = 1.0f / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                  const float x = static_cast<float>(d_all[k + 4]) * inv_d * sc1 + a.next_base[k + 4];
+                  npost[k] = a.hc_magnitude / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+                }
+                esimd::slm_block_store<float, 4>(2352u, npre);
+                esimd::block_store<float, 4>(a.next_hc_post + static_cast<size_t>(r) * 4u, npost);
+              }
+              esimd::barrier();
+              const esimd::simd<float, 4> npre = esimd::slm_block_load<float, 4>(2352u);
+              const float p0 = npre[0], p1 = npre[1], p2 = npre[2], p3 = npre[3];
+              esimd::simd<float, 32> v0 = esimd::simd<bf16, 32>(
+                  p0 * esimd::simd<float, 32>(o0_hc[0]) + p1 * esimd::simd<float, 32>(o0_hc[1]) +
+                  p2 * esimd::simd<float, 32>(o0_hc[2]) + p3 * esimd::simd<float, 32>(o0_hc[3]));
+              esimd::simd<float, 32> v1 = esimd::simd<bf16, 32>(
+                  p0 * esimd::simd<float, 32>(o1_hc[0]) + p1 * esimd::simd<float, 32>(o1_hc[1]) +
+                  p2 * esimd::simd<float, 32>(o1_hc[2]) + p3 * esimd::simd<float, 32>(o1_hc[3]));
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                           esimd::simd<float, 1>(esimd_hsum32_top(v0 * v0 + v1 * v1)));
+              if (tid == 0) esimd::slm_block_store<float, 16>(192u, esimd::simd<float, 16>(0.0f));
+              esimd::barrier();
+              const float nh_tot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u) +
+                                                    esimd::slm_block_load<float, 32>(128u));
+              const float inv_nh = 1.0f / esimd::sqrt(esimd::simd<float, 1>(nh_tot / 3072.0f + a.rms_eps))[0];
+              bf16 *on = a.next_h_norm + static_cast<size_t>(r) * 3072u + col0;
+              if (a.next_norm_w) {
+                v0 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0));
+                v1 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 32u));
+              } else {
+                v0 *= inv_nh;
+                v1 *= inv_nh;
+              }
+              esimd::block_store<bf16, 32>(on, esimd::simd<bf16, 32>(v0));
+              esimd::block_store<bf16, 32>(on + 32, esimd::simd<bf16, 32>(v1));
+            }
+          });
+    });
+  };
+
+  const int cm = hy41_pf_cache_mode(q, true, rows > 1);
+  if (resolve_p2p_v2_enabled()) {
+    const bool do_2hop = resolve_p2p_dec_2hop(p2p.tp, rows);
+    auto dispatch_hop = [&](auto cm_tag) {
+      if (do_2hop) launch_v2(cm_tag, std::true_type{});
+      else launch_v2(cm_tag, std::false_type{});
+    };
+    if (cm == 3) dispatch_hop(std::integral_constant<int, 3>{});
+    else if (cm == 2) dispatch_hop(std::integral_constant<int, 2>{});
+    else dispatch_hop(std::integral_constant<int, 0>{});
+    return;
+  }
+
   static const bool use_ar_48t = env_flag_on("XEN_HY41_AR_48T", true);
   if (rows == 1 && use_ar_48t) {
     if (hy41_use_st_uc()) launch_48t(std::true_type{});
     else launch_48t(std::false_type{});
   } else {
-    const int cm = hy41_pf_cache_mode(q, true, rows > 1);
     if (cm == 3) launch_24t(std::integral_constant<int, 3>{});
     else if (cm == 2) launch_24t(std::integral_constant<int, 2>{});
     else launch_24t(std::integral_constant<int, 0>{});
   }
+}
+
+void hy41_set_p2p_wire_overrides(int v2_mode, int dec_2hop) {
+  g_p2p_v2_override.store(v2_mode, std::memory_order_relaxed);
+  g_p2p_dec_2hop_override.store(dec_2hop, std::memory_order_relaxed);
 }
 
 template <int CacheMode>

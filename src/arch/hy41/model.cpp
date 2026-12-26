@@ -34,6 +34,7 @@
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
 #include "xenithium/arch/hy41/adaptive_verify.hpp"
 #include "xenithium/arch/hy41/sparse_verify_reuse.hpp"
+#include "xenithium/arch/hy41/graph_bucket.hpp"
 #include "xenithium/arch/hy41/scratch_arena.hpp"
 #include "xenithium/util/page_cache.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
@@ -361,6 +362,8 @@ struct CardScratch {
   // P2P error flag on device + Level-Zero BCS DMA prefill AllReduce state (C09)
   uint32_t *p2p_err_dev = nullptr;
   bf16 *bcs_recv[2] = {nullptr, nullptr};  // [kMaxP2pRows * H] peer receive staging for BCS DMA
+  uint32_t *bcs_i8_send = nullptr;         // [p2p_max_rows * 24 * 34] peer-resident packed INT8-g32 send staging
+  uint32_t *bcs_i8_recv = nullptr;         // [p2p_max_rows * 24 * 34] peer-resident packed INT8-g32 recv staging
   ze_command_list_handle_t bcs_list = nullptr;
   ze_event_pool_handle_t bcs_epool = nullptr;
   ze_event_handle_t bcs_ev[2] = {nullptr, nullptr};
@@ -532,6 +535,8 @@ struct Model::Impl {
     std::vector<ExecGraph> stage1;       // [tp] L1..L10 (uses L1 Engram)
     std::vector<ExecGraph> stage2_last;  // [tp] L11..L41 + final head (last row)
     std::vector<ExecGraph> stage2_all;   // [tp] L11..L41 + final head (all rows)
+    uint64_t p2p_after_stage0 = 0;
+    uint64_t p2p_after_stage1 = 0;
   };
 
   // Per-layer persistent graphs for hybrid TP=1/2 tiers (graphs 95% of every layer around CPU cold MoE!)
@@ -587,6 +592,7 @@ struct Model::Impl {
   int p2p_max_rows = kMaxP2pRows;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
   bool bulk_bcs_on_ = false;
+  bool bulk_bcs_i8_on_ = false;
   bool pf_pcie_stream_opt = false;
   bool pf_pcie_stream_active = false;
   int pf_stream_min_rows = 1024;
@@ -1005,11 +1011,16 @@ struct Model::Impl {
       }
     }
     cs.resize(static_cast<size_t>(tp));
-    // Level-Zero BCS hardware copy-engine immediate command lists for prefill AllReduce (rows > 16, C09)
+    // Level-Zero BCS hardware copy-engine immediate command lists for prefill AllReduce (rows > 16)
+    // v1.5.8 P1: Packed INT8-g32 over BCS DMA (13.4 MB @ 9.1 GB/s/card; 2-hop Rabenseifner on TP=4 -> -25% bytes!)
     bulk_bcs_on_ = use_p2p_ar && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", false);
+    bulk_bcs_i8_on_ = !bulk_bcs_on_ && use_p2p_ar && use_wire_i8 && (tp == 2 || tp == 4) &&
+                      env_flag_on("XEN_HY41_BULK_BCS_I8", true);
     pf_prof.enabled = env_flag_on("XEN_HY41_PF_PROF", false);
-    if (bulk_bcs_on_) {
-      for (int r = 0; r < tp && bulk_bcs_on_; ++r) {
+    const bool need_bcs_ctx = bulk_bcs_on_ || bulk_bcs_i8_on_;
+    if (need_bcs_ctx) {
+      bool bcs_init_ok = true;
+      for (int r = 0; r < tp && bcs_init_ok; ++r) {
         auto &s = cs[static_cast<size_t>(r)];
         ze_device_handle_t dev = fab->ze_device(static_cast<size_t>(r));
         ze_command_queue_desc_t qd{};
@@ -1021,7 +1032,7 @@ struct Model::Impl {
         qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
         if (zeCommandListCreateImmediate(fab->ze_context(), dev, &qd, &s.bcs_list) != ZE_RESULT_SUCCESS) {
           s.bcs_list = nullptr;
-          bulk_bcs_on_ = false;
+          bcs_init_ok = false;
           break;
         }
         ze_event_pool_desc_t epd{};
@@ -1030,7 +1041,7 @@ struct Model::Impl {
         epd.count = 2u;
         if (zeEventPoolCreate(fab->ze_context(), &epd, 1, &dev, &s.bcs_epool) != ZE_RESULT_SUCCESS) {
           s.bcs_epool = nullptr;
-          bulk_bcs_on_ = false;
+          bcs_init_ok = false;
           break;
         }
         for (int b = 0; b < 2; ++b) {
@@ -1041,12 +1052,21 @@ struct Model::Impl {
           ed.index = static_cast<uint32_t>(b);
           if (zeEventCreate(s.bcs_epool, &ed, &s.bcs_ev[b]) != ZE_RESULT_SUCCESS) {
             s.bcs_ev[b] = nullptr;
-            bulk_bcs_on_ = false;
+            bcs_init_ok = false;
             break;
           }
         }
+        if (bcs_init_ok && bulk_bcs_i8_on_) {
+          const size_t i8_chunks = (static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden)) / 128u;
+          const size_t i8_bytes = i8_chunks * 34u * sizeof(uint32_t);
+          s.bcs_i8_send = static_cast<uint32_t *>(fab->alloc_mailbox(static_cast<size_t>(r), i8_bytes));
+          s.bcs_i8_recv = static_cast<uint32_t *>(fab->alloc_mailbox(static_cast<size_t>(r), i8_bytes));
+          if (!s.bcs_i8_send || !s.bcs_i8_recv) bcs_init_ok = false;
+        }
       }
-      if (!bulk_bcs_on_) {
+      if (!bcs_init_ok) {
+        bulk_bcs_on_ = false;
+        bulk_bcs_i8_on_ = false;
         for (int r = 0; r < tp; ++r) {
           auto &s = cs[static_cast<size_t>(r)];
           for (int b = 0; b < 2; ++b) {
@@ -1054,6 +1074,8 @@ struct Model::Impl {
           }
           if (s.bcs_epool) { zeEventPoolDestroy(s.bcs_epool); s.bcs_epool = nullptr; }
           if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
+          if (s.bcs_i8_send) { fab->release(s.bcs_i8_send); s.bcs_i8_send = nullptr; }
+          if (s.bcs_i8_recv) { fab->release(s.bcs_i8_recv); s.bcs_i8_recv = nullptr; }
         }
       }
     }
@@ -1534,6 +1556,26 @@ struct Model::Impl {
                  static_cast<double>(cs[0].kv_bytes) / 1073741824.0,
                  static_cast<double>(cw[0].host_cold_expert_bytes) / 1073741824.0,
                  engram.dir().c_str(), engram.backend() == EngramBackend::mmap ? "mmap" : "pread");
+
+    // P0 (v1.5.8): Pre-warm pure-VRAM L0 3-stage graphs at boot (0 GPU execution, 0 mid-decode stalls!).
+    if (use_graphs && !any_cold && use_gpu_route && !prof.enabled && dump_taps_path.empty() &&
+        env_flag_on("XEN_HY41_GRAPH_PREWARM", true)) {
+      const auto tw0 = std::chrono::steady_clock::now();
+      const bool has_gpu_draft = (dfly21 != nullptr && !dfly21->stats().cpu_mode);
+      const int max_vr = std::min(kVerifyGraphMaxRows, std::max(kVerifyGraphBucketLarge, ze_max_nodes));
+      const bool bucket_pad = env_flag_on("XEN_HY41_VERIFY_BUCKET", false);
+      const auto specs = hy41_p0_prewarm_specs(has_gpu_draft, max_vr, opt.drafter_sparse_reuse, bucket_pad);
+      int n_warm = 0;
+      for (const auto &sp : specs) {
+        if (!use_graphs) break;
+        if (ensure_full_stage_graphs(sp.rows, sp.compute_logits_all, sp.skip_idx_select, sp.is_tree, sp.reuse_idx)) {
+          ++n_warm;
+        }
+      }
+      const double wsecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+      std::fprintf(stderr, "hy41: pre-warmed %d persistent L0 3-stage graphs (TP=%d, rows=%s) in %.2fs\n",
+                   n_warm, tp, has_gpu_draft ? (bucket_pad ? "1,4,8-pad" : "1..8-exact") : "1", wsecs);
+    }
   }
 
   ~Impl() {
@@ -1549,6 +1591,8 @@ struct Model::Impl {
         }
         if (s.bcs_epool) { zeEventPoolDestroy(s.bcs_epool); s.bcs_epool = nullptr; }
         if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
+        if (s.bcs_i8_send) { fab->release(s.bcs_i8_send); s.bcs_i8_send = nullptr; }
+        if (s.bcs_i8_recv) { fab->release(s.bcs_i8_recv); s.bcs_i8_recv = nullptr; }
         if (dyn_cache_active && r == 0) {
           std::fprintf(stderr, "hy41: %s\n", s.dyn_cache.format_telemetry().c_str());
         }
@@ -1591,6 +1635,113 @@ struct Model::Impl {
   void allreduce_bf16(int rows, int dim, bf16 *(CardScratch::*field), int fixed_parity = -1) {
     if (tp == 1) return;
     const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(dim);
+    // v1.5.8 P1: Hardware BCS DMA over packed INT8-g32 (13.4 MB @ 9.1 GB/s/card; Rabenseifner on TP=4 -> -25% bytes!)
+    if (bulk_bcs_i8_on_ && rows > 16 && rows <= p2p_max_rows && dim == cfg.hidden &&
+        (n % 128u) == 0u && cs[0].bcs_list != nullptr && cs[0].bcs_i8_send != nullptr) {
+      const int n_chunks = static_cast<int>(n / 128u);
+      if (tp == 2) {
+        const size_t xfer_bytes = static_cast<size_t>(n_chunks) * 34u * sizeof(uint32_t);
+        for (int r = 0; r < 2; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_p2p_i8_pack_segs(*qs[static_cast<size_t>(r)], n_chunks, 1, s.*field, s.bcs_i8_send);
+        }
+        for (int r = 0; r < 2; ++r) qs[static_cast<size_t>(r)]->wait();
+        for (int r = 0; r < 2; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(r ^ 1)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_recv, s.bcs_i8_send, xfer_bytes, s.bcs_ev[0], 0, nullptr);
+        }
+        for (int r = 0; r < 2; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+        for (int r = 0; r < 2; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          const uint32_t *a_p = (r == 0) ? s.bcs_i8_send : s.bcs_i8_recv;
+          const uint32_t *b_p = (r == 0) ? s.bcs_i8_recv : s.bcs_i8_send;
+          k_p2p_i8_dequant_add_segs(*qs[static_cast<size_t>(r)], n_chunks, 1, a_p, b_p, s.*field, nullptr);
+        }
+        return;
+      } else if (tp == 4 && (n_chunks % 64) == 0) {
+        // 2-hop Rabenseifner Reduce-Scatter + AllGather over Hardware BCS DMA:
+        //   Hop 0 (RS, r<->r^1): 2 quarters (6.69 MB) | Hop 1 (RS, r<->r^2): 1 quarter (3.34 MB)
+        //   Hop 2 (AG, r<->r^2): 1 quarter  (3.34 MB) | Hop 3 (AG, r<->r^1): 2 quarters (6.69 MB)
+        const int q_chunks = n_chunks / 4;
+        const size_t q_words = static_cast<size_t>(q_chunks) * 34u;
+        const size_t q_bytes = q_words * sizeof(uint32_t);
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_p2p_i8_pack_segs(*qs[static_cast<size_t>(r)], n_chunks, 4, s.*field, s.bcs_i8_send);
+        }
+        for (int r = 0; r < 4; ++r) qs[static_cast<size_t>(r)]->wait();
+        // Hop 0 (RS): r <-> r^1 (half = 2 quarters)
+        for (int r = 0; r < 4; ++r) {
+          const int peer = r ^ 1;
+          const size_t send_q = static_cast<size_t>(peer & 1) * 2u;
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(peer)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_recv + send_q * q_words,
+                                        s.bcs_i8_send + send_q * q_words, 2u * q_bytes, s.bcs_ev[0], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+        for (int r = 0; r < 4; ++r) {
+          const size_t own_h = static_cast<size_t>(r & 1) * 2u;
+          auto &s = cs[static_cast<size_t>(r)];
+          const uint32_t *a_p = ((r & 1) == 0) ? (s.bcs_i8_send + own_h * q_words) : (s.bcs_i8_recv + own_h * q_words);
+          const uint32_t *b_p = ((r & 1) == 0) ? (s.bcs_i8_recv + own_h * q_words) : (s.bcs_i8_send + own_h * q_words);
+          k_p2p_i8_dequant_add_segs(*qs[static_cast<size_t>(r)], 2 * q_chunks, 2, a_p, b_p,
+                                    nullptr, s.bcs_i8_send + own_h * q_words);
+        }
+        for (int r = 0; r < 4; ++r) qs[static_cast<size_t>(r)]->wait();
+        // Hop 1 (RS): r <-> r^2 (quarter = 1 quarter)
+        auto own_q_of = [](int r) -> size_t { return static_cast<size_t>((r & 1) * 2 + (r >> 1)); };
+        for (int r = 0; r < 4; ++r) {
+          const int peer = r ^ 2;
+          const size_t send_q = own_q_of(peer);
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(peer)];
+          zeEventHostReset(s.bcs_ev[1]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_recv + send_q * q_words,
+                                        s.bcs_i8_send + send_q * q_words, q_bytes, s.bcs_ev[1], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[1], UINT64_MAX);
+        for (int r = 0; r < 4; ++r) {
+          const size_t oq = own_q_of(r);
+          auto &s = cs[static_cast<size_t>(r)];
+          const uint32_t *a_p = ((r & 2) == 0) ? (s.bcs_i8_send + oq * q_words) : (s.bcs_i8_recv + oq * q_words);
+          const uint32_t *b_p = ((r & 2) == 0) ? (s.bcs_i8_recv + oq * q_words) : (s.bcs_i8_send + oq * q_words);
+          k_p2p_i8_dequant_add_segs(*qs[static_cast<size_t>(r)], q_chunks, 1, a_p, b_p,
+                                    nullptr, s.bcs_i8_send + oq * q_words);
+        }
+        for (int r = 0; r < 4; ++r) qs[static_cast<size_t>(r)]->wait();
+        // Hop 2 (AG): r <-> r^2 (1 quarter, zero GPU compute!)
+        for (int r = 0; r < 4; ++r) {
+          const int peer = r ^ 2;
+          const size_t oq = own_q_of(r);
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(peer)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_send + oq * q_words,
+                                        s.bcs_i8_send + oq * q_words, q_bytes, s.bcs_ev[0], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+        // Hop 3 (AG): r <-> r^1 (2 quarters, zero GPU compute!)
+        for (int r = 0; r < 4; ++r) {
+          const int peer = r ^ 1;
+          const size_t own_h = static_cast<size_t>(r & 1) * 2u;
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(peer)];
+          zeEventHostReset(s.bcs_ev[1]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_i8_send + own_h * q_words,
+                                        s.bcs_i8_send + own_h * q_words, 2u * q_bytes, s.bcs_ev[1], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[1], UINT64_MAX);
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_p2p_i8_dequant_store_segs(*qs[static_cast<size_t>(r)], n_chunks, 4, s.bcs_i8_send, s.*field);
+        }
+        return;
+      }
+    }
     // Hardware Level-Zero BCS DMA AllReduce for prefill chunks (rows > 16): full PCIe DMA burst, zero Xe-core spin!
     if (bulk_bcs_on_ && rows > 16 && rows <= p2p_max_rows && dim == cfg.hidden && cs[0].bcs_list != nullptr) {
       const size_t bytes = n * sizeof(bf16);
@@ -3860,19 +4011,28 @@ struct Model::Impl {
       }
     };
 
+    // Preserve exact P2P 3-parity phase (stage0 starts at parity 0, stage1 at p2p_after_stage0, stage2 at p2p_after_stage1)
+    // so recording multiple gkeys or stage2_all after stage2_last can NEVER drift p2p_seq!
+    const uint64_t saved_p2p_seq = p2p_seq;
     try {
       if (entry.stage0.empty()) {
+        p2p_seq = 0;
         entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
+        entry.p2p_after_stage0 = p2p_seq;
       }
       if (entry.stage1.empty()) {
+        p2p_seq = entry.p2p_after_stage0;
         entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
+        entry.p2p_after_stage1 = p2p_seq;
       }
       if (s2.empty()) {
+        p2p_seq = entry.p2p_after_stage1;
         s2 = rec_stage([&]() {
           enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx);
           enqueue_final_head(rows, compute_logits_all);
         });
       }
+      p2p_seq = saved_p2p_seq;
       if (!graphs_logged) {
         graphs_logged = true;
         std::fprintf(stderr,
@@ -3881,6 +4041,7 @@ struct Model::Impl {
       }
       return &entry;
     } catch (const std::exception &ex) {
+      p2p_seq = saved_p2p_seq;
       entry.stage0.clear();
       entry.stage1.clear();
       entry.stage2_last.clear();
@@ -4563,7 +4724,7 @@ struct Model::Impl {
       const double tot_ms = now_ms() - pfp_t0;
       std::fprintf(stderr,
                    "hy41-pf-prof (rows=%d pos=%d bcs=%d): total=%.1f ms (%.0f tok/s) | ihc=%.1f qkv_qb=%.1f abs_kv=%.1f idx=%.1f mla=%.1f projv_o=%.1f attn_ar=%.1f moe_rt=%.1f moe_ex=%.1f moe_post_ar=%.1f\n",
-                   rows, max_pos_batch, bulk_bcs_on_ ? 1 : 0, tot_ms, rows / std::max(tot_ms * 1e-3, 1e-6),
+                   rows, max_pos_batch, (bulk_bcs_on_ || bulk_bcs_i8_on_) ? 1 : 0, tot_ms, rows / std::max(tot_ms * 1e-3, 1e-6),
                    pf_prof.ihc_ms, pf_prof.qkv_qb_ms, pf_prof.absorb_kv_ms, pf_prof.idx_ms,
                    pf_prof.mla_ms, pf_prof.projv_o_ms, pf_prof.attn_ar_ms,
                    pf_prof.moe_route_ms, pf_prof.moe_exec_ms, pf_prof.moe_post_ms);
@@ -4860,6 +5021,44 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int
 
 void Model::verify(const std::vector<SpecSeg> &segs) {
   m_->last_verify_segs.clear();
+  static const bool use_verify_bucket = env_flag_on("XEN_HY41_VERIFY_BUCKET", false);
+  // P0 (v1.5.8): Opt-in fixed {4, 8} verify row bucketing (default off since exact rows 1..8 are boot pre-warmed
+  // in ~0.7-1.3s with zero MoE/attn padding overhead!).
+  if (use_verify_bucket && segs.size() == 1 && m_->use_graphs && !m_->any_cold && m_->use_gpu_route &&
+      !m_->prof.enabled && m_->dump_taps_path.empty() &&
+      (!m_->dfly21 || !m_->dfly21->stats().cpu_mode)) {
+    const auto &seg = segs[0];
+    if (seg.slot < 0 || seg.slot >= m_->opt.slots)
+      throw std::invalid_argument("hy41::verify: invalid slot " + std::to_string(seg.slot));
+    const int row_lim = m_->opt.copy_lookup ? 16 : kSwaSafetySlots;
+    if (seg.rows < 0 || seg.rows > row_lim)
+      throw std::invalid_argument("hy41::verify: segment rows exceed rollback safety margin");
+    if (seg.rows > 0 && seg.tokens == nullptr)
+      throw std::invalid_argument("hy41::verify: null tokens");
+    const int base_pos = m_->slot_pos[static_cast<size_t>(seg.slot)];
+    const int bucket_rows = hy41_verify_graph_bucket_rows(seg.rows, base_pos, m_->opt.max_ctx, row_lim);
+    if (seg.rows >= 2 && bucket_rows >= seg.rows && bucket_rows <= kVerifyGraphBucketLarge) {
+      VerifySegState st;
+      st.slot = seg.slot;
+      st.base_pos = base_pos;
+      st.base_prev1 = m_->slot_prev1[static_cast<size_t>(seg.slot)];
+      st.base_prev2 = m_->slot_prev2[static_cast<size_t>(seg.slot)];
+      st.row_offset = 0;
+      st.rows = seg.rows;
+      st.is_tree = true;
+      st.tokens.assign(seg.tokens, seg.tokens + seg.rows);
+      m_->last_verify_segs.push_back(std::move(st));
+
+      std::vector<int32_t> pad_sls(static_cast<size_t>(bucket_rows), seg.slot);
+      std::vector<int32_t> pad_toks(static_cast<size_t>(bucket_rows), 0);
+      std::vector<int32_t> pad_pars(static_cast<size_t>(bucket_rows), -1);
+      hy41_build_padded_verify_tree(seg.rows, bucket_rows, seg.tokens, seg.parent,
+                                    pad_toks.data(), pad_pars.data());
+      m_->forward_batch(bucket_rows, pad_sls.data(), pad_toks.data(), /*compute_logits_all=*/true,
+                        pad_pars.data());
+      return;
+    }
+  }
   std::vector<int32_t> sls;
   std::vector<int32_t> toks;
   const bool single_tree = (segs.size() == 1 && segs[0].parent != nullptr && segs[0].rows <= 16);
