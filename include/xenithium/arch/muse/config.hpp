@@ -48,6 +48,9 @@ struct Tp2RowPolicy {
 };
 
 bool muse_kv_host_env_on(const char *env_kv_host);
+// XEN_MUSE_PF_KV_STAGE=1: stage the active slot's host-RAM global int8 KV into VRAM for prefill attention.
+// Only takes effect with XEN_MUSE_KV_HOST=1 (host-RAM global KV), --kv int8, and the TP weight split.
+bool muse_pf_kv_stage_on(const char *env_stage, bool kv_host_global, bool kv_i8, bool row_split);
 Tp2RowPolicy resolve_muse_tp2_row_policy(int tp, bool need_col_split, const char *tp2_row_env);
 
 struct QatPolicy {
