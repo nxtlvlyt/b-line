@@ -239,7 +239,7 @@ def test_static_security_and_hygiene():
     # 2. Zero banned substrings (pkill -f, private hosts/paths/IPs)
     low = src.lower()
     check("hygiene: zero pkill references", "pkill" not in low)
-    for forbidden in ("octoserver", "192.168.", "nas.lan", "/mnt/kvssd", "/mnt/nas", "cookbook"):
+    for forbidden in ("octoserver", "192.168.", "nas.lan", "/mnt/kvssd", "/mnt/nas", "cookbook", "cuda", "tier3", "tier-3", "aorus", "victus", "blt3"):
         check("hygiene: zero private string %r in bline-setup.py" % forbidden, forbidden not in low)
 
     # 3. Secret scrubbing helper unit test via importlib
@@ -784,6 +784,68 @@ def test_profile_8_resilience_dryrun_exec_and_catalog_compat(work):
           and good_cards[0]["pci"] == "e20b"
           and good_cards[0]["driver"] == "dxg",
           {"bad": bad_cards, "good": good_cards})
+
+    # 8l. Client / Harness Settings Card across 32K, 64K, 128K, 1M contexts & vision=True vs vision=False
+    host_b580_64 = make_fake_host(work, "p8-card-32k", cards=("e20b",), ram_gib=64)
+    p_c32, d_c32 = run_wizard_json(host_b580_64, answers={"model": "hy41-flash", "vision": "off"})
+    sc_32 = d_c32.get("plan", {}).get("client_settings_card", {})
+    check("P8l (32K, vision=off): client_settings_card computes context_window=32768, max_output_tokens=8192, input_types=['text']",
+          p_c32.returncode == 0
+          and d_c32.get("plan", {}).get("vision", {}).get("enabled") is False
+          and sc_32.get("base_url") == "http://127.0.0.1:8000/v1"
+          and sc_32.get("model_id") == "hy41-flash"
+          and sc_32.get("display_name") == "Hy4.1-Flash (B-Line Local)"
+          and sc_32.get("context_window") == 32768
+          and sc_32.get("max_output_tokens") == 8192
+          and sc_32.get("input_types") == ["text"]
+          and "[ ] Image (off" in sc_32.get("input_types_display", ""),
+          sc_32)
+
+    p_c64, d_c64 = run_wizard_json(host, answers={"model": "hy41-flash", "context": 65536, "vision": "cpu"})
+    sc_64 = d_c64.get("plan", {}).get("client_settings_card", {})
+    check("P8l (64K, vision=cpu): client_settings_card computes context_window=65536, max_output_tokens=16384, input_types=['text','image']",
+          p_c64.returncode == 0
+          and d_c64.get("plan", {}).get("vision", {}).get("enabled") is True
+          and sc_64.get("context_window") == 65536
+          and sc_64.get("max_output_tokens") == 16384
+          and sc_64.get("input_types") == ["text", "image"]
+          and sc_64.get("input_types_display") == "[x] Text  [x] Image",
+          sc_64)
+
+    p_c128, d_c128 = run_wizard_json(
+        host, answers={"model": "qwen4-35b-a3b-int4", "runtime": "docker", "context": 131072, "vision": "gpu"}
+    )
+    sc_128 = d_c128.get("plan", {}).get("client_settings_card", {})
+    check("P8l (128K Docker, vision=gpu): client_settings_card computes port 8001, model_id=qwen4-35b-a3b, context=131072, max_output=32768",
+          p_c128.returncode == 0
+          and sc_128.get("base_url") == "http://127.0.0.1:8001/v1"
+          and sc_128.get("model_id") == "qwen4-35b-a3b"
+          and sc_128.get("display_name") == "Qwen4-35B-A3B (B-Line Local)"
+          and sc_128.get("context_window") == 131072
+          and sc_128.get("max_output_tokens") == 32768
+          and sc_128.get("input_types") == ["text", "image"]
+          and "bline-local" in sc_128.get("api_key", ""),
+          sc_128)
+
+    p_c1m, d_c1m = run_wizard_json(host, answers={"model": "hy41-flash", "context": 1048576, "vision": "off"})
+    sc_1m = d_c1m.get("plan", {}).get("client_settings_card", {})
+    check("P8l (1M, vision=off): client_settings_card computes context_window=1048576, max_output_tokens=32768 (<= ctx//2), input_types=['text']",
+          p_c1m.returncode == 0
+          and sc_1m.get("context_window") == 1048576
+          and sc_1m.get("max_output_tokens") == 32768
+          and sc_1m.get("max_output_tokens") <= sc_1m.get("context_window") // 2
+          and sc_1m.get("input_types") == ["text"],
+          sc_1m)
+
+    p_box_txt = run_wizard(["--dry-run", "--answers", '{"vision":"gpu"}'], host)
+    check("P8l terminal box: prints Client / Harness Settings Card with all 7 fields & bline-ctl.sh connect reminder",
+          p_box_txt.returncode == 0
+          and "Client / Harness Settings Card" in p_box_txt.stdout
+          and "DeepSeek Harness" in p_box_txt.stdout
+          and "Max output tokens" in p_box_txt.stdout
+          and "[x] Text  [x] Image" in p_box_txt.stdout
+          and "scripts/bline-ctl.sh connect" in p_box_txt.stdout,
+          p_box_txt.stdout[-800:])
 
 
 def main():

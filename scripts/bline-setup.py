@@ -69,6 +69,82 @@ _DOCKER_FLAG_ENV = {
     "--vision-bridge": "XEN_VISION_BRIDGE",
 }
 
+_SERVED_MODEL_IDS = {
+    "qwen4-35b-a3b-int4": "qwen4-35b-a3b",
+    "qwen4-35b-a3b-bf16": "qwen4-35b-a3b",
+    "qwen4-35b-a3b-int8": "qwen4-35b-a3b-w8",
+    "qwen38-flash-next-w4a16": "qwen38-flash-next-w4a16-intel",
+    "qwen38-27b-swift15": "qwen38-27b-w4a16",
+    "qwen38-27b-autoround": "qwen38-27b-intel",
+    "swift15-27b-int4-baked": "swift15-27b-int4-baked",
+    "nanbeige43-33b-int4": "nanbeige43-33b",
+    "flint-int4": "flint-int4",
+    "deepseek41-flash-1214-iq": "deepseek-v4.1-flash-1214",
+}
+
+_DISPLAY_NAMES = {
+    "hy41-flash": "Hy4.1-Flash (B-Line Local)",
+    "bline-mini": "B-Line Mini 26B (B-Line Local)",
+    "cascade3": "Cascade-3 30B (B-Line Local)",
+    "muse-glimmer": "Muse-Glimmer 1.5 30B (B-Line Local)",
+    "nemochonk": "NemoChonk-Nano 95B (B-Line Local)",
+    "dory2": "Dory2.0 4B (B-Line Local)",
+    "qwen4-35b-a3b-int4": "Qwen4-35B-A3B (B-Line Local)",
+    "qwen4-35b-a3b-bf16": "Qwen4-35B-A3B (B-Line Local)",
+    "qwen4-35b-a3b-int8": "Qwen4-35B-A3B INT8 (B-Line Local)",
+    "qwen38-flash-next-w4a16": "Qwen3.8-Flash-Next (B-Line Local)",
+    "deepseek41-flash-1214-iq": "DeepSeek-V4.1-Flash (B-Line Local)",
+}
+
+
+def resolve_served_model_id(entry):
+    """Return the /v1/models ID served for `entry` (matching presets & bline-ctl.sh connect)."""
+    mid = str(entry.get("id") or "").strip()
+    return _SERVED_MODEL_IDS.get(mid, mid)
+
+
+def friendly_model_display_name(entry):
+    """Return a concise, human-friendly display name for GUI client forms."""
+    mid = str(entry.get("id") or "").strip()
+    if mid in _DISPLAY_NAMES:
+        return _DISPLAY_NAMES[mid]
+    base = str(entry.get("family") or entry.get("name") or mid).split("(")[0].strip()
+    return "%s (B-Line Local)" % base
+
+
+def compute_recommended_max_output_tokens(context_window):
+    """Compute a safe max_output_tokens default: 8192 (<=32K), 16384 (<=64K), 32768 (>=128K), always <= ctx // 2."""
+    ctx = int(context_window or 32768)
+    if ctx <= 32768:
+        cap = 8192
+    elif ctx <= 65536:
+        cap = 16384
+    else:
+        cap = 32768
+    return max(1024, min(cap, ctx // 2))
+
+
+def build_client_settings_card(entry, api_port, keyfile_display, context_window, vision_enabled):
+    """Build the Copy-Paste Client Settings Card from the wizard's resolved plan (never prints raw secrets)."""
+    ctx = int(context_window)
+    max_out = compute_recommended_max_output_tokens(ctx)
+    vis_on = bool(vision_enabled)
+    inp_types = ["text", "image"] if vis_on else ["text"]
+    inp_disp = "[x] Text  [x] Image" if vis_on else "[x] Text  [ ] Image (off — text only)"
+    port_s = str(api_port)
+    return {
+        "base_url": "http://127.0.0.1:%s/v1" % port_s,
+        "container_client_tip": "http://host.docker.internal:%s/v1 (if your client app runs in another container)" % port_s,
+        "api_key": "(your %s or bline-local)" % keyfile_display,
+        "model_id": resolve_served_model_id(entry),
+        "display_name": friendly_model_display_name(entry),
+        "context_window": ctx,
+        "max_output_tokens": max_out,
+        "vision_enabled": vis_on,
+        "input_types": inp_types,
+        "input_types_display": inp_disp,
+    }
+
 GOALS = (
     ("coding", "Coding & Agentic Tools", "Claude Code, Codex, Cline, tool-calling, and repository editing"),
     ("chat", "General Chat & Reasoning", "Everyday assistant, writing, math, research, and long documents"),
@@ -1682,6 +1758,8 @@ def build_execution_plan(env_info, choices):
 
     serve_sub = (uplan.get("serve_subfolder") if uplan else None) or tier["subfolder"]
     serve_model_path = os.path.join(target_model_dir, serve_sub) if is_unified else target_model_dir
+    served_model_id = resolve_served_model_id(entry)
+    vision_enabled = choices["vision"] in ("gpu", "cpu")
 
     docker_settings_lines = []
     ui_companion_argv = None
@@ -1693,11 +1771,12 @@ def build_execution_plan(env_info, choices):
         docker_kv = {
             "XEN_MODELS_DIR": models_root,
             "XEN_MODEL": serve_model_path,
+            "XEN_SERVED_NAME": served_model_id,
             "XEN_TP": str(tp),
             "XEN_Q38_TP": str(tp),
             "XEN_CONTEXT": str(choices["context"]),
             "XEN_KV": choices["kv"],
-            "XEN_VISION": "1" if choices["vision"] in ("gpu", "cpu") else "0",
+            "XEN_VISION": "1" if vision_enabled else "0",
         }
         if is_unified:
             for addon in resolved_addons:
@@ -1734,6 +1813,7 @@ def build_execution_plan(env_info, choices):
         srv_argv = [
             os.path.join(repo, srv_bin),
             "--model", serve_model_path,
+            "--served-model-name", served_model_id,
             "--tp", str(tp),
             "--kv", choices["kv"],
             "--context", str(choices["context"]),
@@ -1799,10 +1879,12 @@ def build_execution_plan(env_info, choices):
             env_prefix = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(launch_env.items()))
             launch_display = "%s scripts/start-server.sh" % env_prefix
 
-    # Coding tool connect commands
+    # Coding tool connect commands & Copy-Paste Client Settings Card
     connect_cmds = []
     keyfile_display = "./api-key" if choices["runtime"] == "docker" else os.path.join(bline_home, "api-key")
-    api_port = "8001" if (choices["runtime"] == "docker" and choices["web_ui"]) else "8000"
+    default_api_port = "8001" if (choices["runtime"] == "docker" and choices["web_ui"]) else "8000"
+    env_port = os.environ.get("XEN_PORT", "").strip()
+    api_port = env_port if (env_port.isdigit() and 1 <= int(env_port) <= 65535) else default_api_port
     for tool in choices["connect_tools"]:
         if tool == "claude-code":
             connect_cmds.append({
@@ -1810,7 +1892,7 @@ def build_execution_plan(env_info, choices):
                 "argv": None,
                 "display": (
                     "ANTHROPIC_BASE_URL=http://127.0.0.1:%s ANTHROPIC_API_KEY=\"$(cat %s)\" claude --model %s"
-                    % (api_port, shlex.quote(keyfile_display), shlex.quote(mid))
+                    % (api_port, shlex.quote(keyfile_display), shlex.quote(served_model_id))
                 ),
             })
         else:
@@ -1819,6 +1901,14 @@ def build_execution_plan(env_info, choices):
                 "argv": ["bash", os.path.join(repo, ctl_sh), "connect", tool, "--dry-run"],
                 "display": "%s connect %s --dry-run" % (ctl_sh, tool),
             })
+
+    client_settings_card = build_client_settings_card(
+        entry=entry,
+        api_port=api_port,
+        keyfile_display=keyfile_display,
+        context_window=choices["context"],
+        vision_enabled=vision_enabled,
+    )
 
     disk_warning = None
     if env_info["disk_free_gib"] < total_disk_gib:
@@ -1840,6 +1930,7 @@ def build_execution_plan(env_info, choices):
 
     return {
         "model_id": mid,
+        "served_model_id": served_model_id,
         "model_name": entry.get("name", mid),
         "catalog_recommended_model_id": env_info["snapshot"].get("recommended_model_id"),
         "recommended_install_cmd": rec_install_cmd,
@@ -1856,6 +1947,7 @@ def build_execution_plan(env_info, choices):
         "drafter": choices["drafter"],
         "engram": choices["engram"],
         "vision": {
+            "enabled": vision_enabled,
             "mode": choices["vision"],
             "download_gib": choices["vision_download_gib"],
             "vram_gib": est_vision_vram,
@@ -1865,6 +1957,7 @@ def build_execution_plan(env_info, choices):
         "web_ui": choices["web_ui"],
         "web_ui_url": ui_url,
         "key_file": keyfile_display,
+        "client_settings_card": client_settings_card,
         "connect_tools": choices["connect_tools"],
         "connect_commands": connect_cmds,
         "estimates": {
@@ -1945,6 +2038,27 @@ def render_plan_box(plan, style):
         lines.append(style.bold("Coding & Chat Tool Wiring:"))
         for cc in plan["connect_commands"]:
             lines.append("  - %-12s %s" % (cc["tool"] + ":", scrub_secrets(cc["display"])))
+
+    card = plan.get("client_settings_card")
+    if card:
+        card_rows = [
+            ("Base URL", scrub_secrets(card["base_url"])),
+            ("API Key", scrub_secrets(card["api_key"])),
+            ("Model ID", card["model_id"]),
+            ("Display name", card["display_name"]),
+            ("Context window", str(card["context_window"])),
+            ("Max output tokens", str(card["max_output_tokens"])),
+            ("Input types", card["input_types_display"]),
+        ]
+        lines.append("")
+        lines.append(
+            style.box(
+                "Client / Harness Settings Card (DeepSeek Harness, Open WebUI, Cline, Continue, etc.)",
+                card_rows,
+            )
+        )
+        lines.append("  " + style.dim("Container tip : " + scrub_secrets(card["container_client_tip"])))
+        lines.append("  " + style.dim("Auto-connect  : scripts/bline-ctl.sh connect [list|codex|opencode|continue|cline|aider|openwebui]"))
     return "\n".join(lines)
 
 
