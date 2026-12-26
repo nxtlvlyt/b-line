@@ -120,6 +120,10 @@ bool muse_kv_host_env_on(const char *env_kv_host) {
   return env_kv_host && std::string_view(env_kv_host) == "1";
 }
 
+bool muse_pf_kv_stage_on(const char *env_stage, bool kv_host_global, bool kv_i8, bool row_split) {
+  return env_stage && std::string_view(env_stage) == "1" && kv_host_global && kv_i8 && !row_split;
+}
+
 Tp2RowPolicy resolve_muse_tp2_row_policy(int tp, bool need_col_split, const char *tp2_row_env) {
   Tp2RowPolicy p;
   if (tp != 2) return p;

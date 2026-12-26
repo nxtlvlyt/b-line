@@ -223,6 +223,10 @@ struct EngineModel::Impl {
     // --kv int8 (TP1 / TP2 weight split): the full KV is int8 codes + one fp32 scale per (token, KV head)
     std::vector<int8_t *> kv_k8, kv_v8;
     std::vector<float *> kv_ks, kv_vs;
+    // XEN_MUSE_PF_KV_STAGE: one-layer VRAM scratch for the active slot's global int8 KV (prefill attention)
+    uint8_t *kv_pf_k = nullptr, *kv_pf_v = nullptr;
+    float *kv_pf_ks = nullptr, *kv_pf_vs = nullptr;
+    int32_t *kv_pf_pages = nullptr;
     std::vector<uint8_t *> kv_k4, kv_v4;
     std::vector<uint32_t *> kv_ks4, kv_vs4;
     int32_t *picks_d = nullptr;  // verify/decode: the rows' device argmax picks
@@ -285,6 +289,7 @@ struct EngineModel::Impl {
   std::unique_ptr<arch::TpGpuSampler> gpu_sampler;
   std::unique_ptr<MuseKvQsa> kvqsa;
   bool kv_host_global = false;
+  bool kv_pf_stage = false;
   std::vector<std::pair<int, void *>> host_kv_ptrs;
   int fetch_arm = -1;
   int fetch_done = 0;
@@ -966,7 +971,11 @@ struct EngineModel::Impl {
         for (int c = 0; c < C; ++c)
           kernels::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), rows_max, std::max({cfg.hidden, cfg.heads * cfg.head_dim, cfg.intermediate}));
     }
-    { const char *he = std::getenv("XEN_MUSE_KV_HOST"); kv_host_global = (he && std::string(he) == "1" && !row_split); }
+    {
+      const char *he = std::getenv("XEN_MUSE_KV_HOST");
+      kv_host_global = (he && std::string(he) == "1" && !row_split);
+      kv_pf_stage = muse_pf_kv_stage_on(std::getenv("XEN_MUSE_PF_KV_STAGE"), kv_host_global, kv_i8, row_split);
+    }
     kv_alloc();
     scratch_alloc();
     if (!opts.qsa_model.empty()) {
@@ -1818,6 +1827,24 @@ struct EngineModel::Impl {
       fab.compute(static_cast<size_t>(c)).memcpy(S.page_table_glob, ptg.data(), ptg.size() * sizeof(int32_t));
       fab.compute(static_cast<size_t>(c)).memcpy(S.page_table_loc, ptl.data(), ptl.size() * sizeof(int32_t));
       fab.compute(static_cast<size_t>(c)).wait();
+      if (kv_pf_stage) {
+        const size_t pn = static_cast<size_t>(glob_pages) * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
+        const size_t sn = static_cast<size_t>(glob_pages) * 64 * static_cast<size_t>(hkv_l);
+        S.kv_pf_k = alloc<uint8_t>(c, pn);
+        S.kv_pf_v = alloc<uint8_t>(c, pn);
+        S.kv_pf_ks = alloc<float>(c, sn);
+        S.kv_pf_vs = alloc<float>(c, sn);
+        S.kv_pf_pages = alloc<int32_t>(c, static_cast<size_t>(glob_pages));
+        std::vector<int32_t> pf_pt(static_cast<size_t>(glob_pages));
+        for (size_t i = 0; i < pf_pt.size(); ++i) pf_pt[i] = static_cast<int32_t>(i);
+        sycl::queue &pf_q = fab.compute(static_cast<size_t>(c));
+        pf_q.memcpy(S.kv_pf_pages, pf_pt.data(), pf_pt.size() * sizeof(int32_t));
+        pf_q.wait();
+        if (!opts.quiet)
+          std::fprintf(stderr, "muse: prefill KV stage on card %d: %.1f MiB VRAM (%zu pages, XEN_MUSE_PF_KV_STAGE=1)\n", c,
+                       static_cast<double>(pn * 2 + sn * 2 * sizeof(float) + pf_pt.size() * sizeof(int32_t)) / 1048576.0,
+                       static_cast<size_t>(glob_pages));
+      }
     }
   }
   void scratch_alloc() {
@@ -2833,6 +2860,38 @@ struct EngineModel::Impl {
           } else {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
+            // XEN_MUSE_PF_KV_STAGE: a prompt chunk's query blocks each re-read the slot's whole global KV prefix. From
+            // host RAM that is PCIe-bound and grows with depth; copy the used pages once per layer into VRAM scratch
+            // (contiguous, identity page table) and attend there. Host RAM stays the canonical copy.
+            const bool stage_this = kv_pf_stage && kv_i8 && kv_host_global && !local && !rs && !sp.decode_head && !sp.is_tree && cnt > 32;
+            if (stage_this) {
+              const int used_pages = static_cast<int>((pos0_single + cnt + 63) / 64);
+              if (used_pages > 0 && used_pages <= spg && S.kv_pf_k && S.kv_pf_v && S.kv_pf_ks && S.kv_pf_vs && S.kv_pf_pages) {
+                const size_t page_elems = static_cast<size_t>(64) * KVHl * HD;
+                const size_t scale_elems = static_cast<size_t>(64) * KVHl;
+                const size_t page0 = static_cast<size_t>(sp.slot0) * static_cast<size_t>(spg);
+                const size_t kv_off = page0 * page_elems;
+                const size_t ks_off = page0 * scale_elems;
+                const size_t kv_bytes = static_cast<size_t>(used_pages) * page_elems;
+                const size_t ks_bytes = static_cast<size_t>(used_pages) * scale_elems * sizeof(float);
+                auto stage_copy = [&](void *dst, const void *src, size_t bytes) {
+                  constexpr size_t kChunk = 64ull << 20;
+                  for (size_t off = 0; off < bytes; off += kChunk) {
+                    const size_t n = std::min(kChunk, bytes - off);
+                    q.memcpy(static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off, n);
+                  }
+                };
+                stage_copy(S.kv_pf_k, reinterpret_cast<const uint8_t *>(S.kv_k8[static_cast<size_t>(l)]) + kv_off, kv_bytes);
+                stage_copy(S.kv_pf_v, reinterpret_cast<const uint8_t *>(S.kv_v8[static_cast<size_t>(l)]) + kv_off, kv_bytes);
+                stage_copy(S.kv_pf_ks, S.kv_ks[static_cast<size_t>(l)] + ks_off, ks_bytes);
+                stage_copy(S.kv_pf_vs, S.kv_vs[static_cast<size_t>(l)] + ks_off, ks_bytes);
+                gc.k = S.kv_pf_k;
+                gc.v = S.kv_pf_v;
+                gc.ks = S.kv_pf_ks;
+                gc.vs = S.kv_pf_vs;
+                gc.pages = S.kv_pf_pages;
+              }
+            }
             const bool wide_t = sp.is_tree && cnt > 16;
             kernels::GqaTrainedPrefill qplan{};
             const kernels::GqaTrainedPrefill *qplan_ptr = nullptr;
