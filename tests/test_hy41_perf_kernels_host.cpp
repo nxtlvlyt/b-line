@@ -175,7 +175,38 @@ void test_hot_ranker() {
   check(!bad.load(tmp, &err), "corrupted HY41XRC1 rejected by checksum");
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
-  std::printf("[PASS] Hy41HotRanker HY41XRC1 save/load/checksum/Zipf (hit_rate=%.1f%%)\n", hit_ranked * 100.0);
+  // Verify greedy frequency-balanced EP permutation across TP=1,2,3,4!
+  {
+    const auto p1 = ranker.build_balanced_ep_perm(0, 1);
+    check(p1.size() == 512u && p1[0] == 0 && p1[511] == 511, "TP=1 EP perm is identity");
+    Hy41HotRanker empty_ranker(41, 512);
+    const auto pe = empty_ranker.build_balanced_ep_perm(0, 4);
+    check(pe.size() == 512u && pe[0] == 0 && pe[511] == 511, "zero-count layer EP perm is identity");
+
+    for (int tp : {2, 3, 4}) {
+      const double skew_before = ranker.ep_max_to_mean_skew(0, tp, nullptr);
+      const auto perm = ranker.build_balanced_ep_perm(0, tp);
+      const auto perm2 = ranker.build_balanced_ep_perm(0, tp);
+      check(perm == perm2, "build_balanced_ep_perm is deterministic");
+      check(perm.size() == 512u, "EP perm has exact size 512");
+      std::vector<uint8_t> seen(512u, 0u);
+      for (int32_t orig_e : perm) {
+        check(orig_e >= 0 && orig_e < 512 && seen[static_cast<size_t>(orig_e)] == 0u,
+              "EP perm is a strict bijection over [0..511]");
+        seen[static_cast<size_t>(orig_e)] = 1u;
+      }
+      const double skew_after = ranker.ep_max_to_mean_skew(0, tp, &perm);
+      check(skew_before > 1.30, "synthetic Zipf skew before balance > 1.30x");
+      check(skew_after < 1.01, "greedy EP balance crushes skew below 1.01x");
+    }
+    check(hy41_tp_launch_jobs(64, 8, 1) == 64, "TP=1 launch_jobs preserves max_jobs");
+    check(hy41_tp_launch_jobs(64, 8, 2) == 44, "TP=2 launch_jobs caps rows<=8 to 44");
+    check(hy41_tp_launch_jobs(64, 8, 3) == 36, "TP=3 launch_jobs caps rows<=8 to 36");
+    check(hy41_tp_launch_jobs(64, 8, 4) == 32, "TP=4 launch_jobs caps rows<=8 to 32");
+    check(hy41_tp_launch_jobs(16, 8, 4) == 16, "launch_jobs never exceeds max_jobs");
+  }
+  std::printf("[PASS] Hy41HotRanker HY41XRC1 save/load/checksum/Zipf + TP2/3/4 EP balance (hit_rate=%.1f%%)\n",
+              hit_ranked * 100.0);
 }
 
 void test_iq_soa16_and_dequant() {

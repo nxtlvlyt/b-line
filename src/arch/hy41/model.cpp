@@ -1538,6 +1538,10 @@ struct Model::Impl {
                    dyn_prefill_seed_on ? dyn_cfg.prefill_max_promote : 0,
                    cs[0].dyn_streamer.active() ? "L0-BCS-async" : "SYCL-queue");
     }
+    if (cw[0].used_ep_balance) {
+      std::fprintf(stderr, "hy41: ep_balance=hy41.xrc (TP=%d mean max/ideal skew %.4fx -> %.4fx)\n",
+                   tp, cw[0].ep_skew_before, cw[0].ep_skew_after);
+    }
     std::fprintf(stderr,
                  "hy41: loaded TP=%d (EP experts/card=%d, hot_vram=%d, cold_ram=%d, hot_ranker=%s[%.1f%%], "
                  "dense=%s, experts=%s, cpu_moe=%s, pf_bcs_stream=%s, p2p_ar=%s, graphs=%s) in %.2fs | "
@@ -3929,13 +3933,15 @@ struct Model::Impl {
       }
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
       const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
+      static const bool tight_slots = env_flag_on("XEN_HY41_TIGHT_SLOTS", true);
+      const int launch_jobs = tight_slots ? hy41_tp_launch_jobs(max_jobs, rows, tp) : max_jobs;
       if (!layer_has_iq) {
         if (lw.int4_is_soa16) {
           k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                                        lat_ptr, s.jobs_dev, cfg.swiglu_limit,
                                                        s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
                                                        /*max_nt_hint=*/std::min(rows, 8), /*out_row_stride=*/post_stride,
-                                                       cfg.hadamard_block);
+                                                       cfg.hadamard_block, launch_jobs);
         } else {
           k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                              lat_ptr, s.jobs_dev, cfg.swiglu_limit,
@@ -3948,7 +3954,7 @@ struct Model::Impl {
                                             need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                                             cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
                                             /*max_nt_hint=*/std::min(rows, 8), lw.int4_is_soa16, /*out_row_stride=*/post_stride,
-                                            cfg.hadamard_block);
+                                            cfg.hadamard_block, launch_jobs);
       }
     }
   }

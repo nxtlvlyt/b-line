@@ -79,12 +79,20 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
                                              float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8,
                                              int hadamard_block = 0);
 
+// Tight TP-aware persistent job-slot grid cap (preserves full max_jobs capacity via persistent loop).
+inline int hy41_tp_launch_jobs(int max_jobs, int rows, int tp) {
+  if (max_jobs <= 0 || tp <= 1) return max_jobs;
+  const int cap = (rows <= 8) ? (tp >= 4 ? 32 : (tp == 3 ? 36 : 44))
+                              : (tp >= 4 ? 56 : (tp == 3 ? 64 : 80));
+  return (max_jobs < cap) ? max_jobs : cap;
+}
+
 void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
                                                   const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                                   const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                                   float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                                   bf16 *lat_out_bf16, int max_nt_hint = 8, int out_row_stride = 0,
-                                                  int hadamard_block = 0);
+                                                  int hadamard_block = 0, int launch_jobs = 0);
 
 // M=16 Single-Read-Per-Expert Grouped XMX MoE Prefill (reads each 3.65 MiB expert ONCE per 16 tokens -> 2x faster MoE prefill!)
 struct Hy41Int4PrefillJob {
@@ -297,7 +305,7 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          bf16 *lat_out_bf16, int max_nt_hint = 8,
                                          bool int4_soa16 = false, int out_row_stride = 0,
-                                         int hadamard_block = 0);
+                                         int hadamard_block = 0, int launch_jobs = 0);
 
 // M=32 Cooperative-SLM XMX prefill job for Wave 2 IQ (IQ3_S / IQ2_S / IQ2_XXS) & mixed (INT4/IQ) experts.
 // Reads & decodes every IQ superblock ONCE per 32 tokens (4x fewer weight reads & grid gathers vs M=8).

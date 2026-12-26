@@ -158,6 +158,9 @@ struct CardWeights {
   size_t vram_weights_bytes = 0;
   size_t host_cold_expert_bytes = 0;
   bool used_hot_ranker = false;
+  bool used_ep_balance = false;
+  double ep_skew_before = 1.0;
+  double ep_skew_after = 1.0;
   bool used_dense_i8 = false;
   double avg_hot_hit_rate = 1.0;
   bool has_any_iq_experts = false;

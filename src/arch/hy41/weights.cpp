@@ -197,6 +197,15 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
   }
   double hit_rate_sum = 0.0;
   int hit_rate_cnt = 0;
+  double ep_skew_before_sum = 0.0;
+  double ep_skew_after_sum = 0.0;
+  int ep_balance_cnt = 0;
+  const bool ep_balance_opt = []() {
+    const char *v = std::getenv("XEN_HY41_EP_BALANCE");
+    if (!v || !*v) return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "no") != 0;
+  }();
 
   auto up_bf16 = [&](const std::vector<uint16_t> &v) -> bf16 * {
     bf16 *p = out.alloc_dev<bf16>(v.size());
@@ -626,7 +635,33 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                                 cfg.hidden, di);
       lw.post_fc2_norm = up_bf16(read_bf16_vec(ck, mp + ".post_fc2_norm.weight"));
     } else {
-      lw.router_bias = up_f32(read_f32_tensor(ck, mp + ".gate.e_score_correction_bias"));
+      const int moe_lid = lid - cfg.first_k_dense_replace;
+      std::vector<int32_t> ep_perm;
+      const bool ep_balanced = (tp > 1) && ep_balance_opt && (hot_ranker != nullptr) &&
+                               (moe_lid >= 0) && (moe_lid < hot_ranker->n_layers()) &&
+                               (hot_ranker->n_experts() == cfg.n_routed_experts) &&
+                               (hot_ranker->layer_total(moe_lid) > 0ull);
+      if (ep_balanced) {
+        ep_perm = hot_ranker->build_balanced_ep_perm(moe_lid, tp);
+        ep_skew_before_sum += hot_ranker->ep_max_to_mean_skew(moe_lid, tp, nullptr);
+        ep_skew_after_sum += hot_ranker->ep_max_to_mean_skew(moe_lid, tp, &ep_perm);
+        ep_balance_cnt += 1;
+        out.used_ep_balance = true;
+      }
+      auto map_ckpt_expert = [&](int32_t new_e) -> int32_t {
+        return ep_balanced ? ep_perm[static_cast<size_t>(new_e)] : new_e;
+      };
+      {
+        auto rb = read_f32_tensor(ck, mp + ".gate.e_score_correction_bias");
+        if (ep_balanced && static_cast<int>(rb.size()) == cfg.n_routed_experts) {
+          std::vector<float> rb_perm(rb.size());
+          for (int e = 0; e < cfg.n_routed_experts; ++e) {
+            rb_perm[static_cast<size_t>(e)] = rb[static_cast<size_t>(ep_perm[static_cast<size_t>(e)])];
+          }
+          rb.swap(rb_perm);
+        }
+        lw.router_bias = up_f32(rb);
+      }
       // Fused [router_w (512) ; routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)]
       // -> 1 single Q8_G32 VNNI launch (-41 launches/step, 0 extra VRAM via zero-copy views)!
       // Fused [routed_up_proj (1536) | TP-sharded shared_down (si)] -> 1 launch instead of 2 + AddTo! (0 extra VRAM!)
@@ -634,7 +669,18 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         const int si = cfg.moe_intermediate / tp;
         const int s0 = rank * si;
         lw.shared_inter_local = si;
-        const auto router_mat = read_bf16_vec(ck, mp + ".gate.weight");
+        auto router_mat = read_bf16_vec(ck, mp + ".gate.weight");
+        if (ep_balanced && router_mat.size() == static_cast<size_t>(cfg.n_routed_experts) * static_cast<size_t>(cfg.hidden)) {
+          std::vector<uint16_t> rm_perm(router_mat.size());
+          const size_t row_elems = static_cast<size_t>(cfg.hidden);
+          for (int e = 0; e < cfg.n_routed_experts; ++e) {
+            const int orig_e = ep_perm[static_cast<size_t>(e)];
+            std::memcpy(rm_perm.data() + static_cast<size_t>(e) * row_elems,
+                        router_mat.data() + static_cast<size_t>(orig_e) * row_elems,
+                        row_elems * sizeof(uint16_t));
+          }
+          router_mat.swap(rm_perm);
+        }
         auto rd_mat = read_bf16_linear(ck, mp + ".routed_expert_down_proj");
         auto full_sg = read_bf16_linear(ck, mp + ".shared_experts.gate_proj");
         auto full_su = read_bf16_linear(ck, mp + ".shared_experts.up_proj");
@@ -728,18 +774,42 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       lw.hot_experts = hot_e;
 
       // Determine hot/cold expert placement (via Hy41HotRanker if available and cold_e > 0!)
-      const int moe_lid = lid - 1;
       Hy41HotPlacement place;
       const bool use_ranker = (hot_ranker != nullptr) && (cold_e > 0) && (moe_lid >= 0) && (moe_lid < hot_ranker->n_layers());
       if (use_ranker) {
-        place = hot_ranker->build_placement(moe_lid, er.begin, e_local, hot_e);
-        if (static_cast<int>(place.local_global_to_slot.size()) != e_local ||
-            static_cast<int>(place.slot_to_global.size()) != e_local) {
-          throw std::runtime_error("hy41: hot_ranker placement size mismatch");
+        if (!ep_balanced) {
+          place = hot_ranker->build_placement(moe_lid, er.begin, e_local, hot_e);
+          if (static_cast<int>(place.local_global_to_slot.size()) != e_local ||
+              static_cast<int>(place.slot_to_global.size()) != e_local) {
+            throw std::runtime_error("hy41: hot_ranker placement size mismatch");
+          }
+          hit_rate_sum += hot_ranker->hot_hit_rate(moe_lid, place);
+        } else {
+          // Under EP-balanced permutation, rank local experts by their mapped checkpoint route frequency.
+          place.e_begin = er.begin;
+          place.e_local = e_local;
+          place.hot_experts = hot_e;
+          place.slot_to_global.resize(static_cast<size_t>(e_local));
+          for (int i = 0; i < e_local; ++i) place.slot_to_global[static_cast<size_t>(i)] = er.begin + i;
+          std::stable_sort(place.slot_to_global.begin(), place.slot_to_global.end(), [&](int32_t a, int32_t b) {
+            const uint64_t ca = hot_ranker->count(moe_lid, map_ckpt_expert(a));
+            const uint64_t cb = hot_ranker->count(moe_lid, map_ckpt_expert(b));
+            if (ca != cb) return ca > cb;
+            return a < b;
+          });
+          place.local_global_to_slot.assign(static_cast<size_t>(e_local), -1);
+          uint64_t tot_c = 0ull, hot_c = 0ull;
+          for (int s = 0; s < e_local; ++s) {
+            const int32_t new_e = place.slot_to_global[static_cast<size_t>(s)];
+            place.local_global_to_slot[static_cast<size_t>(new_e - er.begin)] = s;
+            const uint64_t c = hot_ranker->count(moe_lid, map_ckpt_expert(new_e));
+            tot_c += c;
+            if (s < hot_e) hot_c += c;
+          }
+          hit_rate_sum += (tot_c > 0ull) ? (static_cast<double>(hot_c) / static_cast<double>(tot_c)) : 1.0;
         }
         lw.local_to_slot = place.local_global_to_slot;
         out.used_hot_ranker = true;
-        hit_rate_sum += hot_ranker->hot_hit_rate(moe_lid, place);
         hit_rate_cnt += 1;
       } else {
         lw.local_to_slot.resize(static_cast<size_t>(e_local));
@@ -763,7 +833,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         }
         if (keep_all_host_experts && cold_e > 0) {
           std::vector<int32_t> all_ids(static_cast<size_t>(e_local));
-          for (int i = 0; i < e_local; ++i) all_ids[static_cast<size_t>(i)] = er.begin + i;
+          for (int i = 0; i < e_local; ++i) all_ids[static_cast<size_t>(i)] = map_ckpt_expert(er.begin + i);
           const auto all_exp = load_hy41_layer_experts_host(
               ck, lid, all_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
           lw.host_all_experts = true;
@@ -864,7 +934,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           continue;
         }
         if (hot_e > 0) {
-          std::vector<int32_t> hot_ids(place.slot_to_global.begin(), place.slot_to_global.begin() + hot_e);
+          std::vector<int32_t> hot_ids(static_cast<size_t>(hot_e));
+          for (int s = 0; s < hot_e; ++s) hot_ids[static_cast<size_t>(s)] = map_ckpt_expert(place.slot_to_global[static_cast<size_t>(s)]);
           const auto host_exp = load_hy41_layer_experts_host(
               ck, lid, hot_ids, cfg.moe_hidden, cfg.moe_intermediate);
           if (hy41_fmt_is_iq(lw.gu_fmt)) {
@@ -909,7 +980,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           }
         }
         if (cold_e > 0) {
-          std::vector<int32_t> cold_ids(place.slot_to_global.begin() + hot_e, place.slot_to_global.end());
+          std::vector<int32_t> cold_ids(static_cast<size_t>(cold_e));
+          for (int c = 0; c < cold_e; ++c) cold_ids[static_cast<size_t>(c)] = map_ckpt_expert(place.slot_to_global[static_cast<size_t>(hot_e + c)]);
           const auto cold_exp = load_hy41_layer_experts_host(
               ck, lid, cold_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
           if (hy41_fmt_is_iq(lw.gu_fmt)) {
@@ -946,7 +1018,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       const uint64_t dn_pk_per_e = ti_dnp.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
       const uint64_t dn_sc_per_e = ti_dns.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
 
-      if (!use_ranker && !(keep_all_host_experts && cold_e > 0)) {
+      if (!ep_balanced && !use_ranker && !(keep_all_host_experts && cold_e > 0)) {
         if (hot_e > 0) {
           const auto gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(hot_e) * gu_pk_per_e);
           const auto gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(hot_e) * gu_sc_per_e);
@@ -993,10 +1065,34 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           std::memcpy(lw.dn_scale_host, dns.data(), dns.size());
         }
       } else {
-        const auto all_gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(e_local) * gu_pk_per_e);
-        const auto all_gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(e_local) * gu_sc_per_e);
-        const auto all_dnp = read_raw_slice(ck, ti_dnp, static_cast<uint64_t>(er.begin) * dn_pk_per_e, static_cast<uint64_t>(e_local) * dn_pk_per_e);
-        const auto all_dns = read_raw_slice(ck, ti_dns, static_cast<uint64_t>(er.begin) * dn_sc_per_e, static_cast<uint64_t>(e_local) * dn_sc_per_e);
+        std::vector<uint8_t> all_gup, all_gus, all_dnp, all_dns;
+        if (!ep_balanced) {
+          all_gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(e_local) * gu_pk_per_e);
+          all_gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(e_local) * gu_sc_per_e);
+          all_dnp = read_raw_slice(ck, ti_dnp, static_cast<uint64_t>(er.begin) * dn_pk_per_e, static_cast<uint64_t>(e_local) * dn_pk_per_e);
+          all_dns = read_raw_slice(ck, ti_dns, static_cast<uint64_t>(er.begin) * dn_sc_per_e, static_cast<uint64_t>(e_local) * dn_sc_per_e);
+        } else {
+          // Read only this rank's e_local mapped checkpoint experts in ascending file-offset order for fast SSD I/O!
+          all_gup.resize(static_cast<size_t>(e_local) * gu_pk_per_e);
+          all_gus.resize(static_cast<size_t>(e_local) * gu_sc_per_e);
+          all_dnp.resize(static_cast<size_t>(e_local) * dn_pk_per_e);
+          all_dns.resize(static_cast<size_t>(e_local) * dn_sc_per_e);
+          std::vector<std::pair<int32_t, int>> read_order(static_cast<size_t>(e_local));
+          for (int loc = 0; loc < e_local; ++loc) {
+            read_order[static_cast<size_t>(loc)] = {ep_perm[static_cast<size_t>(er.begin + loc)], loc};
+          }
+          std::sort(read_order.begin(), read_order.end());
+          for (const auto &[orig_e, loc] : read_order) {
+            const auto gup1 = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(orig_e) * gu_pk_per_e, gu_pk_per_e);
+            const auto gus1 = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(orig_e) * gu_sc_per_e, gu_sc_per_e);
+            const auto dnp1 = read_raw_slice(ck, ti_dnp, static_cast<uint64_t>(orig_e) * dn_pk_per_e, dn_pk_per_e);
+            const auto dns1 = read_raw_slice(ck, ti_dns, static_cast<uint64_t>(orig_e) * dn_sc_per_e, dn_sc_per_e);
+            std::memcpy(all_gup.data() + static_cast<size_t>(loc) * gu_pk_per_e, gup1.data(), gu_pk_per_e);
+            std::memcpy(all_gus.data() + static_cast<size_t>(loc) * gu_sc_per_e, gus1.data(), gu_sc_per_e);
+            std::memcpy(all_dnp.data() + static_cast<size_t>(loc) * dn_pk_per_e, dnp1.data(), dn_pk_per_e);
+            std::memcpy(all_dns.data() + static_cast<size_t>(loc) * dn_sc_per_e, dns1.data(), dn_sc_per_e);
+          }
+        }
         if (hot_e > 0) {
           std::vector<uint8_t> h_gup(static_cast<size_t>(hot_e) * gu_pk_per_e);
           std::vector<uint8_t> h_gus(static_cast<size_t>(hot_e) * gu_sc_per_e);
@@ -1066,6 +1162,10 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     }
   }
   if (hit_rate_cnt > 0) out.avg_hot_hit_rate = hit_rate_sum / static_cast<double>(hit_rate_cnt);
+  if (ep_balance_cnt > 0) {
+    out.ep_skew_before = ep_skew_before_sum / static_cast<double>(ep_balance_cnt);
+    out.ep_skew_after = ep_skew_after_sum / static_cast<double>(ep_balance_cnt);
+  }
 }
 
 }  // namespace xenithium::arch::hy41

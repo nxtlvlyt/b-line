@@ -1815,6 +1815,82 @@ double Hy41HotRanker::hot_hit_rate(int moe_layer, const Hy41HotPlacement &placem
   return total > 0 ? static_cast<double>(hot) / static_cast<double>(total) : 0.0;
 }
 
+std::vector<int32_t> Hy41HotRanker::build_balanced_ep_perm(int moe_layer, int tp) const {
+  std::vector<int32_t> perm(static_cast<size_t>(std::max(0, n_experts_)));
+  for (int e = 0; e < n_experts_; ++e) perm[static_cast<size_t>(e)] = e;
+  if (tp <= 1 || n_experts_ <= 0 || moe_layer < 0 || moe_layer >= n_layers_ || layer_total(moe_layer) == 0ull) {
+    return perm;
+  }
+
+  // Exact same capacity partitioning as Config::split_range(n_experts_, r, tp).
+  const int base = n_experts_ / tp;
+  const int rem = n_experts_ % tp;
+  std::vector<int> rank_begin(static_cast<size_t>(tp), 0);
+  std::vector<int> rank_cap(static_cast<size_t>(tp), 0);
+  for (int r = 0; r < tp; ++r) {
+    rank_cap[static_cast<size_t>(r)] = base + (r < rem ? 1 : 0);
+    rank_begin[static_cast<size_t>(r)] = r * base + std::min(r, rem);
+  }
+
+  // Sort original expert IDs deterministically by descending empirical route count (tie-break: ascending orig_e).
+  std::vector<int32_t> order(static_cast<size_t>(n_experts_));
+  for (int e = 0; e < n_experts_; ++e) order[static_cast<size_t>(e)] = e;
+  std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+    const uint64_t ca = count(moe_layer, a);
+    const uint64_t cb = count(moe_layer, b);
+    if (ca != cb) return ca > cb;
+    return a < b;
+  });
+
+  // Longest-Processing-Time (LPT) greedy min-load assignment across ranks respecting exact rank capacities.
+  std::vector<uint64_t> rank_load(static_cast<size_t>(tp), 0ull);
+  std::vector<int> rank_fill(static_cast<size_t>(tp), 0);
+  for (int32_t orig_e : order) {
+    int best_r = -1;
+    uint64_t best_load = UINT64_MAX;
+    int best_fill = INT32_MAX;
+    for (int r = 0; r < tp; ++r) {
+      if (rank_fill[static_cast<size_t>(r)] >= rank_cap[static_cast<size_t>(r)]) continue;
+      const uint64_t ld = rank_load[static_cast<size_t>(r)];
+      const int fl = rank_fill[static_cast<size_t>(r)];
+      if (ld < best_load || (ld == best_load && fl < best_fill)) {
+        best_load = ld;
+        best_fill = fl;
+        best_r = r;
+      }
+    }
+    const int new_e = rank_begin[static_cast<size_t>(best_r)] + rank_fill[static_cast<size_t>(best_r)];
+    perm[static_cast<size_t>(new_e)] = orig_e;
+    rank_fill[static_cast<size_t>(best_r)] += 1;
+    rank_load[static_cast<size_t>(best_r)] += count(moe_layer, orig_e);
+  }
+  return perm;
+}
+
+double Hy41HotRanker::ep_max_to_mean_skew(int moe_layer, int tp, const std::vector<int32_t> *perm) const {
+  if (tp <= 1 || n_experts_ <= 0 || moe_layer < 0 || moe_layer >= n_layers_) return 1.0;
+  const uint64_t tot = layer_total(moe_layer);
+  if (tot == 0ull) return 1.0;
+  const int base = n_experts_ / tp;
+  const int rem = n_experts_ % tp;
+  uint64_t max_load = 0ull;
+  for (int r = 0; r < tp; ++r) {
+    const int cnt = base + (r < rem ? 1 : 0);
+    const int beg = r * base + std::min(r, rem);
+    uint64_t ld = 0ull;
+    for (int i = 0; i < cnt; ++i) {
+      const int new_e = beg + i;
+      const int orig_e = (perm && static_cast<int>(perm->size()) == n_experts_)
+                             ? (*perm)[static_cast<size_t>(new_e)]
+                             : new_e;
+      ld += count(moe_layer, orig_e);
+    }
+    if (ld > max_load) max_load = ld;
+  }
+  const double mean_load = static_cast<double>(tot) / static_cast<double>(tp);
+  return (mean_load > 0.0) ? (static_cast<double>(max_load) / mean_load) : 1.0;
+}
+
 namespace {
 struct XrcHeader {
   uint32_t magic;

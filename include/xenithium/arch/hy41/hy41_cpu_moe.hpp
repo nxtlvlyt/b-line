@@ -124,6 +124,15 @@ class Hy41HotRanker {
   // Estimate fraction of recorded routes captured in VRAM by `placement`.
   double hot_hit_rate(int moe_layer, const Hy41HotPlacement &placement) const;
 
+  // Greedy frequency-balanced EP permutation across `tp` ranks for `moe_layer`:
+  //   returns perm[new_e] = orig_e (length == n_experts_, bijection of [0..n_experts_-1])
+  //   so each rank's contiguous range Config::split_range(n_experts_, r, tp) gets equalized route load.
+  //   Returns identity [0..n_experts_-1] when tp <= 1 or layer_total(moe_layer) == 0.
+  std::vector<int32_t> build_balanced_ep_perm(int moe_layer, int tp) const;
+
+  // Max-rank-load / mean-rank-load skew ratio (>= 1.0) across `tp` ranks (optionally under `perm`).
+  double ep_max_to_mean_skew(int moe_layer, int tp, const std::vector<int32_t> *perm = nullptr) const;
+
   // Save/load validated binary profile (`hy41.xrc`) with FNV-1a 64-bit checksum.
   bool save(const std::string &path, std::string *err = nullptr) const;
   bool load(const std::string &path, std::string *err = nullptr);
