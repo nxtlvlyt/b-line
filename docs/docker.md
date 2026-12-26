@@ -8,13 +8,13 @@ only the kernel driver (`xe`, Linux 7.0+) and `/dev/dri`. This is also the suppo
 `glibc 2.39` cannot install the oneAPI 2026.2+ apt packages directly (and Docker does not touch host oneAPI). On Windows 11 under WSL2, see [wsl.md](wsl.md).
 
 **Status:** the recipe is prepared and tested offline (`tests/install/test-docker.py`); the image itself is published by
-the release CI (`ci/release-artifacts.yml`, moving into `.github/workflows/` in a follow-up) once enabled on release tags. Nothing is published
+`.github/workflows/docker-image.yml` (on `v*` release tags and manual dispatch) to `ghcr.io/nxtlvlyt/b-line:latest` and `:<tag>`. Nothing is published
 from a development checkout. Until a tag exists, `pull` has nothing to fetch: build locally instead (below).
 
 ## Pull and run
 
 ```
-scripts/docker.sh pull                  # fetch ghcr.io/nxtlvlyt/b-line:v1.0.0 (no local compile)
+scripts/docker.sh pull                  # fetch ghcr.io/nxtlvlyt/b-line:latest (no local compile)
 scripts/docker.sh up -d server          # the OpenAI-compatible server, settings from ./server.env
 scripts/docker.sh logs -f server        # load progress; "serving on http://..." when ready
 scripts/docker.sh down                  # stop it (releases the cards)
@@ -28,7 +28,7 @@ Put the model where `server.env` points ([install.md](install.md), or `scripts/d
 `compose.yaml` uses the prebuilt image by default; `XEN_IMAGE` overrides the name (any tag or registry):
 
 ```
-XEN_IMAGE=ghcr.io/nxtlvlyt/b-line:v1.0.0-rc1 scripts/docker.sh pull
+XEN_IMAGE=ghcr.io/nxtlvlyt/b-line:v1.5.7 scripts/docker.sh pull
 ```
 
 ## The Web UI (optional)
@@ -83,10 +83,12 @@ scripts/docker.sh up -d server
 - The image carries the OCI labels: title `B-Line`, description `B-Line, built on Niluthon's Xenithium`, source
   `https://github.com/nxtlvlyt/b-line`, license `Apache-2.0`, version = the release tag (the `XEN_BUILD_REV` build arg),
   and `org.xenithium=1` (the "containers hold the cards" checks skip them).
-- The release CI (`ci/release-artifacts.yml`, moving into `.github/workflows/` in a follow-up, on `v*` tags) packs the two prebuilt engine tarballs
-  (`bmg`: e223,e222,e211 and `b60`: e211, with `SHA256SUMS` and the manifest check), uploads them to the release, builds
-  this image and pushes `ghcr.io/nxtlvlyt/b-line:<tag>` (and `:latest` on non-prerelease tags) with the runner's own
-  `GITHUB_TOKEN`. No secret is stored in the repository; see [releasing.md](releasing.md) for the engine tarballs.
+- `.github/workflows/docker-image.yml` (on `v*` tags and `workflow_dispatch`) builds this runtime image on
+  `ubuntu-latest`, checks its OCI labels, `LICENSE`/`NOTICE`, `build/bline-server`, and `python3 -I scripts/bline-ui.py --help`,
+  and pushes `ghcr.io/nxtlvlyt/b-line:<tag>` (and `:latest` on non-prerelease tags) using the runner's own `GITHUB_TOKEN`.
+  `ci/release-artifacts.yml` also pairs the self-hosted engine tarball build (`bmg`: e223,e222,e211 and `b60`: e211, with
+  `SHA256SUMS` and the manifest check) with the same image build. No secret is stored in the repository; see
+  [releasing.md](releasing.md) for the engine tarballs.
 
 **Credit:** B-Line, built on Niluthon's Xenithium (Apache-2.0; the upstream project and its license are in `NOTICE`).
 Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream).

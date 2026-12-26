@@ -1,0 +1,134 @@
+# Prebuilt GHCR runtime Docker image (docs/docker.md):
+# - On pushed v* tags: builds docker/Dockerfile (--target runtime), runs host ctest gates inside the build stage,
+#   checks OCI labels, LICENSE/NOTICE, build/bline-server, and python3 -I scripts/bline-ui.py --help, then publishes
+#   ghcr.io/nxtlvlyt/b-line:<tag> (and :latest on non-prerelease tags).
+# - On manual workflow_dispatch: builds and validates any requested tag (defaulting to the ref name), and publishes
+#   to ghcr.io ONLY when publish=true.
+# Runs strictly on GitHub-hosted ubuntu-latest with the runner's own GITHUB_TOKEN (zero stored secrets).
+name: docker image
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to build (e.g. v1.5.7; empty uses the checked-out ref name)'
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: 'Push built image to ghcr.io/nxtlvlyt/b-line (and :latest for non-prerelease tags)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nxtlvlyt/b-line
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  docker-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve tag and publish mode
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-${REF_NAME}}"
+          if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "invalid image tag: $tag" >&2
+            exit 1
+          fi
+          should_publish="false"
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            should_publish="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH" == "true" ]]; then
+            should_publish="true"
+          fi
+          echo "IMAGE_TAG=${tag}" >> "${GITHUB_ENV}"
+          echo "SHOULD_PUBLISH=${should_publish}" >> "${GITHUB_ENV}"
+          echo "Resolved IMAGE_TAG=${tag} SHOULD_PUBLISH=${should_publish}"
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost || true
+          docker system prune -af || true
+          df -h
+      - name: Build the runtime image
+        run: |
+          set -euo pipefail
+          docker build -f docker/Dockerfile --target runtime \
+            --progress=plain \
+            --build-arg "XEN_BUILD_REV=${IMAGE_TAG}" \
+            --build-arg "XEN_LINK_JOBS=2" \
+            --tag "${IMAGE}:${IMAGE_TAG}" .
+          df -h
+      - name: Check the OCI labels, LICENSE/NOTICE, and binaries
+        run: |
+          set -euo pipefail
+          img="${IMAGE}:${IMAGE_TAG}"
+          docker image inspect --format '{{json .Config.Labels}}' "$img" > labels.json
+          python3 -I - "${IMAGE_TAG}" <<'PY'
+          import json, sys
+          labels = json.load(open("labels.json"))
+          want = {
+              "org.opencontainers.image.title": "B-Line",
+              "org.opencontainers.image.description": "B-Line, built on Niluthon's Xenithium",
+              "org.opencontainers.image.source": "https://github.com/nxtlvlyt/b-line",
+              "org.opencontainers.image.licenses": "Apache-2.0",
+              "org.opencontainers.image.version": sys.argv[1],
+              "org.xenithium": "1",
+          }
+          bad = False
+          for k, v in sorted(want.items()):
+              got = labels.get(k)
+              if got != v:
+                  bad = True
+                  print("label %s: got %r, want %r" % (k, got, v))
+          if bad:
+              sys.exit(1)
+          print("all six labels are the expected values")
+          PY
+          docker run --rm --entrypoint /bin/sh "$img" -c 'test -s /opt/xenithium/LICENSE && test -s /opt/xenithium/NOTICE && test -x /opt/xenithium/build/bline-server && test -x /opt/xenithium/build/xenithium-server && echo "LICENSE, NOTICE, and bline-server ship in the image"'
+      - name: Check the Web UI runs in the image (python3 + bline-ui.py)
+        run: |
+          set -euo pipefail
+          img="${IMAGE}:${IMAGE_TAG}"
+          docker run --rm --entrypoint python3 "$img" -I scripts/bline-ui.py --help >/dev/null && echo "python3 + bline-ui.py OK"
+      - name: Log in to ghcr.io
+        if: env.SHOULD_PUBLISH == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+      - name: Push the image
+        if: env.SHOULD_PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          tag="${IMAGE_TAG}"
+          docker push "${IMAGE}:${tag}"
+          case "$tag" in
+            v*-*)
+              echo "tag $tag carries a pre-release suffix: pushing it only, no :latest"
+              ;;
+            v*)
+              docker tag "${IMAGE}:${tag}" "${IMAGE}:latest"
+              docker push "${IMAGE}:latest"
+              ;;
+            *)
+              echo "tag $tag is not a v* release tag: pushing it only, no :latest"
+              ;;
+          esac
