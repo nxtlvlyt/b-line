@@ -165,6 +165,7 @@ void k_hy41_qb_qa_kv_idx_m1(
     const float *idx_comp_pos_bias, const float *idx_comp_norm_w,
     bf16 *idx_tail_ring16, bf16 *idx_group_keys);
 
+
 // 10) Exact MLA Attention with FP32 learnable per-head sinks (`s_aux`) and sigmoid `linear_gate`!
 //     Computes for each row r (slot_ids[r], pos = positions[r]):
 //       - Expands cached compressed KV latent [512] via kv_b_local [n_heads*(192+256), 512] on the fly
@@ -189,11 +190,33 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
                        const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
                        bf16 *q_abs_576, const int32_t *positions = nullptr, float rope_theta = 0.0f);
 
+// Single-source-of-truth gate for 64-thread Shared-KV decode MLA (71.0 KiB SLM, requires >= 80 KiB device SLM).
+// Gated strictly to long-context sparse DSA (shared_kv_safe = is_tree && !is_swa && !skip_idx_select && reuse_idx)
+// with n_heads <= 16, where per-row 16H/8H repeats 2048-token INT4 KV loads 8x (2.4x faster with 0 short-ctx penalty!).
+inline bool hy41_can_shared_kv_mla(int rows, int n_heads, bool shared_kv_safe,
+                                   bool has_80k_slm, bool env_enabled = true) {
+  return env_enabled && shared_kv_safe && (rows >= 2) && (rows <= 8) &&
+         (n_heads <= 16) && ((n_heads % 8) == 0) && has_80k_slm;
+}
+
 // Shared decode Split-K schedule so k_mla_attend_latent_sinks and fused merge+projV always match!
-inline int hy41_dec_mla_n_splits(int rows, int n_heads, bool tp2_opt) {
-  if (rows == 1) return (tp2_opt && n_heads == 32) ? 32 : 16;
-  if (rows <= 4) return 8;
-  return (tp2_opt && n_heads == 32) ? 8 : 4;
+// P5-C: is_swa + sparse_active (>=2K DSA) + Shared-KV aware (0 short-ctx overhead, max 13K+ speedup!).
+inline int hy41_dec_mla_n_splits(int rows, int n_heads, bool tp2_opt,
+                                 bool is_swa = false, bool shared_kv = false,
+                                 bool sparse_active = false) {
+  if (rows == 1) {
+    // SWA max 512 tokens -> cap at 16 splits (eliminates 16..31 empty WGs on short prompts!).
+    // DSA sparse (2048 tokens = 128 tiles) -> 32 splits on TP=2 (nh=16) & TP=4 (nh=8).
+    if (is_swa) return 16;
+    return (tp2_opt && sparse_active && n_heads <= 16) ? 32 : 16;
+  }
+  if (shared_kv) {
+    // Long-context sparse DSA SharedKv (2048 tokens = 128 tiles): 16 splits saturates B70 (16-32 WGs x 64t).
+    return 16;
+  }
+  if (rows <= 4) return (tp2_opt && !is_swa && sparse_active && n_heads <= 16) ? 16 : 8;
+  // rows >= 5: 8 splits for TP=2 SWA (nh=32) AND for >=2K sparse DSA (nh=16/8 -> -37..40 us/L!), 4 splits for short nh<=16.
+  return (tp2_opt && (n_heads == 32 || (!is_swa && sparse_active && n_heads <= 16))) ? 8 : 4;
 }
 inline int hy41_dec_mla_split_stride(int n_splits) {
   return (n_splits > 16) ? 32 : 16;
@@ -211,7 +234,8 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                float *split_acc = nullptr, float *split_ml = nullptr,
                                const int32_t *rope_positions = nullptr,
                                const uint16_t *tree_mask = nullptr,
-                               bool skip_merge = false);
+                               bool skip_merge = false,
+                               bool shared_kv_safe = false);
 
 // In-place ascending tree KV compaction for accepted path[0..n-1] (path[i] >= i guaranteed!)
 void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept,

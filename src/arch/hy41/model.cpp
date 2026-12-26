@@ -249,6 +249,7 @@ std::string resolve_dfly_dir(const std::string &model_dir, const std::string &ex
 
 struct CardScratch {
   sycl::queue *q = nullptr;
+  bool has_80k_slm = false;
   std::vector<void *> dev_allocs;
   std::vector<void *> host_allocs;
   size_t kv_bytes = 0;
@@ -1172,6 +1173,7 @@ struct Model::Impl {
     for (int r = 0; r < tp; ++r) {
       CardScratch &s = cs[static_cast<size_t>(r)];
       s.q = qs[static_cast<size_t>(r)];
+      s.has_80k_slm = (s.q->get_device().get_info<sycl::info::device::local_mem_size>() >= 81920u);
       const int max_h = std::max(cfg.dsa_head_range(r, tp).count, cfg.swa_head_range(r, tp).count);
       const bool rank_has_idx = cw[static_cast<size_t>(r)].layers[0].has_indexer && use_sparse_indexer;
       const int rank_idx_q_tile = (max_groups <= 32768) ? 128 : 16;
@@ -4070,7 +4072,11 @@ struct Model::Impl {
             (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
             (s.mla_split_acc != nullptr) && (s.mla_split_ml != nullptr);
         static const bool use_dec_mla_tp2_ns = env_flag_on("XEN_HY41_DEC_MLA_TP2_NS", true);
-        const int mla_n_splits = hy41_dec_mla_n_splits(tr, nh, use_dec_mla_tp2_ns);
+        static const bool use_dec_shared_kv = env_flag_on("XEN_HY41_DEC_MLA_SHARED_KV", true);
+        const bool sparse_active = (!is_swa) && (sparse_ptr != nullptr) && (sparse_k > 0);
+        const bool shared_kv_safe = is_tree && sparse_active && reuse_idx;
+        const bool do_shared_kv = hy41_can_shared_kv_mla(tr, nh, shared_kv_safe, s.has_80k_slm, use_dec_shared_kv);
+        const int mla_n_splits = hy41_dec_mla_n_splits(tr, nh, use_dec_mla_tp2_ns, is_swa, do_shared_kv, sparse_active);
         const int mla_split_stride = hy41_dec_mla_split_stride(mla_n_splits);
         k_mla_attend_latent_sinks(
             q, tr, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
@@ -4085,7 +4091,8 @@ struct Model::Impl {
             (tr <= 8) ? s.mla_split_ml : nullptr,
             is_tree ? s.d_rope_pos : nullptr,
             tmask_ptr,
-            /*skip_merge=*/fuse_merge_projv);
+            /*skip_merge=*/fuse_merge_projv,
+            /*shared_kv_safe=*/shared_kv_safe);
         if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.mla_ms += t1 - t_p0; t_p0 = t1; }
         if (lw.kv_b_uv_i8) {
           if (fuse_merge_projv) {
