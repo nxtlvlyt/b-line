@@ -150,6 +150,8 @@ check("workflow: the built image is checked for python3 + bline-ui.py (the ui se
 secret_like = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9_+/.\-]{12,}")
 hits = [l for l in wf.splitlines() if secret_like.search(l)]
 check("workflow: zero hardcoded secrets (no literal value behind a secret-like name)", not hits, hits)
+check("workflow: disables BuildKit provenance/SBOM attestations so GHCR receives a single labeled manifest",
+      "--provenance=false" in wf and "--sbom=false" in wf, wf)
 
 # ---- .github/workflows/docker-image.yml ----------------------------------------------------------------------------
 ghwf_path = os.path.join(REPO, ".github", "workflows", "docker-image.yml")
@@ -173,6 +175,8 @@ check("docker-image.yml: :latest only on canonical vX.Y.Z release tags (no prere
       and "no :latest" in ghwf, ghwf)
 gh_hits = [l for l in ghwf.splitlines() if secret_like.search(l)]
 check("docker-image.yml: zero hardcoded secrets", not gh_hits, gh_hits)
+check("docker-image.yml: disables BuildKit provenance/SBOM attestations so GHCR receives a single labeled manifest",
+      "--provenance=false" in ghwf and "--sbom=false" in ghwf, ghwf)
 
 
 # ---- c643 F16: the ui service keeps its chats on the host, and the release CI frees the runner's disk ----

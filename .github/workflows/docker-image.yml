@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -f docker/Dockerfile --target runtime \
+            --provenance=false --sbom=false \
             --progress=plain \
             --build-arg "XEN_BUILD_REV=${IMAGE_TAG}" \
             --build-arg "XEN_LINK_JOBS=2" \
