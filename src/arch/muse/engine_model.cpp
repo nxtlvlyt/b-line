@@ -3180,6 +3180,13 @@ struct EngineModel::Impl {
       auto git = step_graphs.find(gkey);
       step_graph_new = git == step_graphs.end();
       bool replayed = false;
+      // Drain every card before a replay. oneAPI 2026.2's Level Zero v1 adapter adds whatever is still queued (this step's
+      // input copies) to the graph's wait list and never clears it: each replay then waits on one more event, and after
+      // ~13,000 of them the driver aborts (SIGABRT in linear_stream.h). Fixed in intel/llvm 55aecd7666.
+      const auto replay_graphs = [&](std::vector<StepExec> &exec) {
+        for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+        for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(exec[static_cast<size_t>(c)]);
+      };
       if (git == step_graphs.end()) {
         namespace sx = sycl::ext::oneapi::experimental;
         const uint32_t par0 = pf_parity;
@@ -3227,19 +3234,19 @@ struct EngineModel::Impl {
         }
         if (rec_ok) {
           if (graft_on) {
-            for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+            replay_graphs(git->second.exec_l0);
             graft->upload_staged_all(rows);
           }
-          for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+          replay_graphs(git->second.exec);
           pf_parity += git->second.par_delta;
           replayed = true;
         }
       } else {
         if (graft_on) {
-          for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+          replay_graphs(git->second.exec_l0);
           graft->upload_staged_all(rows);
         }
-        for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+        replay_graphs(git->second.exec);
         pf_parity += git->second.par_delta;
         replayed = true;
       }
