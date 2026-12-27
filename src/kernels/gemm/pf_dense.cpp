@@ -41,6 +41,11 @@ struct Args {
   float *f32 = nullptr;
   bf16 *b16 = nullptr;
   int ld = 0;
+  // A low-rank (LoRA) delta epilogue (kernels/gemm/lora.hpp pf_dense_accum): out[r * acc_ld + acc_off + c] += acc_scale * v
+  // in place of the f32 / b16 store. Never set with aq (W8A8) or with a oneDNN-eligible call (dn_eligible).
+  float *acc = nullptr;
+  int acc_off = 0, acc_ld = 0;
+  float acc_scale = 1.f;
   int ks = 1;
   size_t part_stride = 0;
   // W8A8: the quantised activations [m][k] int8 (row stride k) and their group-major [gpr][lds] scales
@@ -60,6 +65,23 @@ constexpr int slm_bytes() {
 
 // The SLM kernel's work-group `gid` (of rgs * cbs * ks), work-item `lid`; SLM set up by the kernel
 // (slm_bytes<NT>). A function so that pf_dense_pair runs the same body.
+// The kStore epilogue of one finished row tile v at row `row`, column tile `tt`: the common f32 / b16 store, or
+// the scaled accumulate into a.acc at acc_ld / acc_off (a LoRA delta).
+inline void store_tile(const Args &a, int row, int tt, const esimd::simd<float, kW> &v) SYCL_ESIMD_FUNCTION {
+  if (a.acc) {
+    const size_t at = static_cast<size_t>(row) * a.acc_ld + static_cast<size_t>(a.acc_off) + static_cast<size_t>(tt) * kW;
+    const esimd::simd<float, kW> prev = esimd::block_load<float, kW>(a.acc + at);
+    (prev + v * a.acc_scale).copy_to(a.acc + at);
+    return;
+  }
+  const size_t at = static_cast<size_t>(row) * a.ld + static_cast<size_t>(tt) * kW;
+  if (a.f32) v.copy_to(a.f32 + at);
+  if (a.b16) {
+    const esimd::simd<bf16, kW> vb = v;
+    vb.copy_to(a.b16 + at);
+  }
+}
+
 template <int MB, int NT, DenseKind KIND, int EPI>
 inline void slm_body(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   constexpr int kEB = KIND == DenseKind::i8 ? 1 : 2;  // bytes per packed element
@@ -133,16 +155,12 @@ inline void slm_body(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
       const int row = m0 + r;
       if (row >= a.m) break;
       esimd::simd<float, kW> v = acc.template select<kW, 1>((t * MB + r) * kW);
-      const size_t at = static_cast<size_t>(row) * a.ld + static_cast<size_t>(tt) * kW;
       if constexpr (EPI == kSplit) {
+        const size_t at = static_cast<size_t>(row) * a.ld + static_cast<size_t>(tt) * kW;
         v.copy_to(a.f32 + part * a.part_stride + at);
       } else {
         if constexpr (KIND == DenseKind::i8) v *= s;
-        if (a.f32) v.copy_to(a.f32 + at);
-        if (a.b16) {
-          const esimd::simd<bf16, kW> vb = v;
-          vb.copy_to(a.b16 + at);
-        }
+        store_tile(a, row, tt, v);
       }
     }
   }
@@ -1126,16 +1144,12 @@ inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
   for (int r = 0; r < MB; ++r) {
     if (r >= a.m) break;
     esimd::simd<float, kW> v = acc.template select<kW, 1>(r * kW);
-    const size_t at = static_cast<size_t>(r) * a.ld + static_cast<size_t>(tt) * kW;
     if constexpr (EPI == kSplit) {
+      const size_t at = static_cast<size_t>(r) * a.ld + static_cast<size_t>(tt) * kW;
       v.copy_to(a.f32 + part * a.part_stride + at);
     } else {
       if constexpr (KIND == DenseKind::i8) v *= s;
-      if (a.f32) v.copy_to(a.f32 + at);
-      if (a.b16) {
-        const esimd::simd<bf16, kW> vb = v;
-        vb.copy_to(a.b16 + at);
-      }
+      store_tile(a, r, tt, v);
     }
   }
 }
@@ -1193,6 +1207,7 @@ Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 =
   A.lda = lda;
   A.m = m;
   if (a8 && w.kind == DenseKind::i8) {  // W8A8 (bf16 weights keep the bf16 path)
+    if (m < 1) throw std::invalid_argument("pf_dense: bad m");
     if (w.k % 32) throw std::invalid_argument("pf_dense: W8A8 needs k % 32 == 0");
     if (!a8->q || !a8->s) throw std::invalid_argument("pf_dense: W8A8 scratch");
     if (a8->ready && !a8->row) throw std::invalid_argument("pf_dense: quantised activations given per row only (PfA8::ready)");
@@ -1472,6 +1487,7 @@ int g_dn_log = [] { const char *v = std::getenv("XEN_PF_DENSE_ONEDNN_LOG"); retu
 bool dn_eligible(const Args &A, DenseKind kind, int epi) {
   if (g_dn_min_m <= 0 || kind != DenseKind::i8 || A.m < g_dn_min_m || A.aq) return false;
   if (g_dn_cap && static_cast<size_t>(A.n) * (A.full * kGroup + A.tail * 16) > g_dn_cap) return false;  // past the budgeted slots
+  if (A.acc) return false;  // a LoRA delta epilogue: the engine's body only
   if ((A.f32 != nullptr) == (A.b16 != nullptr)) return false;  // one output
   if (epi == kSplit) return A.f32 && A.tail == 0 && A.full % A.ks == 0;
   return true;
@@ -1557,6 +1573,18 @@ sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
   A.ld = out.ld > 0 ? out.ld : w.n;
   if (A.ld < w.n) throw std::invalid_argument("pf_dense: ld < n");
   if (A.aq) quant_a8(q, A);
+  return run_one<kStore>(q, A, w.kind);
+}
+
+sycl::event pf_dense_accum(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, float *out, int out_off, int out_ld, float scale,
+                           const PfA8 *a8) {
+  if (!out || out_off < 0 || out_ld < out_off + w.n) throw std::invalid_argument("pf_dense_accum: bad output window");
+  if (a8 && w.kind == DenseKind::i8) throw std::invalid_argument("pf_dense_accum: no W8A8 (bf16 weights only)");
+  Args A = base(m, w, a, lda, nullptr);
+  A.acc = out;
+  A.acc_off = out_off;
+  A.acc_ld = out_ld;
+  A.acc_scale = scale;
   return run_one<kStore>(q, A, w.kind);
 }
 

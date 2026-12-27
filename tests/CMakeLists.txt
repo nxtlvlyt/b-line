@@ -203,6 +203,7 @@ xenithium_test(dflash GPU LIBS xenithium_kernels xenithium_arch)  # + DFlashConf
 target_compile_definitions(xenithium-test-dflash PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(ple GPU LIBS xenithium_kernels)
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
+xenithium_test(lora-epilogue GPU LIBS xenithium_kernels)  # LoRA delta epilogues: dense_gemm_bf16_out / dense_gemm_accum / pf_dense_accum vs dense_gemm + host accum (windows, scales, guards, contracts)
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 set_tests_properties(wire PROPERTIES SKIP_RETURN_CODE 77)  # one GPU visible: skipped
 xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits

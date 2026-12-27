@@ -3,6 +3,7 @@
 // scaled accumulate into the caller's fp32 buffer are new (the trivial elementwise launches below).
 #include "xenithium/kernels/gemm/lora.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -24,6 +25,19 @@ sycl::event lora_accum(sycl::queue &q, int m, int n, int ld, const float *delta,
   });
 }
 
+namespace {
+// The fused epilogue path (candidate B): 2 launches, the A GEMM stores bf16 mid directly and the B GEMM adds
+// scale * delta into `out` at out_off / out_ld in its epilogue (no mid_f32 / delta round trip). XEN_LORA_FUSE=0
+// selects the upstream 4-launch sequence (the fallback, kept bit-for-bit as it was).
+bool lora_fuse_on() {
+  static const bool on = [] {
+    const char *v = std::getenv("XEN_LORA_FUSE");
+    return !v || std::atoi(v) != 0;
+  }();
+  return on;
+}
+}  // namespace
+
 sycl::event lora_apply(sycl::queue &q, int m, const bf16 *x, const LoraModule &lm, float *out, int out_ld, LoraScratch &sc, int ksplit) {
   if (m < 1) throw std::invalid_argument("lora_apply: m >= 1");
   if (!lm.present()) return sycl::event{};
@@ -36,6 +50,17 @@ sycl::event lora_apply(sycl::queue &q, int m, const bf16 *x, const LoraModule &l
   if (w4a16_pf_codes_only(q, x, lm.k, lm.k))  // (the prefill norms and the fused GLU under W4A8: their bf16 rows are stale)
     throw std::logic_error("lora_apply: an input written as codes only (w4a16_pf_a8_input / w4a16_pf_set_h_codes_only) has no bf16 values to read");
   sycl::event e;
+  if (lora_fuse_on()) {  // 2 launches: mid (bf16) from A's epilogue, then B's epilogue accumulates into out
+    if (m <= kMaxShape) {  // a decode step (rows 1..64): the dense GEMM
+      e = dense_gemm_bf16_out(q, m, x, a, sc.mid_b16, ksplit);
+      e = dense_gemm_accum(q, m, sc.mid_b16, b, out, lm.out_off, out_ld, lm.scale, 0);
+    } else {  // a prefill chunk (many rows): the many-row GEMM
+      PfOut mid{nullptr, sc.mid_b16, lm.r16};
+      e = pf_dense(q, m, a, x, lm.k, mid);
+      e = pf_dense_accum(q, m, b, sc.mid_b16, lm.r16, out, lm.out_off, out_ld, lm.scale);
+    }
+    return e;
+  }
   if (m <= kMaxShape) {  // a decode step (rows 1..64): the dense GEMM
     e = dense_gemm(q, m, x, a, sc.mid_f32, ksplit);
     e = lora_f32_to_bf16(q, m, lm.r16, sc.mid_f32, sc.mid_b16);

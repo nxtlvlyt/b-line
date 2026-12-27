@@ -71,7 +71,11 @@ out += scale · B·(A·x)          A [r][in], B [out][r]
    and rotary, SwiGLU, the two-card sum).
 
 Both GEMMs run on the engine's dense bf16 bodies: the decode body for a step's rows, the many-row body for a prompt
-chunk.
+chunk. They are fused into the two GEMM launches: `A`'s epilogue stores the rounded bf16 mid directly (no fp32 mid
+buffer), and `B`'s epilogue adds `scale · delta` into the projection's fp32 output in place (no delta buffer and no
+element-wise launches). The rounding points are the same as the separate sequence, so the output is bit-identical to
+it. `XEN_LORA_FUSE=0` in the server's environment restores the separate four-launch sequence (the fallback); the
+default is the fused path.
 
 With two cards each module follows its base matrix, so no card sends anything it did not send before:
 

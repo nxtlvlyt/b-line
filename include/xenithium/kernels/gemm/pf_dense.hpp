@@ -46,6 +46,10 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const sycl::ext::oneapi::bfloa
 // C = A W^T. A: m rows of stride lda (multiple of 8 elements; 64-byte aligned base).
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda,
                      const PfOut &out, const PfA8 *a8 = nullptr);
+// The same GEMM with a low-rank (LoRA) delta epilogue (kernels/gemm/lora.hpp): bf16 weights only,
+// out[r * out_ld + out_off + c] += scale * (A W^T)[r][c] in place of a fresh output (one launch, no delta buffer).
+sycl::event pf_dense_accum(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, float *out, int out_off, int out_ld,
+                           float scale, const PfA8 *a8 = nullptr);
 
 // A W8A16 call of an int8 matrix with >= min_m rows runs on oneDNN (onednn_pf.hpp onednn_i8_pf; pf_dense, the
 // pair's matrices each on their own, pf_dense_splitk; not pf_dense_tiles) only where oneDNN gives the engine's bits: the

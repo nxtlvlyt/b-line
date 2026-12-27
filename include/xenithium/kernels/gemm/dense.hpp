@@ -86,6 +86,15 @@ sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, 
 // bits do not depend on the shape, and the k split depends only on (n, k). 33-64 rows = one 64-row launch or two
 // launches (rows 0-31, then the rest); x and y then hold 64 rows.
 sycl::event dense_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
+// The same GEMMs with the low-rank (LoRA) delta epilogues of kernels/gemm/lora.hpp (bf16 weights; rows 1..128):
+//   dense_gemm_bf16_out: y (bf16, row stride w.n) = bf16(the fp32 sum) - the mid of A.x, rounded once as lora_apply does;
+//   dense_gemm_accum:    out[r * out_ld + out_off + c] += scale * (the fp32 sum) - the B.mid delta into the caller's buffer.
+// Both run the same DPAS bodies and k order as dense_gemm (row r's sum is its 8-row sum), so
+// dense_gemm_bf16_out(x) == bf16(dense_gemm(x)) and dense_gemm_accum(x, out0) == out0 + scale * dense_gemm(x) elementwise.
+sycl::event dense_gemm_bf16_out(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, sycl::ext::oneapi::bfloat16 *y,
+                                int ksplit = 0);
+sycl::event dense_gemm_accum(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *out, int out_off, int out_ld,
+                             float scale, int ksplit = 0);
 
 // Fused dense_gemm + NemoChonk clipped squared-ReLU -> bf16 epilogue (rows 1..8, bf16/i8 weights).
 // Computes bf16((16 * tanh(max(v, 0) / 16))^2) in registers, eliminating the fp32 intermediate DRAM round-trip.

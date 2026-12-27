@@ -157,6 +157,103 @@ int main() {
       }
     }
 
+    // ---- the fused epilogue path vs the 4-launch sequence and the host reference, at the row boundaries -------------
+    // Every module, both cards, the row shapes that switch bodies (1, 4, 8, 33, 64, 65, 100 and 2048 prefill): the
+    // fused path (A's epilogue writes bf16 mid, B's epilogue scales and adds into out) must stay within the same fp32
+    // bound of the host reference; its rounding points are the 4-launch sequence's, so the two agree to the last word
+    // or within a few ulps. A zero adapter leaves out bit-identical through the fused path too.
+    for (const int prefill_rows : {128, 2048}) {
+      const fs::path d = base / ("fuse" + std::to_string(prefill_rows));
+      write_adapter(d, g, 16, 32, false);
+      q35::LoraSet set(fab, cfg, d.string(), prefill_rows);
+      const std::string tag = "fused rows " + std::to_string(prefill_rows);
+      for (int c = 0; c < C; ++c) {
+        auto &q = fab.compute(static_cast<size_t>(c));
+        for (const int m : {1, 4, 8, 33, 64, 65, 100, 128, 2048}) {
+          if (m > prefill_rows) continue;
+          for (int l = 0; l < g.layers; ++l)
+            for (const Mod &md : all_mods(g)) {
+              if (md.attention && l != 0) continue;
+              const k::LoraModule &lm = module_of(set, c, l, md);
+              if (!lm.present()) continue;
+              std::vector<uint16_t> x(static_cast<size_t>(m) * 64);
+              for (size_t i = 0; i < x.size(); ++i) x[i] = k::bf16_bits(val(0xABCDu, i));
+              const std::vector<uint16_t> xc = card_cols(x, m, md.in, c, C, md.by_rows);
+              const int off = out_off(md, g, C), ld = out_ld(md, g, C);
+              const std::vector<uint16_t> a =
+                  card_cols(padded(bf16_of(full_a(md, l, 16, false)), 16, md.in, 16, md.in), 16, md.in, c, C, md.by_rows);
+              const std::vector<uint16_t> b = card_rows(padded(bf16_of(full_b(md, l, 16, false)), md.out, 16, md.out, 16), md.out, 16, c, C, md.by_rows);
+              std::vector<float> ref(static_cast<size_t>(m) * ld, 0.f);
+              k::lora_apply_ref(a.data(), b.data(), 16, lm.k, lm.n, xc.data(), m, 2.0f, off, ld, ref.data());
+              const std::vector<float> init(static_cast<size_t>(m) * ld, 0.f);
+              const Dev<bf16> d_x(fab, c, xc.data(), xc.size() * 2);
+              const Dev<float> d_f(fab, c, init.data(), init.size() * 4), d_g(fab, c, init.data(), init.size() * 4);
+              k::LoraScratch &sc = *set.attn(c, 0)->scratch;
+              // fused 2-launch sequence
+              k::DenseWeights wa{reinterpret_cast<const void *>(lm.a), nullptr, k::DenseKind::bf16, lm.r16, lm.k};
+              k::DenseWeights wb{reinterpret_cast<const void *>(lm.b), nullptr, k::DenseKind::bf16, lm.n, lm.r16};
+              if (m <= k::kMaxShape) {
+                k::dense_gemm_bf16_out(q, m, d_x.p, wa, sc.mid_b16);
+                k::dense_gemm_accum(q, m, sc.mid_b16, wb, d_f.p, off, ld, lm.scale);
+              } else {
+                k::pf_dense(q, m, wa, d_x.p, lm.k, k::PfOut{nullptr, sc.mid_b16, lm.r16});
+                k::pf_dense_accum(q, m, wb, sc.mid_b16, lm.r16, d_f.p, off, ld, lm.scale);
+              }
+              // the 4-launch sequence (XEN_LORA_FUSE=0 selects it inside lora_apply; here explicit)
+              if (m <= k::kMaxShape) {
+                k::dense_gemm(q, m, d_x.p, wa, sc.mid_f32);
+                k::lora_f32_to_bf16(q, m, lm.r16, sc.mid_f32, sc.mid_b16);
+                k::dense_gemm(q, m, sc.mid_b16, wb, sc.delta);
+                k::lora_accum(q, m, lm.n, ld, sc.delta, d_g.p + off, lm.scale);
+              } else {
+                k::pf_dense(q, m, wa, d_x.p, lm.k, k::PfOut{sc.mid_f32, nullptr, lm.r16});
+                k::lora_f32_to_bf16(q, m, lm.r16, sc.mid_f32, sc.mid_b16);
+                k::pf_dense(q, m, wb, sc.mid_b16, lm.r16, k::PfOut{sc.delta, nullptr, lm.n});
+                k::lora_accum(q, m, lm.n, ld, sc.delta, d_g.p + off, lm.scale);
+              }
+              q.wait_and_throw();
+              std::vector<float> gf(ref.size()), gg(ref.size());
+              fab.copy(static_cast<size_t>(c)).copy(gf.data(), d_f.p, gf.size() * 4, true);
+              fab.copy(static_cast<size_t>(c)).copy(gg.data(), d_g.p, gg.size() * 4, true);
+              double worst = 0;
+              size_t n_off = 0;
+              const bool ok = fp32_cmp(gf, ref, static_cast<size_t>(ld), worst, n_off);
+              size_t diff = 0;
+              for (size_t i = 0; i < gf.size(); ++i)
+                if (std::memcmp(&gf[i], &gg[i], 4) != 0) ++diff;
+              char what[220];
+              std::snprintf(what, sizeof what, "%s: %s layer %d card %d m=%d fused == host (worst %.1e, %zu off), %zu words vs 4-launch", tag.c_str(),
+                            md.path, l, c, m, worst, n_off, diff);
+              expect(ok && diff == 0, what);
+            }
+        }
+      }
+    }
+    // fused path with an all-zero adapter: out bit-identical
+    {
+      const fs::path d = base / "zero-fuse";
+      write_adapter(d, g, 16, 32, true);
+      q35::LoraSet set(fab, cfg, d.string(), 64);
+      const k::GqaLora &attn = *set.attn(0, 0);
+      for (const int m : {4, 64}) {
+        std::vector<uint16_t> x(static_cast<size_t>(m) * attn.q.k);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = k::bf16_bits(val(0x4321u, i));
+        const int ld = out_ld(all_mods(g)[0], g, C);
+        std::vector<float> init(static_cast<size_t>(m) * ld);
+        for (size_t i = 0; i < init.size(); ++i) init[i] = val(0x8765u, i);
+        const Dev<bf16> d_x(fab, 0, x.data(), x.size() * 2);
+        const Dev<float> d_out(fab, 0, init.data(), init.size() * 4);
+        auto &q = fab.compute(0);
+        k::DenseWeights wa{reinterpret_cast<const void *>(attn.q.a), nullptr, k::DenseKind::bf16, attn.q.r16, attn.q.k};
+        k::DenseWeights wb{reinterpret_cast<const void *>(attn.q.b), nullptr, k::DenseKind::bf16, attn.q.n, attn.q.r16};
+        k::dense_gemm_bf16_out(q, m, d_x.p, wa, attn.scratch->mid_b16);
+        k::dense_gemm_accum(q, m, attn.scratch->mid_b16, wb, d_out.p, attn.q.out_off, ld, attn.q.scale);
+        q.wait_and_throw();
+        std::vector<float> got(init.size());
+        fab.copy(0).copy(got.data(), d_out.p, got.size() * 4, true);
+        expect(got == init, "zero adapter: fused path leaves the output bit-identical (m=" + std::to_string(m) + ")");
+      }
+    }
     // ---- an all-zero adapter leaves the output bit-identical; the scratch and codes-only guards ------------------------
     {
       const fs::path d = base / "zero";
