@@ -52,6 +52,7 @@ fi
 wsl_own_context=${XEN_CONTEXT:+1}
 wsl_own_pool=${XEN_KV_POOL_TOKENS:+1}
 [[ "${XEN_KV_POOL_TOKENS:-}" == auto ]] && wsl_own_pool=""   # auto is no choice of size (serve-1card.sh passes it on)
+wsl_own_prefix_cache_gib=${XEN_PREFIX_CACHE_GIB:+1}
 # Per-model settings (docs/server-env.md, "Per-model settings files"): one checkpoint's settings, under the settings file
 # and the caller's environment (a key set there wins), over the defaults below. The shipped files are the presets in
 # models/presets/; your own are models/<id>.env (the launcher writes them, git ignores them) and replace the preset of
@@ -383,6 +384,14 @@ if [[ $wsl == 1 ]]; then
       XEN_KV_POOL_TOKENS=$wsl_cap
     fi
   fi
+  wsl_pc_cap=${XEN_WSL_PREFIX_CACHE_CAP:-1}
+  if [[ -z "$wsl_own_prefix_cache_gib" && "$wsl_pc_cap" != off && "$wsl_pc_cap" != 0 ]]; then
+    if awk "BEGIN { exit !($XEN_PREFIX_CACHE_GIB > $wsl_pc_cap) }" 2>/dev/null; then
+      echo "start-server: WSL2 mode: prefix cache $XEN_PREFIX_CACHE_GIB -> $wsl_pc_cap GiB (XEN_WSL_PREFIX_CACHE_CAP; /dev/dxg pinned host USM cap)" >&2
+      XEN_PREFIX_CACHE_GIB=$wsl_pc_cap
+    fi
+  fi
+  unset wsl_pc_cap
   [[ -n "$wsl_own_context" && "$XEN_CONTEXT" =~ ^[0-9]+$ ]] && (( XEN_CONTEXT > 131072 )) &&
     echo "start-server: WSL2 mode: your XEN_CONTEXT=$XEN_CONTEXT is kept; past 131072 tokens watch the speed (a KV pool past the card's memory goes to shared memory, docs/wsl.md)" >&2
   wsl_ka=${XEN_WSL_KEEPALIVE_S:-30}
