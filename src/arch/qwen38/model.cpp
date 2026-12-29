@@ -25,6 +25,7 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/wsl.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -233,7 +234,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ls_.dense_s = dense_->stats().total_s;
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows_);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows_);  // before any VRAM fit
-  if (const char *gs = std::getenv("XEN_GPU_SAMPLE"); !gs || std::string(gs) != "0") {
+  const char *gs = std::getenv("XEN_GPU_SAMPLE");
+  const bool gpu_sample_on = (gs && gs[0] != '\0') ? (std::string(gs) != "0") : !util::wsl_mode();
+  if (gpu_sample_on) {
     gpu_sampler_ = std::make_unique<arch::TpGpuSampler>();
     std::vector<sycl::queue *> qs;
     for (int c = 0; c < nc_; ++c) qs.push_back(&fab_.compute(c));
