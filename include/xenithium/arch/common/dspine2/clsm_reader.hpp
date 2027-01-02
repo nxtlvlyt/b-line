@@ -112,6 +112,24 @@ inline void apply_neox_rope_f32(float *vec, int hd, int32_t pos, float theta) {
   }
 }
 
+// D4: partial NeoX RoPE -- rotate only the first `rotary_dim` dims as pairs (i, i + rotary_dim/2)
+// with inv_freq = theta^(-2i/rotary_dim); dims [rotary_dim, hd) pass through unrotated. Upstream
+// QSA uses partial_rotary_factor=0.25 * head_dim = 64 (drafter.py _qk_prep).
+inline void apply_neox_rope_partial_f32(float *vec, int hd, int rotary_dim, int32_t pos, float theta) {
+  const int rdh = rotary_dim / 2;
+  for (int i = 0; i < rdh; ++i) {
+    const double inv_freq =
+        std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
+    const double ang = static_cast<double>(pos) * inv_freq;
+    const float c = static_cast<float>(std::cos(ang));
+    const float s = static_cast<float>(std::sin(ang));
+    const float x0 = vec[i];
+    const float x1 = vec[i + rdh];
+    vec[i] = x0 * c - x1 * s;
+    vec[i + rdh] = x1 * c + x0 * s;
+  }
+}
+
 struct ClsmQsaRefOutput {
   std::vector<float> out;      // [M, num_q_heads, head_dim]
   std::vector<float> lse_all;  // [M, num_q_heads]
@@ -137,7 +155,9 @@ inline ClsmQsaRefOutput clsm_qsa_attend_ref(int M,
                                             const float *v_tgt,
                                             const float *q_norm_w,
                                             const float *k_norm_w,
-                                            const float *sink_logits) {
+                                            const float *sink_logits,
+                                            int rotary_dim = -1,
+                                            const float *q_scale = nullptr) {
   ClsmQsaRefOutput res;
   res.out.assign(static_cast<size_t>(M) * static_cast<size_t>(num_q_heads) * static_cast<size_t>(head_dim), 0.0f);
   res.lse_all.assign(static_cast<size_t>(M) * static_cast<size_t>(num_q_heads), 0.0f);
@@ -152,7 +172,10 @@ inline ClsmQsaRefOutput clsm_qsa_attend_ref(int M,
     for (int kh = 0; kh < num_kv_heads; ++kh) {
       const size_t off = (static_cast<size_t>(m) * static_cast<size_t>(num_kv_heads) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
       gemma_rmsnorm_1pw(k_blk_in + off, k_norm_w, head_dim, rms_eps, k_blk.data() + off);
-      apply_neox_rope_f32(k_blk.data() + off, head_dim, base_pos + m, rope_theta);
+      if (rotary_dim > 0 && rotary_dim < head_dim)
+        apply_neox_rope_partial_f32(k_blk.data() + off, head_dim, rotary_dim, base_pos + m, rope_theta);
+      else
+        apply_neox_rope_f32(k_blk.data() + off, head_dim, base_pos + m, rope_theta);
     }
   }
 
@@ -165,7 +188,15 @@ inline ClsmQsaRefOutput clsm_qsa_attend_ref(int M,
       const int kh = qh / gqa_rep;
       const size_t q_off = (static_cast<size_t>(m) * static_cast<size_t>(num_q_heads) + static_cast<size_t>(qh)) * static_cast<size_t>(head_dim);
       gemma_rmsnorm_1pw(q_in + q_off, q_norm_w, head_dim, rms_eps, q_vec.data());
-      apply_neox_rope_f32(q_vec.data(), head_dim, base_pos + m, rope_theta);
+      if (rotary_dim > 0 && rotary_dim < head_dim)
+        apply_neox_rope_partial_f32(q_vec.data(), head_dim, rotary_dim, base_pos + m, rope_theta);
+      else
+        apply_neox_rope_f32(q_vec.data(), head_dim, base_pos + m, rope_theta);
+      // D8: upstream scales q by (1 + q_scale) AFTER RoPE -- q only (k gets no scale). q_scale is
+      // per-head [num_q_heads][head_dim] (drafter.py _qk_prep scale_1p branch).
+      if (q_scale)
+        for (int d = 0; d < head_dim; ++d)
+          q_vec[static_cast<size_t>(d)] *= 1.0f + q_scale[static_cast<size_t>(qh) * head_dim + d];
 
       scores.clear();
       float max_s = sink_logits ? sink_logits[qh] : -1e30f;
@@ -403,6 +434,36 @@ inline void clsm_gdn_inblock_wy_ref(int M,
       }
       out[static_cast<size_t>(i) * static_cast<size_t>(V) + static_cast<size_t>(r)] = acc;
     }
+  }
+}
+
+// The same over a whole layer, head by head, in the device kernel's layouts: S_0 [num_v_heads][hd][hd]; q, k
+// [M][num_k_heads][hd]; v, out [M][num_v_heads][hd]; g, beta [M][num_v_heads]. Consecutive value heads share a key head.
+inline void clsm_gdn_inblock_wy_heads_ref(int M,
+                                          int num_k_heads,
+                                          int num_v_heads,
+                                          int hd,
+                                          const float *S_0,
+                                          const float *q,
+                                          const float *k,
+                                          const float *v,
+                                          const float *g,
+                                          const float *beta,
+                                          float *out) {
+  const size_t h = static_cast<size_t>(hd), rows = static_cast<size_t>(M);
+  std::vector<float> qh(rows * h), kh(rows * h), vh(rows * h), gh(rows), bh(rows), oh(rows * h);
+  for (size_t j = 0; j < static_cast<size_t>(num_v_heads); ++j) {
+    const size_t kj = j / static_cast<size_t>(num_v_heads / num_k_heads);
+    for (size_t i = 0; i < rows; ++i) {
+      const size_t key = (i * static_cast<size_t>(num_k_heads) + kj) * h, val = (i * static_cast<size_t>(num_v_heads) + j) * h;
+      std::copy_n(q + key, h, qh.data() + i * h);
+      std::copy_n(k + key, h, kh.data() + i * h);
+      std::copy_n(v + val, h, vh.data() + i * h);
+      gh[i] = g[i * static_cast<size_t>(num_v_heads) + j];
+      bh[i] = beta[i * static_cast<size_t>(num_v_heads) + j];
+    }
+    clsm_gdn_inblock_wy_ref(M, hd, hd, S_0 + j * h * h, qh.data(), kh.data(), vh.data(), gh.data(), bh.data(), oh.data());
+    for (size_t i = 0; i < rows; ++i) std::copy_n(oh.data() + i * h, h, out + (i * static_cast<size_t>(num_v_heads) + j) * h);
   }
 }
 

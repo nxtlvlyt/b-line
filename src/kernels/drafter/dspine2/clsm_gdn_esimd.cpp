@@ -12,6 +12,10 @@ namespace {
 
 constexpr int kVec = 16;
 
+// Max work-group size for the 128-GRF DSpine2 GDN kernels: a whole Xe core's threads at 128 GRF.
+// A head_dim-thread work-group would exceed this on Arc Pro B60, so lanes stride over rows instead.
+constexpr int kMaxWg = 64;
+
 template <bool StreamL2, typename T, int N>
 SYCL_ESIMD_FUNCTION inline esimd::simd<T, N> load_state_vec(const T *ptr) {
   if constexpr (StreamL2) {
@@ -34,34 +38,39 @@ struct Ds2GdnConv4PrepK {
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int row = static_cast<int>(it.get_group(0));
-    const int c = static_cast<int>(it.get_local_id(0)) * kVec;
-    if (row >= rows || c >= channels) return;
+    if (row >= rows) return;
 
     const int first_valid = 3 - (bnd_valid < 0 ? 0 : (bnd_valid > 3 ? 3 : bnd_valid));
     const size_t C = static_cast<size_t>(channels);
-    esimd::simd<float, kVec> acc = 0.0f;
-
-    for (int tap = 0; tap < 4; ++tap) {
-      const int src_row = row - (3 - tap);
-      esimd::simd<float, kVec> xv = 0.0f;
-      if (src_row >= 0) {
-        xv = esimd::block_load<float, kVec>(x_blk + static_cast<size_t>(src_row) * C + c);
-      } else {
-        const int btap = 3 + src_row;
-        if (btap >= first_valid && bnd_x) {
-          xv = esimd::block_load<bf16, kVec>(bnd_x + static_cast<size_t>(btap) * C + c);
+    // Cap work-group at kMaxWg (B60 limit): lanes stride over this row's channel vectors.
+    const int nvec = channels / kVec;
+    const int lsz = (nvec < kMaxWg) ? nvec : kMaxWg;
+    for (int v = static_cast<int>(it.get_local_id(0)); v < nvec; v += lsz) {
+      const int c = v * kVec;
+      esimd::simd<float, kVec> acc = 0.0f;
+      for (int tap = 0; tap < 4; ++tap) {
+        const int src_row = row - (3 - tap);
+        esimd::simd<float, kVec> xv = 0.0f;
+        if (src_row >= 0) {
+          xv = esimd::block_load<float, kVec>(x_blk + static_cast<size_t>(src_row) * C + c);
+        } else {
+          const int btap = 3 + src_row;
+          if (btap >= first_valid && bnd_x) {
+            xv = esimd::block_load<bf16, kVec>(bnd_x + static_cast<size_t>(btap) * C + c);
+          }
         }
+        esimd::simd<float, kVec> wv = esimd::block_load<float, kVec>(conv_w + static_cast<size_t>(tap) * C + c);
+        acc += xv * wv;
       }
-      esimd::simd<float, kVec> wv = esimd::block_load<float, kVec>(conv_w + static_cast<size_t>(tap) * C + c);
-      acc += xv * wv;
+      esimd::simd<float, kVec> sig = 1.0f / (1.0f + esimd::exp(-acc));
+      esimd::block_store<float, kVec>(y_out + static_cast<size_t>(row) * C + c, acc * sig);
     }
-    esimd::simd<float, kVec> sig = 1.0f / (1.0f + esimd::exp(-acc));
-    esimd::block_store<float, kVec>(y_out + static_cast<size_t>(row) * C + c, acc * sig);
   }
 };
 
 // Exact 7x7 nilpotent WY inverse + read-only S_0 projection + gated RMSNorm (128 GRF, 0 spills).
-// Each work-group handles one value head `vh`; each lane `r` in [0..head_dim) processes one V row of S_0.
+// Each work-group handles one value head `vh`; each lane `r` strides over the head_dim V rows of S_0
+// (work-group capped at kMaxWg threads, so a lane owns several rows when head_dim > kMaxWg).
 template <bool StreamL2>
 struct Ds2GdnStateWy7NormK {
   const float *S_readonly;
@@ -81,7 +90,7 @@ struct Ds2GdnStateWy7NormK {
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int vh = static_cast<int>(it.get_group(0));
-    const int r = static_cast<int>(it.get_local_id(0));  // 0..head_dim-1 (one V-row per thread)
+    const int r = static_cast<int>(it.get_local_id(0));  // 0..kMaxWg-1; strides over head_dim rows
     if (vh >= num_v_heads || r >= head_dim) return;
 
     const int rep = num_v_heads / num_k_heads;
@@ -169,46 +178,52 @@ struct Ds2GdnStateWy7NormK {
     }
     esimd::barrier();
 
-    // Each thread `r` loads its S_0[vh, r, :] row read-only and computes Sk[0..M-1], Sq[0..M-1].
-    const float *srow = S_readonly + (static_cast<size_t>(vh) * static_cast<size_t>(head_dim) + static_cast<size_t>(r)) * static_cast<size_t>(head_dim);
-    float rhs[7] = {};
-    float sq[7] = {};
+    // The decay prefix sums G_loc are row-independent: load them once per thread.
     float G_loc[7] = {};
     for (int i = 0; i < M; ++i) G_loc[i] = esimd::slm_scalar_load<float>(static_cast<uint32_t>((49 + i) * 4));
 
-    for (int i = 0; i < M; ++i) {
-      const size_t k_off = (static_cast<size_t>(i) * static_cast<size_t>(num_k_heads) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
-      esimd::simd<float, kVec> acc_k = 0.0f;
-      esimd::simd<float, kVec> acc_q = 0.0f;
-      for (int d = 0; d < head_dim; d += kVec) {
-        esimd::simd<float, kVec> sv = load_state_vec<StreamL2, float, kVec>(srow + d);
-        esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_blk + k_off + d);
-        esimd::simd<float, kVec> qv = esimd::block_load<float, kVec>(q_blk + k_off + d);
-        acc_k += sv * kv;
-        acc_q += sv * qv;
+    // Work-group capped at kMaxWg threads (a whole Xe core's threads at 128 GRF), so each lane
+    // strides over the head_dim rows it owns instead of one lane per row.
+    const int lsz = (head_dim < kMaxWg) ? head_dim : kMaxWg;
+    for (int p = r; p < head_dim; p += lsz) {
+      // This lane loads its S_0[vh, p, :] row read-only and computes Sk[0..M-1], Sq[0..M-1].
+      const float *srow = S_readonly + (static_cast<size_t>(vh) * static_cast<size_t>(head_dim) + static_cast<size_t>(p)) * static_cast<size_t>(head_dim);
+      float rhs[7] = {};
+      float sq[7] = {};
+      for (int i = 0; i < M; ++i) {
+        const size_t k_off = (static_cast<size_t>(i) * static_cast<size_t>(num_k_heads) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
+        esimd::simd<float, kVec> acc_k = 0.0f;
+        esimd::simd<float, kVec> acc_q = 0.0f;
+        for (int d = 0; d < head_dim; d += kVec) {
+          esimd::simd<float, kVec> sv = load_state_vec<StreamL2, float, kVec>(srow + d);
+          esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_blk + k_off + d);
+          esimd::simd<float, kVec> qv = esimd::block_load<float, kVec>(q_blk + k_off + d);
+          acc_k += sv * kv;
+          acc_q += sv * qv;
+        }
+        const float sk_i = esimd::reduce<float>(acc_k, std::plus<>{});
+        sq[i] = esimd::reduce<float>(acc_q, std::plus<>{});
+        const float v_ir = v_blk[(static_cast<size_t>(i) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(p)];
+        const float bi = beta_blk[i * num_v_heads + vh];
+        rhs[i] = bi * (v_ir - esimd::exp(G_loc[i]) * sk_i);
       }
-      const float sk_i = esimd::reduce<float>(acc_k, std::plus<>{});
-      sq[i] = esimd::reduce<float>(acc_q, std::plus<>{});
-      const float v_ir = v_blk[(static_cast<size_t>(i) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(r)];
-      const float bi = beta_blk[i * num_v_heads + vh];
-      rhs[i] = bi * (v_ir - esimd::exp(G_loc[i]) * sk_i);
-    }
 
-    float U[7] = {};
-    for (int i = 0; i < M; ++i) {
-      float s = 0.0f;
-      for (int j = 0; j <= i; ++j) {
-        s += esimd::slm_scalar_load<float>(static_cast<uint32_t>((i * 7 + j) * 4)) * rhs[j];
+      float U[7] = {};
+      for (int i = 0; i < M; ++i) {
+        float s = 0.0f;
+        for (int j = 0; j <= i; ++j) {
+          s += esimd::slm_scalar_load<float>(static_cast<uint32_t>((i * 7 + j) * 4)) * rhs[j];
+        }
+        U[i] = s;
       }
-      U[i] = s;
-    }
 
-    for (int i = 0; i < M; ++i) {
-      float o_ir = esimd::exp(G_loc[i]) * sq[i];
-      for (int j = 0; j <= i; ++j) {
-        o_ir += esimd::slm_scalar_load<float>(static_cast<uint32_t>((56 + i * 7 + j) * 4)) * U[j];
+      for (int i = 0; i < M; ++i) {
+        float o_ir = esimd::exp(G_loc[i]) * sq[i];
+        for (int j = 0; j <= i; ++j) {
+          o_ir += esimd::slm_scalar_load<float>(static_cast<uint32_t>((56 + i * 7 + j) * 4)) * U[j];
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>((kSlmOutBase + static_cast<uint32_t>(i * head_dim + p)) * 4u), o_ir);
       }
-      esimd::slm_scalar_store<float>(static_cast<uint32_t>((kSlmOutBase + static_cast<uint32_t>(i * head_dim + r)) * 4u), o_ir);
     }
     esimd::barrier();
 
@@ -220,10 +235,12 @@ struct Ds2GdnStateWy7NormK {
         ss += v * v;
       }
       const float inv = esimd::rsqrt(ss / static_cast<float>(head_dim) + eps);
-      const float o_ir = esimd::slm_scalar_load<float>(static_cast<uint32_t>((kSlmOutBase + static_cast<uint32_t>(i * head_dim + r)) * 4u));
-      const size_t ooff = (static_cast<size_t>(i) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(r);
-      const float gate = z_blk ? (1.0f / (1.0f + esimd::exp(-z_blk[ooff]))) : 1.0f;
-      out[ooff] = o_ir * inv * norm_w[r] * gate;
+      for (int p = r; p < head_dim; p += lsz) {
+        const float o_ir = esimd::slm_scalar_load<float>(static_cast<uint32_t>((kSlmOutBase + static_cast<uint32_t>(i * head_dim + p)) * 4u));
+        const size_t ooff = (static_cast<size_t>(i) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(p);
+        const float gate = z_blk ? (1.0f / (1.0f + esimd::exp(-z_blk[ooff]))) : 1.0f;
+        out[ooff] = o_ir * inv * norm_w[p] * gate;
+      }
     }
   }
 };
@@ -237,13 +254,18 @@ struct Ds2ClsmGateAddK {
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int row = static_cast<int>(it.get_group(0));
-    const int c = static_cast<int>(it.get_local_id(0)) * kVec;
-    if (row >= rows || c >= hidden) return;
-    const size_t off = static_cast<size_t>(row) * static_cast<size_t>(hidden) + static_cast<size_t>(c);
-    esimd::simd<float, kVec> h = esimd::block_load<float, kVec>(h_inout + off);
-    esimd::simd<float, kVec> y = esimd::block_load<float, kVec>(clsm_out + off);
-    esimd::simd<float, kVec> a = esimd::block_load<float, kVec>(gate_alpha + c);
-    esimd::block_store<float, kVec>(h_inout + off, h + y * a);
+    if (row >= rows) return;
+    // Cap work-group at kMaxWg (B60 limit): lanes stride over this row's hidden vectors.
+    const int nvec = hidden / kVec;
+    const int lsz = (nvec < kMaxWg) ? nvec : kMaxWg;
+    for (int v = static_cast<int>(it.get_local_id(0)); v < nvec; v += lsz) {
+      const int c = v * kVec;
+      const size_t off = static_cast<size_t>(row) * static_cast<size_t>(hidden) + static_cast<size_t>(c);
+      esimd::simd<float, kVec> h = esimd::block_load<float, kVec>(h_inout + off);
+      esimd::simd<float, kVec> y = esimd::block_load<float, kVec>(clsm_out + off);
+      esimd::simd<float, kVec> a = esimd::block_load<float, kVec>(gate_alpha + c);
+      esimd::block_store<float, kVec>(h_inout + off, h + y * a);
+    }
   }
 };
 
@@ -266,26 +288,31 @@ struct Ds2GdnReplayCommitOnlyK {
 
     const int rep = num_v_heads / num_k_heads;
     const int kh = vh / rep;
-    float *srow = S_inout + (static_cast<size_t>(vh) * static_cast<size_t>(head_dim) + static_cast<size_t>(r)) * static_cast<size_t>(head_dim);
+    // Work-group capped at kMaxWg threads (a whole Xe core's threads at 128 GRF), so each lane
+    // strides over the head_dim rows it owns instead of one lane per row.
+    const int lsz = (head_dim < kMaxWg) ? head_dim : kMaxWg;
+    for (int p = r; p < head_dim; p += lsz) {
+      float *srow = S_inout + (static_cast<size_t>(vh) * static_cast<size_t>(head_dim) + static_cast<size_t>(p)) * static_cast<size_t>(head_dim);
 
-    for (int t = 0; t < accept_rows; ++t) {
-      const float dec = esimd::exp(g_log[t * num_v_heads + vh]);
-      const float bt = beta_log[t * num_v_heads + vh];
-      const size_t k_off = (static_cast<size_t>(t) * static_cast<size_t>(num_k_heads) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
-      const float vr = v_log[(static_cast<size_t>(t) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(r)];
+      for (int t = 0; t < accept_rows; ++t) {
+        const float dec = esimd::exp(g_log[t * num_v_heads + vh]);
+        const float bt = beta_log[t * num_v_heads + vh];
+        const size_t k_off = (static_cast<size_t>(t) * static_cast<size_t>(num_k_heads) + static_cast<size_t>(kh)) * static_cast<size_t>(head_dim);
+        const float vr = v_log[(static_cast<size_t>(t) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh)) * static_cast<size_t>(head_dim) + static_cast<size_t>(p)];
 
-      esimd::simd<float, kVec> dot_v = 0.0f;
-      for (int d = 0; d < head_dim; d += kVec) {
-        esimd::simd<float, kVec> sv = esimd::block_load<float, kVec>(srow + d) * dec;
-        esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_log + k_off + d);
-        esimd::block_store<float, kVec>(srow + d, sv);
-        dot_v += sv * kv;
-      }
-      const float delta = (vr - esimd::reduce<float>(dot_v, std::plus<>{})) * bt;
-      for (int d = 0; d < head_dim; d += kVec) {
-        esimd::simd<float, kVec> sv = esimd::block_load<float, kVec>(srow + d);
-        esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_log + k_off + d);
-        esimd::block_store<float, kVec>(srow + d, sv + delta * kv);
+        esimd::simd<float, kVec> dot_v = 0.0f;
+        for (int d = 0; d < head_dim; d += kVec) {
+          esimd::simd<float, kVec> sv = esimd::block_load<float, kVec>(srow + d) * dec;
+          esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_log + k_off + d);
+          esimd::block_store<float, kVec>(srow + d, sv);
+          dot_v += sv * kv;
+        }
+        const float delta = (vr - esimd::reduce<float>(dot_v, std::plus<>{})) * bt;
+        for (int d = 0; d < head_dim; d += kVec) {
+          esimd::simd<float, kVec> sv = esimd::block_load<float, kVec>(srow + d);
+          esimd::simd<float, kVec> kv = esimd::block_load<float, kVec>(k_log + k_off + d);
+          esimd::block_store<float, kVec>(srow + d, sv + delta * kv);
+        }
       }
     }
   }
@@ -303,7 +330,8 @@ sycl::event clsm_gdn_conv4_prep(sycl::queue &q,
                                 int channels) {
   if (rows <= 0 || channels <= 0 || (channels % kVec) != 0)
     throw std::invalid_argument("dspine2 clsm_gdn_conv4_prep: invalid shape");
-  const size_t lsz = static_cast<size_t>(channels / kVec);
+  const size_t nvec = static_cast<size_t>(channels / kVec);
+  const size_t lsz = (nvec < static_cast<size_t>(kMaxWg)) ? nvec : static_cast<size_t>(kMaxWg);
   Ds2GdnConv4PrepK k{bnd_x, bnd_valid, x_blk, conv_w, y_out, rows, channels};
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * lsz, lsz), k);
 }
@@ -326,7 +354,8 @@ sycl::event clsm_gdn_state_wy7_norm(sycl::queue &q,
   if (rows < 1 || rows > 7 || head_dim != 128 || num_v_heads <= 0 || num_k_heads <= 0 || (num_v_heads % num_k_heads) != 0)
     throw std::invalid_argument("dspine2 clsm_gdn_state_wy7_norm: requires rows in 1..7, head_dim == 128, valid GQA heads");
   const bool st_uc = !q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu);
-  const size_t lsz = static_cast<size_t>(head_dim);
+  // Cap work-group at kMaxWg: lanes stride over head_dim rows (see Ds2GdnStateWy7NormK).
+  const size_t lsz = static_cast<size_t>((head_dim < kMaxWg) ? head_dim : kMaxWg);
   const size_t gsz = static_cast<size_t>(num_v_heads) * lsz;
   if (st_uc) {
     Ds2GdnStateWy7NormK<true> k{S_readonly, q_blk, k_blk, v_blk, g_blk, beta_blk, norm_w, z_blk, out,
@@ -346,7 +375,8 @@ sycl::event clsm_gdn_gate_add(sycl::queue &q,
                               int hidden) {
   if (rows <= 0 || hidden <= 0 || (hidden % kVec) != 0)
     throw std::invalid_argument("dspine2 clsm_gdn_gate_add: invalid shape");
-  const size_t lsz = static_cast<size_t>(hidden / kVec);
+  const size_t nvec = static_cast<size_t>(hidden / kVec);
+  const size_t lsz = (nvec < static_cast<size_t>(kMaxWg)) ? nvec : static_cast<size_t>(kMaxWg);
   Ds2ClsmGateAddK k{h_inout, clsm_out, gate_alpha, rows, hidden};
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * lsz, lsz), k);
 }
@@ -363,7 +393,8 @@ sycl::event gdn_replay_commit_only(sycl::queue &q,
                                    int head_dim) {
   if (accept_rows < 0 || accept_rows > 16 || head_dim <= 0 || (head_dim % kVec) != 0 || num_v_heads <= 0 || num_k_heads <= 0 || (num_v_heads % num_k_heads) != 0)
     throw std::invalid_argument("dspine2 gdn_replay_commit_only: invalid shape");
-  const size_t lsz = static_cast<size_t>(head_dim);
+  // Cap work-group at kMaxWg: lanes stride over head_dim rows (see Ds2GdnReplayCommitOnlyK).
+  const size_t lsz = static_cast<size_t>((head_dim < kMaxWg) ? head_dim : kMaxWg);
   const size_t gsz = static_cast<size_t>(num_v_heads) * lsz;
   Ds2GdnReplayCommitOnlyK k{S_inout, k_log, v_log, g_log, beta_log, accept_rows, num_v_heads, num_k_heads, head_dim};
   return q.parallel_for(sycl::nd_range<1>(gsz, lsz), k);

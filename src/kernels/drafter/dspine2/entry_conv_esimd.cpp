@@ -12,6 +12,10 @@ namespace {
 
 constexpr int kVec = 16;
 
+// Max work-group size for 128-GRF DSpine2 kernels (a whole Xe core's threads at 128 GRF).
+// A hidden/kVec-thread work-group would exceed this on Arc Pro B60, so lanes stride instead.
+constexpr int kMaxWg = 64;
+
 struct Ds2EntryAuxDualNormK {
   const bf16 *h_in;
   const bf16 *aux_in;
@@ -94,24 +98,29 @@ struct Ds2Conv2PrepSteerK {
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int row = static_cast<int>(it.get_group(0));
-    const int c = static_cast<int>(it.get_local_id(0)) * kVec;
-    if (row >= rows || c >= hidden) return;
+    if (row >= rows) return;
     const size_t H = static_cast<size_t>(hidden);
-    esimd::simd<float, kVec> cur = esimd::block_load<float, kVec>(h_in + static_cast<size_t>(row) * H + c);
-    esimd::simd<float, kVec> prev = 0.0f;
-    if (row > 0) {
-      prev = esimd::block_load<float, kVec>(h_in + static_cast<size_t>(row - 1) * H + c);
-    } else if (prev_valid && h_prev) {
-      prev = esimd::block_load<bf16, kVec>(h_prev + c);
+    // Cap work-group at kMaxWg (B60 limit): lanes stride over this row's hidden vectors.
+    const int nvec = hidden / kVec;
+    const int lsz = (nvec < kMaxWg) ? nvec : kMaxWg;
+    for (int v = static_cast<int>(it.get_local_id(0)); v < nvec; v += lsz) {
+      const int c = v * kVec;
+      esimd::simd<float, kVec> cur = esimd::block_load<float, kVec>(h_in + static_cast<size_t>(row) * H + c);
+      esimd::simd<float, kVec> prev = 0.0f;
+      if (row > 0) {
+        prev = esimd::block_load<float, kVec>(h_in + static_cast<size_t>(row - 1) * H + c);
+      } else if (prev_valid && h_prev) {
+        prev = esimd::block_load<bf16, kVec>(h_prev + c);
+      }
+      esimd::simd<float, kVec> w0 = esimd::block_load<float, kVec>(conv2_w + c);
+      esimd::simd<float, kVec> w1 = esimd::block_load<float, kVec>(conv2_w + H + c);
+      esimd::simd<float, kVec> y = prev * w0 + cur * w1;
+      if (q_steer) {
+        esimd::simd<float, kVec> st = esimd::block_load<float, kVec>(q_steer + static_cast<size_t>(row) * H + c);
+        y += st;
+      }
+      esimd::block_store<float, kVec>(out + static_cast<size_t>(row) * H + c, y);
     }
-    esimd::simd<float, kVec> w0 = esimd::block_load<float, kVec>(conv2_w + c);
-    esimd::simd<float, kVec> w1 = esimd::block_load<float, kVec>(conv2_w + H + c);
-    esimd::simd<float, kVec> y = prev * w0 + cur * w1;
-    if (q_steer) {
-      esimd::simd<float, kVec> st = esimd::block_load<float, kVec>(q_steer + static_cast<size_t>(row) * H + c);
-      y += st;
-    }
-    esimd::block_store<float, kVec>(out + static_cast<size_t>(row) * H + c, y);
   }
 };
 
@@ -188,7 +197,8 @@ sycl::event conv2_prep_steer(sycl::queue &q,
                              int prev_valid) {
   if (rows <= 0 || hidden <= 0 || (hidden % kVec) != 0)
     throw std::invalid_argument("dspine2 conv2_prep_steer: invalid shape");
-  const size_t lsz = static_cast<size_t>(hidden / kVec);
+  const size_t nvec = static_cast<size_t>(hidden / kVec);
+  const size_t lsz = (nvec < static_cast<size_t>(kMaxWg)) ? nvec : static_cast<size_t>(kMaxWg);
   Ds2Conv2PrepSteerK k{h_in, q_steer, h_prev, conv2_w, out, rows, hidden, prev_valid};
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * lsz, lsz), k);
 }

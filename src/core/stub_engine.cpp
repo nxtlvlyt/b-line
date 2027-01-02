@@ -276,6 +276,8 @@ void StubEngine::loop() {
       ++stats_.steps;
       stats_.spec_drafts += drafts;
       stats_.spec_accepted_tokens += accepted;
+      stats_.drafter_steps += drafts;  // the stub has no lookup: its simulated drafts are the drafter's
+      stats_.drafter_accepted_tokens += accepted;
       stats_.prompt_tokens += new_prompt;
       stats_.generation_tokens += generated;
       stats_.requests_finished += finished;

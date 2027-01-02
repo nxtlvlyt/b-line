@@ -135,6 +135,7 @@ void Model::prefill_abort() {
 }
 
 std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int seqs) {
+  if (dspine2_ && !dflash_ && !mtp_) return dspine2_first_drafts(first, depth, seqs);  // chain-only: the routing gate keeps the engine off this path while not draft-ready
   if (!dflash_ && !mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir / dflash_dir)");
   drafter_ctx_flush();  // the prompt's kept DFlash pass into the ring before the first drafts read it
   const bool mtp_drafting = mtp_drafts(seqs);
@@ -1065,6 +1066,10 @@ void Model::pf_group_attention(int lane, int layer) {
       dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)],
                        (df_feat_xa_ ? cards_[static_cast<size_t>(c)]->pf.xa : cards_[static_cast<size_t>(c)]->pf.ya) + at, ln.m,
                        dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
+  for (int i = G.mem0; i < G.mem1; ++i) {  // every member's own rows at their own offset
+    const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
+    ds2_pf_capture(mb.slot, layer, cards_[0]->pf.xa, mb.r0, mb.m);
+  }
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   k::PairSplitSend send[kMaxCards];
@@ -1132,6 +1137,16 @@ void Model::pf_group_attention(int lane, int layer) {
                   K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at, std::nullopt, mem);
     }
   }
+  // Each member's last row's selection of each tapped layer into the member's slot's staging (a
+  // kernel on card 0's queue, in order after the layer's select; the next QSA layer overwrites
+  // the scratch): pf_finish_merged merges it into the member's kept first-draft context.
+  if (dspine2_ && !mtp_ && ds2_qsa_tap_at_[static_cast<size_t>(layer)] >= 0) {
+    for (int i = G.mem0; i < G.mem1; ++i) {
+      const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
+      if ((mb.pos + mb.m) / k::kQsaCompress > k::kQsaTopBlocks)
+        ds2_pf_sel_capture(mb.slot, ds2_qsa_tap_at_[static_cast<size_t>(layer)], mb.r0 - ln.r0 + mb.m - 1);  // the member's row within the group's qsa_rows scratch
+    }
+  }
   pf_pair_parity_ ^= 1;
   if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
 }
@@ -1148,6 +1163,7 @@ void Model::pf_lane_attention(int lane, int layer) {
       dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)],
                        (df_feat_xa_ ? cards_[static_cast<size_t>(c)]->pf.xa : cards_[static_cast<size_t>(c)]->pf.ya) + at, ln.m,
                        dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
+  ds2_pf_capture(ln.slot, layer, cards_[0]->pf.xa, ln.r0, ln.m);  // the lane's (member's) own rows
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   // The QSA indexer by owner rows on four cards: each card scores and selects its own rows of the lane and shares their
@@ -1222,6 +1238,12 @@ void Model::pf_lane_attention(int lane, int layer) {
                   ln.pos, K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
     }
   }
+  // The lane's last row's selection of each tapped layer into the slot's staging (a kernel on
+  // card 0's queue, in order after the layer's select; the next QSA layer overwrites the
+  // scratch): pf_finish merges it into the slot's kept first-draft context.
+  if (dspine2_ && !mtp_ && ds2_qsa_tap_at_[static_cast<size_t>(layer)] >= 0 &&
+      (ln.pos + ln.m) / k::kQsaCompress > k::kQsaTopBlocks)
+    ds2_pf_sel_capture(ln.slot, ds2_qsa_tap_at_[static_cast<size_t>(layer)], (sel_owner ? ln.r0 : 0) + ln.m - 1);  // qsa_rows writes at scratch rows 0 .. m - 1; only the sel_owner branch shifts the scratch by ln.r0
   pf_pair_parity_ ^= 1;
   if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
 }
@@ -1359,6 +1381,42 @@ void Model::pf_owner_state() {
     pf_lane_share(j, sets);
   }
   for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) pf_lane_wait(j);
+}
+
+// One sequence's DSpine2 prefill capture (device-side): the chunk's last row's aux taps and its
+// last min(3, m) boundary rows -- the attention mixer's output rows the taps read -- into the
+// slot's staging buffers, as df_copy_cols kernels on card 0's queue (no host wait: a prefill call
+// may be recorded as a graph). The call's finish merges the staged rows into the slot's kept
+// first-draft context.
+void Model::ds2_pf_capture(int slot, int layer, const bf16 *xa, int row0, int m) {
+  if (!dspine2_ || mtp_) return;
+  const int fa = ds2_feat_at_[static_cast<size_t>(layer)], ba = ds2_bnd_at_[static_cast<size_t>(layer)];
+  if (fa < 0 && ba < 0) return;
+  const int H = cfg_.hidden;
+  auto &q = fab_.compute(0);
+  if (fa >= 0 && ds2_pf_aux_dev_[static_cast<size_t>(slot)])
+    k::df_copy_cols(q, 1, xa + static_cast<size_t>(row0 + m - 1) * H, H, 0,
+                    ds2_pf_aux_dev_[static_cast<size_t>(slot)] + static_cast<size_t>(fa) * H, dspine2_->feature_cols(), 0, H);
+  if (ba >= 0 && ds2_pf_bnd_dev_[static_cast<size_t>(slot)]) {
+    const int nr = std::min(3, m);
+    k::df_copy_cols(q, nr, xa + static_cast<size_t>(row0 + m - nr) * H, H, 0,
+                    ds2_pf_bnd_dev_[static_cast<size_t>(slot)] + static_cast<size_t>(ba) * H, dspine2_->boundary_cols(), 0, H);
+  }
+}
+
+// One tapped layer's selection of one row into the slot's staging (device-side): card 0's QSA
+// scratch holds it until the next QSA layer overwrites it, so the row's sel / sel_n go into
+// ds2_pf_sel_dev_[slot] ([tap][kQsaTopBlocks sel + 1 count]) as df_copy_cols kernels on card 0's
+// queue (no host wait: a prefill call may be recorded as a graph). The call's finish reads the
+// staging back with the kept rows above 2,048 tokens. row_last is the row within the qsa_rows
+// call's own scratch: qsa_rows writes its rows' selections at scratch rows 0 .. m - 1, and only
+// the sel_owner branch shifts that scratch's base by the call's first row (ln.r0).
+void Model::ds2_pf_sel_capture(int slot, int tap, int row_last) {
+  if (!dspine2_ || mtp_) return;
+  Card &K = *cards_[0];
+  auto &q = fab_.compute(0);
+  int32_t *st = ds2_pf_sel_dev_[static_cast<size_t>(slot)] + static_cast<size_t>(tap) * (k::kQsaTopBlocks + 1);
+  ds2_copy_selection(q, K.pf.qsa.sel, K.pf.qsa.sel_n, row_last, 1, st, st + k::kQsaTopBlocks);  // the staging row's count slot rides after its ids
 }
 
 void Model::pf_layers_owner(int count) {
@@ -1524,6 +1582,7 @@ void Model::pf_layers(int count) {
       else if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature of every chunk row
         dflash_->capture_mean(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(l)], cs[static_cast<size_t>(c)].residual(), hs_.shape.streams, m,
                               dflash_->prefill_features(c));
+      if (c == 0) ds2_pf_capture(R.slot, l, K.pf.xa, 0, m);  // the DSpine2 prefill capture (card 0's staging)
     }
     pf_mark(0);
     if (pf_trace_) {
@@ -1577,6 +1636,12 @@ void Model::pf_layers(int count) {
         sent[c] = k::qsa_rows(fab_.compute(c), qsh, m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
+      // The chunk's last row's selection of each tapped layer into the slot's staging (a kernel
+      // on card 0's queue, in order after the layer's select; the next QSA layer overwrites the
+      // scratch): pf_finish merges it into the slot's kept first-draft context.
+      if (dspine2_ && !mtp_ && ds2_qsa_tap_at_[static_cast<size_t>(l)] >= 0 &&
+          (pos0 + m) / k::kQsaCompress > k::kQsaTopBlocks)
+        ds2_pf_sel_capture(R.slot, ds2_qsa_tap_at_[static_cast<size_t>(l)], m - 1);
       if (use_bcs) pf_bcs_allreduce_tp2(cards_[0]->pf.qsa.partial, cards_[1]->pf.qsa.partial, cards_[0]->pf.ya, cards_[1]->pf.ya, m);
       else if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
@@ -1697,7 +1762,10 @@ static_assert(kPfGraphMaxRows <= kPfOwnerMinRows && kPfGraphMaxRows <= k::kPairS
 std::optional<Model::PfGraphKey> Model::pf_graph_key(int count) const {
   const PfRun &R = *pf_run_;
   const bool diagnostic = profiling_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_prof_env() != nullptr;
-  if (!opt_.prefill_graphs || diagnostic || R.m >= kPfGraphMaxRows || R.mrope_rows || !R.lanes.empty() || R.fetch || !ms_.shape.tp) return std::nullopt;
+  // DSpine2 stays off the graph path: a recorded prompt-call graph serves every slot, but the
+  // prefill captures (ds2_pf_capture / ds2_pf_sel_capture) write one slot's buffers, so replaying
+  // for another slot would leave that slot's first draft with the old rows.
+  if (!opt_.prefill_graphs || diagnostic || dspine2_ || R.m >= kPfGraphMaxRows || R.mrope_rows || !R.lanes.empty() || R.fetch || !ms_.shape.tp) return std::nullopt;
   const k::HcState &st = R.cs[0];
   return PfGraphKey{.rows = R.m,
                     .layer0 = R.l,
@@ -2131,6 +2199,29 @@ void Model::pf_finish() {
   sq.pos += m;
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
+  if (dspine2_ && !mtp_) {
+    // The call's captured rows into the slot's kept first-draft context: the chunk's last row's
+    // aux taps, the target's final hidden at the chunk's last row (the head's output), and the
+    // chunk's last min(3, m) boundary rows. The anchor row is 0 (a single sequence's first draft
+    // reads the step-feature buffer's row 0).
+    const int nr = std::min(3, m);
+    std::vector<bf16> aux(static_cast<size_t>(dspine2_->feature_cols()));
+    std::vector<bf16> bnd(static_cast<size_t>(nr) * dspine2_->boundary_cols());
+    std::vector<bf16> h(static_cast<size_t>(H));  // the target's final hidden row: card 0's out is device memory, prefill_chunk reads it on the host
+    // The chunk's last row's captured selection (the in-loop kernels' staging) back to host: above
+    // 2,048 tokens the first draft's per-tap plans read it; at or below, the plans stay dense.
+    const int taps = static_cast<int>(dspine2_->config().qsa_target_layers.size());
+    std::vector<int32_t> selh(static_cast<size_t>(taps) * (k::kQsaTopBlocks + 1));
+    const bool sel_sparse = (pos0 + m) / k::kQsaCompress > k::kQsaTopBlocks;
+    auto &q0 = fab_.compute(0);
+    q0.memcpy(aux.data(), ds2_pf_aux_dev_[static_cast<size_t>(R.slot)], aux.size() * sizeof(bf16));
+    q0.memcpy(bnd.data(), ds2_pf_bnd_dev_[static_cast<size_t>(R.slot)], bnd.size() * sizeof(bf16));
+    q0.memcpy(h.data(), head_->card(0).out + static_cast<size_t>((m - 1) % k::kDecodeRows) * H, h.size() * sizeof(bf16));
+    if (sel_sparse) q0.memcpy(selh.data(), ds2_pf_sel_dev_[static_cast<size_t>(R.slot)], selh.size() * sizeof(int32_t));
+    q0.wait();
+    dspine2_->prefill_chunk(R.slot, m, aux.data(), h.data(), bnd.data(), 0,
+                            sel_sparse ? ds2_pf_sel_lists(selh.data(), taps) : std::vector<std::vector<int32_t>>{});
+  }
   pf_run_.reset();
 }
 
@@ -2264,6 +2355,31 @@ void Model::pf_finish_merged() {
     s.pos += ln.m;
     s.last_rows = 0;
     s.pf_committed = true;
+  }
+  if (dspine2_ && !mtp_) {
+    // Every member's captured rows into its slot's kept first-draft context: the member's own rows
+    // (the call captured them at the member's offset), the target's final hidden at the member's
+    // head row, and the anchor row is the member's index in the call.
+    auto &q0 = fab_.compute(0);
+    std::vector<bf16> aux(static_cast<size_t>(dspine2_->feature_cols()));
+    std::vector<bf16> h(static_cast<size_t>(H));  // the member's final hidden row: card 0's out is device memory, prefill_chunk reads it on the host
+    for (int i = 0; i < K; ++i) {
+      const PfRun::Lane &ln = R.members[static_cast<size_t>(i)];
+      const int nr = std::min(3, ln.m);
+      std::vector<bf16> bnd(static_cast<size_t>(nr) * dspine2_->boundary_cols());
+      q0.memcpy(aux.data(), ds2_pf_aux_dev_[static_cast<size_t>(ln.slot)], aux.size() * sizeof(bf16));
+      q0.memcpy(bnd.data(), ds2_pf_bnd_dev_[static_cast<size_t>(ln.slot)], bnd.size() * sizeof(bf16));
+      q0.memcpy(h.data(), head_->card(0).out + static_cast<size_t>(i) * H, h.size() * sizeof(bf16));
+      // The member's last row's captured selection (the in-loop kernels' staging) back to host:
+      // above 2,048 tokens the member's first draft's per-tap plans read it; at or below, dense.
+      const int taps = static_cast<int>(dspine2_->config().qsa_target_layers.size());
+      std::vector<int32_t> selh(static_cast<size_t>(taps) * (k::kQsaTopBlocks + 1));
+      const bool sel_sparse = (ln.pos + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
+      if (sel_sparse) q0.memcpy(selh.data(), ds2_pf_sel_dev_[static_cast<size_t>(ln.slot)], selh.size() * sizeof(int32_t));
+      q0.wait();
+      dspine2_->prefill_chunk(ln.slot, ln.m, aux.data(), h.data(), bnd.data(), i,
+                              sel_sparse ? ds2_pf_sel_lists(selh.data(), taps) : std::vector<std::vector<int32_t>>{});
+    }
   }
   pf_run_.reset();
 }

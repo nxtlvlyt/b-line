@@ -159,6 +159,11 @@ std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int
   m_.drop_fetched();
   m_.use_slot(slot);
   const int seqs = std::max(1, sequences);
+  if (m_.has_dspine2() && !m_.has_dflash() && !m_.has_drafter()) {
+    // DSpine2 chain-only: the depth gate decides; not draft-ready -> no drafts (plain decode).
+    if (m_.dspine2_draft_depth(depth, seg_rows_max()) < 1) return {};
+    return m_.dspine2_first_drafts(first, depth, seqs);
+  }
   if (!m_.has_drafter() && !m_.has_dflash()) return {};
   if (!m_.mtp_drafts(seqs)) {  // the prompt is in the DFlash drafter's context; depth 0 drafts nothing
     // (with the MTP layer beside it, its KV row of the prompt's last token is redone when needed)
@@ -214,6 +219,7 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) 
 std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
   m_.drop_fetched();
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
+  if (m_.has_dspine2() && !m_.has_dflash() && !m_.has_drafter()) return accept_dspine2(a);
   if (!m_.has_drafter() && !m_.has_dflash()) {
     std::vector<int> keep;
     keep.reserve(static_cast<size_t>(vsegs_));
@@ -252,6 +258,24 @@ std::vector<std::vector<int32_t>> StepModelAdapter::accept_dflash(const std::vec
     v.resize(std::min(v.size(), static_cast<size_t>(std::max(0, a[static_cast<size_t>(k)].depth))));
   }
   return out;
+}
+
+// Commit, then one DSpine2 chain pass: each segment's kept rows, the drafts from its token after
+// the kept rows (chain-only: no tree paths; the depth is the step's uniform one). Not draft-ready
+// (depth 0 everywhere) commits and drafts nothing.
+std::vector<std::vector<int32_t>> StepModelAdapter::accept_dspine2(const std::vector<SpecAccept> &a) {
+  std::vector<int> keep;
+  std::vector<int32_t> anchor;
+  int depth = 0;
+  for (int k = 0; k < vsegs_; ++k) {
+    const auto &x = a[static_cast<size_t>(k)];
+    keep.push_back(x.n);
+    anchor.push_back(x.next[x.n - 1]);
+    depth = std::max(depth, std::clamp(x.depth, 0, seg_rows_max() - 1));
+  }
+  m_.commit_batch(keep);
+  if (depth < 1) return std::vector<std::vector<int32_t>>(static_cast<size_t>(vsegs_));
+  return m_.dspine2_after_commit(keep, anchor.data(), depth);
 }
 
 // Pass 1 over every verified row of every segment (rows past n only write KV a later pass 1 rewrites), then commit,

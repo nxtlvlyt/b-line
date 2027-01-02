@@ -34,6 +34,13 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 
+// Defined in dspine_head.cpp (a host source of this library) so the code-bridge tensor contract is testable
+// without a device (tests/test_dspine.cpp); the header that would normally declare it is outside this change's
+// file set.
+namespace xenithium::arch::dflash {
+void dspine_bridge_contract(const model::Checkpoint &ck, int hidden, int layers, int64_t vocab);
+}
+
 namespace xenithium::arch {
 
 namespace k = kernels;
@@ -77,8 +84,17 @@ bool DFlashConfig::is_dflash(const std::string &dir) {
 
 DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   const auto mc = ModelConfig::load(dir);
-  bool arch = false, ds = false;
-  for (const auto &a : mc.architectures()) arch |= a == kDFlash2Arch, ds |= is_dspine_arch(a);
+  bool arch = false, ds = false, ds2 = false;
+  for (const auto &a : mc.architectures()) {
+    arch |= a == kDFlash2Arch;
+    ds |= is_dspine_arch(a);
+    ds2 |= is_dspine2_arch(a);
+  }
+  // DSpine2 / DBlaze V4 is no DFlash config: name it instead of letting a caller fall through to the DFlash path
+  // (the DSpine2 route detects those dirs itself; DFlashConfig loads DFlash 2 and DSpine v1 only).
+  if (ds2 && !arch && !ds)
+    throw std::runtime_error("dflash config.json: " + dir +
+                             " is a DSpine2 / DBlaze V4 drafter; DFlashConfig loads DFlash 2 and DSpine v1 only (use the DSpine2 path)");
   need(arch || ds, "architectures names none of " + block_drafter_arch_names() + " (" + dir + ")");
   const json::Value &t = mc.root();
   DFlashConfig c;
@@ -93,9 +109,12 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   c.max_positions = ModelConfig::need_int(t, "max_position_embeddings");
   c.eps = ModelConfig::need_num(t, "rms_norm_eps");
   c.window = as_int(ModelConfig::need_int(t, "sliding_window"), "sliding_window");
+  const json::Value &d = ModelConfig::need(t, "dflash_config");
   // the target's layer count; null / absent (RadixArk's Qwen4-35B-A3B DFlash 2 config) = not stated: the target_layer_ids
-  // bounds check against the target then stands alone (0 here)
-  c.target_layers_total = as_int(ModelConfig::int_or(t, "num_target_layers", 0), "num_target_layers");
+  // bounds check against the target then stands alone (0 here). The supplied DSpine checkpoints nest it under the raw
+  // dflash_config (tencent/Qwen4-35B-A3B-DSpine2-b8: 40), so fall back to dflash_config.num_target_layers.
+  c.target_layers_total =
+      as_int(ModelConfig::int_or(t, "num_target_layers", ModelConfig::int_or(d, "num_target_layers", 0)), "num_target_layers");
   c.causal = ModelConfig::need_bool(t, "is_causal");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.theta = ModelConfig::need_num(rope, "rope_theta");
@@ -108,7 +127,6 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   if (const json::Value *b = t.get("attention_bias")) need(!(b->is_bool() && b->b), "attention_bias true is not implemented");
   need(ModelConfig::str_or(t, "hidden_act", "silu") == "silu", "hidden_act other than silu");
   for (const auto &s : ModelConfig::need_strs(t, "layer_types")) need(s == "sliding_attention", "layer type '" + s + "' (sliding_attention expected)");
-  const json::Value &d = ModelConfig::need(t, "dflash_config");
   if (c.kind == Kind::dspine) {  // DSpine's config contract
     c.block = as_int(ModelConfig::need_int(t, "block_size"), "block_size");
     const json::Value &b = ModelConfig::need(d, "selected_prefix_code_bridge");
@@ -672,21 +690,9 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   const int H = cfg_.hidden, L = cfg_.layers, Cd = k::kDsCode, Rk = k::kDsRank;
   const size_t R = static_cast<size_t>(rows_), C = cards_.size();
   const model::Checkpoint ck = model::Checkpoint::open(dir);
-  auto shape_is = [&](const std::string &nm, std::vector<int64_t> s) {
-    if (ck.at(nm).shape != s) throw std::runtime_error("dflash (DSpine): unexpected shape of " + nm);
-  };
-  shape_is("selected_prefix_bridge.read_weight", {Cd, H});
-  shape_is("selected_prefix_bridge.early_read_weights", {L - 1, Cd, H});
-  shape_is("selected_prefix_bridge.feature_write_weights", {L, H, Rk});
-  for (const char *nm : {"selected_prefix_bridge.gate.weight", "selected_prefix_bridge.predecessor_gate.weight", "selected_prefix_bridge.prev.weight"}) shape_is(nm, {Rk, Cd});
-  shape_is("selected_prefix_bridge.gate.bias", {Rk});
-  shape_is("selected_prefix_bridge.codebook", {cfg_.vocab, Cd});
-  {  // the terminal projection is disabled in the checkpoints this serves: a nonzero one is refused
-    std::vector<uint16_t> o(static_cast<size_t>(Cd) * Rk);
-    read_bf16(ck, "selected_prefix_bridge.out.weight", 0, o.size(), o.data());
-    for (uint16_t v : o)
-      if (v & 0x7fff) throw std::runtime_error("dflash (DSpine): a nonzero terminal projection (selected_prefix_bridge.out.weight) is not implemented");
-  }
+  // The bridge tensor contract (names, shapes, dtype, zero terminal projection) lives in dspine_head.cpp so the
+  // host gate (tests/test_dspine.cpp) runs the same checks on a sparse-header checkpoint before any allocation.
+  dflash::dspine_bridge_contract(ck, H, L, cfg_.vocab);
   // bf16 [n][k] row-major -> packed tiles on every card: int8 per row (absmax / 127) like the drafter's other int8
   // matrices, or bf16 when its matrices are (DFlashOptions::dense_bytes 2)
   const bool bridge_i8 = opt_.dense_bytes != 2;

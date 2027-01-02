@@ -1378,16 +1378,51 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.kv_capacity_errors));
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
-    metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
+    // The combined spec_decode_* numbers carry the model drafter's and lookup's drafts together (they are the
+    // vLLM-compatible totals); the split below states each drafter's contribution on its own, so a lookup-only
+    // run is never read as the drafter's acceptance.
+    metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request (the model drafter's and lookup's together; the split is in the xenithium:drafter_* and xenithium:lookup_* series).",
            static_cast<double>(st.spec_drafts));
-    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "Accepted draft tokens.",
+    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "Accepted draft tokens (the model drafter's and lookup's together; never one drafter's alone).",
            static_cast<double>(st.spec_accepted_tokens));
-    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "Proposed draft tokens.",
+    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "Proposed draft tokens (the model drafter's and lookup's together).",
            static_cast<double>(st.spec_draft_tokens));
     metric("xenithium:lookup_steps_total", "counter", "Speculative steps drafted by lookup (XEN_LOOKUP), one per request.",
            static_cast<double>(st.lookup_steps));
     metric("xenithium:lookup_accepted_tokens_total", "counter", "Accepted lookup draft tokens.",
            static_cast<double>(st.lookup_accepted_tokens));
+    metric("xenithium:lookup_draft_tokens_total", "counter", "Proposed lookup draft tokens (XEN_LOOKUP).",
+           static_cast<double>(st.lookup_draft_tokens));
+    {  // the model drafter's own counters, labelled with the kind GET /v1/models reports (dspine2 / dflash2 / mtp)
+      std::string dlabel = label.substr(0, label.size() - 1);
+      dlabel += ",drafter=";
+      json::write_string(cfg.drafter.empty() ? std::string("unknown") : cfg.drafter, dlabel);
+      dlabel += "}";
+      auto metric_d = [&](const char* name, const char* type, const char* help, double v) {
+        s += "# HELP ";
+        s += name;
+        s += " ";
+        s += help;
+        s += "\n# TYPE ";
+        s += name;
+        s += " ";
+        s += type;
+        s += "\n";
+        s += name;
+        s += dlabel;
+        char b[48];
+        std::snprintf(b, sizeof(b), " %.17g\n", v);
+        s += b;
+      };
+      metric_d("xenithium:drafter_steps_total", "counter", "Speculative steps whose drafts came from the model's drafter, one per request.",
+               static_cast<double>(st.drafter_steps));
+      metric_d("xenithium:drafter_draft_tokens_total", "counter", "Draft tokens proposed by the model's drafter.",
+               static_cast<double>(st.drafter_draft_tokens));
+      metric_d("xenithium:drafter_accepted_tokens_total", "counter", "Draft tokens accepted from the model's drafter (bonus token excluded).",
+               static_cast<double>(st.drafter_accepted_tokens));
+      metric_d("xenithium:drafter_accepted_length", "gauge", "Accepted draft tokens per speculative step of the model's drafter (derived: accepted / steps; 0 = no steps yet).",
+               st.drafter_steps ? static_cast<double>(st.drafter_accepted_tokens) / static_cast<double>(st.drafter_steps) : 0.0);
+    }
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";

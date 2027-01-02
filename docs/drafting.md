@@ -219,6 +219,14 @@ With the full settings, the server reports these tokens per model step:
 
 How much the drafter helps depends on what the model writes. Code and maths are easy to guess; free prose is hard.
 
+Acceptance is reported per drafter, never combined into one number that hides a zero-contribution drafter:
+`/metrics` carries the model drafter's own series (`xenithium:drafter_steps_total`,
+`xenithium:drafter_draft_tokens_total`, `xenithium:drafter_accepted_tokens_total`, plus the derived
+`xenithium:drafter_accepted_length`, labelled with the drafter kind from `GET /v1/models`) beside lookup's
+(`xenithium:lookup_steps_total`, `xenithium:lookup_draft_tokens_total`, `xenithium:lookup_accepted_tokens_total`).
+The combined `vllm:spec_decode_*` totals stay for vLLM compatibility, but they are the two drafters together:
+a lookup-only run shows `spec_decode_num_accepted_tokens_total` moving while `drafter_accepted_tokens_total` stays 0.
+
 ## Numbers with the drafter on and off
 
 **One card** ([proof/PROOF.md](../proof/PROOF.md); raw stream logs in `proof/RAW/`). One user, 512-token answers,
@@ -265,15 +273,63 @@ XENITHIUM_QWEN4_DFLASH2_DIR=~/models-src/Qwen4-35B-A3B-Dflash2 build/xenithium-t
 
 The config check runs on the CPU. The rest of that gate needs a card.
 
-## DSpine2 status (`v1.5.13` — WIP)
+## DSpine2 status (`v1.5.13` — host support delivered, device drafting off)
 
-`Qwen4DSpine2DraftModel` zero-KV drafter kernels are in-tree as **work in progress**: the checkpoint weight loader and
-serving decode loop are not wired yet. Passing a DSpine2 checkpoint to `--drafter-model` on `qwen38` now fails fast
-before `DFlashConfig::load()` with a clear `serve::OptionError`:
+`Qwen4DSpine2DraftModel` (`tencent/Qwen4-35B-A3B-DSpine2-b8`, Apache-2.0) is **host-supported and verified**; the device-side draft
+orchestration is **not landed yet**, so the server serves plain decode with the drafter attached.
 
-> `--drafter-model <dir>: detected <arch> — DSpine2 zero-KV drafter kernels are in-tree (WIP: checkpoint weight loader & serve decode loop are not wired yet); use a DBlaze-V4 or DFlash2 drafter for now.`
+**Delivered and verified:**
 
-Use **`DBlaze-V4`** (`Qwen4-35B-A3B-B-Line-DBlaze-V4`) or **`DFlash2`** until the DSpine2 loader and decode loop land.
+- Strict detection: `arch::dspine2::detect_dspine2_dir()` claims a directory only when its `config.json` declares
+  `Qwen4DSpine2DraftModel`; `serve.cpp` routes such a `--drafter-model` to `Qwen38DSpine2` (never through DFlashOptions), and
+  `GET /v1/models` reports `"drafter":"dspine2"`.
+- `DSpine2Config` contract: the draft tensors load as the checkpoint holds them — BF16/F32, with `bridge.core_ids` I64 upstream
+  (converted to I32). A `use_fp8_weights` key is informational only; there is no FP8 draft binding.
+- Weight loader with named rejections: target-hidden mismatch, `block_size != 8`, bad tap/GDN layer maps and out-of-range
+  bindings each fail with a message naming the offending value.
+- Target QSA/GDN binding: the drafter reads the target's resident QSA caches and GDN state (zero draft KV ring).
+- Host chain reference parity in `tests/test_dspine2_host.cpp`, including the real-pack contract test against the converted
+  pack (`XEN_DSPINE2_REAL_PACK`).
+- The real pack converts and verifies: `tencent/Qwen4-35B-A3B-DSpine2-b8` at revision
+  `a548885901d0483d8ccf015593de2b10b2169a0d` (model.safetensors 1,122,088,024 bytes) passes
+  `scripts/qwen4/convert_dspine2_pack.py` (181 upstream tensors → 179 converted) and `--verify-pack`.
+- The server attaches the drafter and the banner states the draft state honestly: with device drafting off it prints
+  `drafting: OFF (<named reason>)` next to the `DSpine2 zero-KV drafter` line.
+
+**Not delivered:** device draft orchestration. The draft chain runs on the card and matches the CPU reference
+(`tests/test_dspine2_gpu.cpp`), but it is not connected to the server's state yet: it reads the target's KV as flat BF16
+where the server keeps pages (int8 by default), it reads slot 0's GDN state for every slot, and it runs on one card only.
+The readiness flag stays off and decode runs plain until that is done. No acceptance-rate numbers exist yet — do not
+expect spec-decode counters to move.
+
+**Get it, convert, and serve:**
+
+```bash
+pipx install huggingface_hub     # the `hf` command, if you do not have it
+hf download tencent/Qwen4-35B-A3B-DSpine2-b8 --revision a548885901d0483d8ccf015593de2b10b2169a0d \
+  --local-dir ~/models-src/Qwen4-35B-A3B-DSpine2-b8
+sha256sum ~/models-src/Qwen4-35B-A3B-DSpine2-b8/model.safetensors
+# a2fce3be9c800aac4d8e429abcf5898e362614666bbd4d1337a045e5ee6b1af2
+
+# convert to the B-Line pack (needs torch + safetensors in the Python env; self-test first,
+# --cpp-verifier cross-checks with the host binary)
+python3 scripts/qwen4/convert_dspine2_pack.py --self-test --cpp-verifier build/xenithium-test-dspine2-host
+python3 scripts/qwen4/convert_dspine2_pack.py \
+  --src ~/models-src/Qwen4-35B-A3B-DSpine2-b8 --dst ~/models-src/Qwen4-35B-A3B-DSpine2-b8-bline
+
+# serve with the drafter attached (drafting stays OFF until the device chain lands)
+build/xenithium-server --model <target> --drafter-model ~/models-src/Qwen4-35B-A3B-DSpine2-b8-bline
+# or via scripts/start-server.sh: XEN_DRAFTER_MODEL=~/models-src/Qwen4-35B-A3B-DSpine2-b8-bline
+```
+
+Flags with no DSpine2 meaning are rejected, not ignored: `--drafter-tree` (DSpine2 verifies its eight-row block as a
+chain — no draft trees), `--drafter-feat-tap` / `--drafter-feat-shift` (target taps come from the checkpoint's own config),
+`--q38-drafter-int4` (draft matrices load as the checkpoint holds them), `--draft-vocab` (the tail scores with the
+target's lm_head).
+
+**Unsupported boundaries:** no training, no Apple Metal/MLX execution, no port beyond `qwen38`, Muse stays contract-level,
+no draft trees (chain-only), no FP8 draft binding. Use **`DBlaze-V4`** or **`DFlash2`** if you need a drafting drafter
+today.
 
 ## Known limits
 

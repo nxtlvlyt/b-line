@@ -401,8 +401,30 @@ target_include_directories(xenithium-test-ze-tree-exactness-host PRIVATE ${PROJE
 xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS Threads::Threads)
 xenithium_test(vit-cpu-attention-host SOURCE test_vit_cpu_attention_host.cpp LIBS Threads::Threads)
 
-xenithium_test(dspine2-host SOURCE test_dspine2_host.cpp LIBS xenithium_model xenithium_util)
+# Muse contract test: DFlashConfig::load runs the supplied Muse DSpine v1 config through the real loader (Kind::dspine
+# + code-bridge fields), so the host test links the arch/kernels libraries like test_dflash does; dflash.hpp carries
+# SYCL types, so the test compiles with -fsycl exactly like inkling2-vision-host (no device code is launched here).
+xenithium_test(dspine2-host SOURCE test_dspine2_host.cpp LIBS xenithium_model xenithium_util xenithium_arch xenithium_kernels)
+target_compile_options(xenithium-test-dspine2-host PRIVATE -fsycl)
+target_link_options(xenithium-test-dspine2-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
 target_include_directories(xenithium-test-dspine2-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(xenithium-test-dspine2-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # the supplied-checkpoint fixtures under tests/data
+
+# DSpine2 device gate: the ESIMD kernel family (CLSM QSA / GDN, SDCB QSP-Bridge, shared causal tail)
+# against the host references and the Qwen38DSpine2 adapter lifecycle, on a real card. SKIP (77) when no card is
+# visible -- the CPU-only dspine2-host gate ALWAYS carries the reference parity, so this gate never masks it.
+xenithium_test(dspine2-gpu GPU TIMEOUT 600 SOURCE test_dspine2_gpu.cpp LIBS xenithium_arch xenithium_kernels xenithium_util)
+target_compile_definitions(xenithium-test-dspine2-gpu PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/qwen4/dspine2
+set_tests_properties(dspine2-gpu PROPERTIES SKIP_RETURN_CODE 77)
+
+# Muse DSpine v1 contract gate: the supplied Muse-Glimmer-1.5-30B-DSpine config through
+# DFlashConfig::load, the code-bridge tensor contract (dspine_head.cpp) on a sparse-header checkpoint, and the
+# named rejections. Host only, like dspine2-host (dflash.hpp carries SYCL types); no device code is launched.
+xenithium_test(dspine SOURCE test_dspine.cpp LIBS xenithium_model xenithium_util xenithium_arch xenithium_kernels)
+target_compile_options(xenithium-test-dspine PRIVATE -fsycl)
+target_link_options(xenithium-test-dspine PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg" -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS})
+target_include_directories(xenithium-test-dspine PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(xenithium-test-dspine PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/muse/dspine
 
 xenithium_test(page-cache-host SOURCE test_page_cache_host.cpp LIBS xenithium_util)
 target_include_directories(xenithium-test-page-cache-host PRIVATE ${PROJECT_SOURCE_DIR}/include)

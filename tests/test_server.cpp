@@ -2679,7 +2679,9 @@ void test_batch_engine() {
     // up to 8 tokens and the output is the same as without; the drafter's passes of those steps are skipped (depth 0).
     std::vector<int32_t> out[2];
     int verifies[2] = {0, 0};
-    uint64_t lk_steps[2] = {0, 0}, lk_acc[2] = {0, 0};
+    uint64_t lk_steps[2] = {0, 0}, lk_acc[2] = {0, 0}, lk_prop[2] = {0, 0};
+    uint64_t dr_steps[2] = {0, 0}, dr_prop[2] = {0, 0}, dr_acc[2] = {0, 0};
+    uint64_t spec_steps[2] = {0, 0}, spec_prop[2] = {0, 0}, spec_acc[2] = {0, 0};
     bool ok = true;
     for (int lk = 0; lk < 2; ++lk) {
       FakeModel fm(1, 4096, 64, V);
@@ -2708,10 +2710,26 @@ void test_batch_engine() {
       verifies[lk] = fm.verifies;
       lk_steps[lk] = st.lookup_steps;
       lk_acc[lk] = st.lookup_accepted_tokens;
+      lk_prop[lk] = st.lookup_draft_tokens;
+      dr_steps[lk] = st.drafter_steps;
+      dr_prop[lk] = st.drafter_draft_tokens;
+      dr_acc[lk] = st.drafter_accepted_tokens;
+      spec_steps[lk] = st.spec_drafts;
+      spec_prop[lk] = st.spec_draft_tokens;
+      spec_acc[lk] = st.spec_accepted_tokens;
     }
     expect(ok && out[0] == out[1] && lk_steps[0] == 0 && lk_steps[1] > 0 && verifies[1] * 3 < verifies[0],
            "batch engine: lookup drafting on copied output: " + std::to_string(verifies[1]) + " verifies (off: " + std::to_string(verifies[0]) +
                "), " + std::to_string(lk_steps[1]) + " lookup steps, " + std::to_string(lk_acc[1]) + " lookup tokens accepted; output identical");
+    // The separated counters: the combined spec_* decompose exactly into the model drafter's and lookup's shares,
+    // and this run's lookup-only acceptance (the drafter is never right) is attributed to lookup alone -- a report
+    // built on the separated counters can never credit those tokens to the drafter.
+    expect(ok && dr_acc[0] == 0 && dr_acc[1] == 0 && lk_acc[1] > 0 && lk_prop[1] > 0 &&
+               spec_steps[0] == dr_steps[0] && spec_prop[0] == dr_prop[0] && spec_acc[0] == dr_acc[0] &&
+               spec_steps[1] == dr_steps[1] + lk_steps[1] && spec_prop[1] == dr_prop[1] + lk_prop[1] && spec_acc[1] == dr_acc[1] + lk_acc[1],
+           "batch engine: separated drafter / lookup acceptance: drafter accepted " + std::to_string(dr_acc[0]) + " (lookup off) / " +
+               std::to_string(dr_acc[1]) + " (lookup on, never right), lookup accepted " + std::to_string(lk_acc[1]) + " of " + std::to_string(spec_acc[1]) +
+               " combined; spec_* = drafter_* + lookup_* exactly");
   }
   {
     // adaptive depth up to a whole 8-row verify (depth 7, the DFlash drafter's block). Drafts right except where
@@ -6681,6 +6699,14 @@ void test_server(const std::string &tokdir) {
                res.body.find("vllm:request_time_per_output_token_seconds_count") != std::string::npos &&
                res.body.find("vllm:request_success_total{model_name=\"test-model\",finished_reason=\"length\"}") != std::string::npos,
            "server: /metrics carries inter-token latency, per-request tokens and request_success_total (c590)");
+    // The separated acceptance series: the drafter's own counters (labelled with its kind) beside lookup's, so a
+    // lookup-only run is never read as the drafter's acceptance.
+    expect(res.body.find("xenithium:drafter_steps_total{model_name=\"test-model\",drafter=\"") != std::string::npos &&
+               res.body.find("xenithium:drafter_draft_tokens_total{model_name=\"test-model\",drafter=\"") != std::string::npos &&
+               res.body.find("xenithium:drafter_accepted_tokens_total{model_name=\"test-model\",drafter=\"") != std::string::npos &&
+               res.body.find("xenithium:drafter_accepted_length{model_name=\"test-model\",drafter=\"") != std::string::npos &&
+               res.body.find("xenithium:lookup_draft_tokens_total{model_name=\"test-model\"}") != std::string::npos,
+           "server: /metrics carries the separated drafter / lookup acceptance series (the drafter's labelled with its kind)");
   }
   r.srv->stop();
   r.th.join();

@@ -732,6 +732,15 @@ class Model {
   const Qwen38DSpine2 *dspine2() const { return dspine2_.get(); }
   bool has_dspine2() const { return dspine2_ != nullptr; }
   void mark_dspine2_gdn_precommitted(int slot, int target_layer);
+  // DSpine2 draft routing (chain-only): the depth the engine may draft this step (0 while the
+  // adapter is not draft-ready), the first drafts after prefill, and the post-commit draft pass.
+  int dspine2_draft_depth(int depth, int seg_rows) const;
+  std::vector<int32_t> dspine2_first_drafts(int first, int depth, int seqs);
+  std::vector<std::vector<int32_t>> dspine2_after_commit(const std::vector<int> &keep, const int32_t *anchor, int depth);
+  // The chain's GDN state for `slot`: the committed state plus the rows the last step accepted,
+  // replayed from the step's pending log into route.gdn_S (null when nothing is pending: the
+  // committed state is already current). The target's own S / window / log are never written.
+  void dspine2_gdn_route(int slot, Qwen38DSpine2::DraftRoute &route);
   // DFlash drafts after the last verify_batch + commit_batch: segment i (the verify's order) takes its verified rows as
   // the drafter's context and drafts from anchor[i] (the token after its keep[i] kept rows: the target's pick at its
   // last kept row), at most depth tokens per segment (the checkpoint's block - 1). depth 0 = context only (deferred, no
@@ -1375,10 +1384,41 @@ class Model {
   std::unique_ptr<arch::DFlash> dflash_;
   std::unique_ptr<Qwen38DSpine2> dspine2_;
   bool dspine2_step_precommitted_ = false;
+  // DSpine2 draft-state handoff: the advanced GDN state per eager layer (the last step's accepted
+  // rows replayed from its pending log -- device, one slot_S float buffer per eager layer) and the
+  // four small replay weights read once from the card (host fp32), in eager_gdn_layers() order.
+  std::vector<float *> ds2_gdn_s_dev_;
+  std::vector<kernels::GdnRefWeights> ds2_gdn_ref_w_;
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
   bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
+  // DSpine2 capture maps: ds2_feat_at_[l] = the aux-feature index captured after layer l's attention
+  // mixer (the reference hooks each tap's mixer input: the completed output of the tap layer) (-1 none);
+  // ds2_bnd_at_[l] = the eager GDN boundary index captured entering layer l (its mixer input) (-1 none).
+  std::vector<int> ds2_feat_at_;
+  std::vector<int> ds2_bnd_at_;
+  // DSpine2 prefill capture staging per slot (card 0): the chunk's last row's aux taps
+  // ([feature_cols]) and its last min(3, m) boundary rows ([3][boundary_cols]) of the attention
+  // mixer's output, until the call's finish merges them into the slot's kept first-draft context.
+  std::vector<sycl::ext::oneapi::bfloat16 *> ds2_pf_aux_dev_, ds2_pf_bnd_dev_;
+  void ds2_pf_capture(int slot, int layer, const sycl::ext::oneapi::bfloat16 *xa, int row0, int m);
+  // Per-segment DSpine2 commit records, replaced by each commit's via ds2_commit_records: {slot,
+  // capture row of the segment's last committed row}. dspine2_after_commit consumes them (the
+  // post-commit chain's anchor row) and clears.
+  std::vector<std::pair<int, int>> ds2_commit_info_;
+  // DSpine2 QSA selection capture: the target indexer's selection for each step's / prompt's last
+  // committed row, per tap (contract tap order). ds2_qsa_tap_at_[l] = the QSA layer l's tap index
+  // (-1 none). Decode: ds2_sel_capture copies the step's sel / sel_n rows into ds2_sel_dev_ /
+  // ds2_seln_dev_ (card 0's queue, in order after the layer's select -- the next QSA layer
+  // overwrites the scratch); dspine2_after_commit reads the staging back and takes the anchor
+  // row's lists. Prefill: ds2_pf_sel_capture copies the lane's / member's last row per tap into
+  // ds2_pf_sel_dev_[slot]; pf_finish / pf_finish_merged read it back with the kept rows.
+  std::vector<int> ds2_qsa_tap_at_;
+  int32_t *ds2_sel_dev_ = nullptr, *ds2_seln_dev_ = nullptr;
+  std::vector<int32_t *> ds2_pf_sel_dev_;
+  void ds2_sel_capture(int tap, int rows);
+  void ds2_pf_sel_capture(int slot, int tap, int row_last);
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   // XEN_PF_DFLASH_CTX in effect (pf_exact.hpp PfDfCtx), and the pass kept past its call's pick
   // (`after`): its rows from prefill_features row row0, positions pos0.., the slot, the prefill wire's parity it took,

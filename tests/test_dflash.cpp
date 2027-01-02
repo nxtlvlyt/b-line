@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/dspine2/engine.hpp"  // DSpine2 boundary regression: detect_dspine2_dir
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/drafter/dspine.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -698,11 +699,44 @@ void test_qwen4_config(const std::string &dir, const std::string &label) {
   }
 }
 
+// DSpine2 boundary regression: the DSpine2 detector claims the DSpine2 fixture and does NOT claim
+// the DFlash2 fixture; the DFlash config path rejects a DSpine2 drafter dir by name (it must not silently load as
+// DFlash2); the shared WIP refusal names the architecture; and DFlash2 stays unchanged (its fixture still loads as
+// Kind::dflash2). This is the "unsupported DFlash tree flags with DSpine2 fail clearly" + "DFlash unchanged when
+// DSpine2 not selected" QA boundary, host-side (no card needed).
+void test_dspine2_boundary() {
+  const std::string ds2_dir = std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dspine2";
+  const std::string df2_dir = std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dflash2";
+  const auto i_ds2 = xenithium::arch::dspine2::detect_dspine2_dir(ds2_dir);
+  expect(i_ds2.is_dspine2 && i_ds2.architecture == "Qwen4DSpine2DraftModel",
+         "detect_dspine2_dir claims the Qwen4 DSpine2 fixture as Qwen4DSpine2DraftModel");
+  const auto i_df2 = xenithium::arch::dspine2::detect_dspine2_dir(df2_dir);
+  expect(!i_df2.is_dspine2, "detect_dspine2_dir does NOT claim the DFlash2 fixture (DFlash2 stays untouched)");
+  bool threw = false;
+  std::string msg;
+  try {
+    (void)xenithium::arch::DFlashConfig::load(ds2_dir);
+  } catch (const std::exception &e) {
+    threw = true;
+    msg = e.what();
+  }
+  expect(threw && msg.find("DSpine2") != std::string::npos,
+         "DFlashConfig::load rejects a DSpine2 drafter dir naming 'DSpine2' (got: " + msg + ")");
+  bool df2_ok = false;
+  try {
+    df2_ok = xenithium::arch::DFlashConfig::load(df2_dir).kind == xenithium::arch::DFlashConfig::Kind::dflash2;
+  } catch (const std::exception &e) {
+    expect(false, std::string("the DFlash2 fixture still loads: ") + e.what());
+  }
+  expect(df2_ok, "DFlashConfig::load still loads the DFlash2 fixture as Kind::dflash2 (no regression)");
+}
+
 }  // namespace
 
 int main() {
   test_qwen4_config(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dflash2", "in-tree fixture");
   if (const char *e = std::getenv("XENITHIUM_QWEN4_DFLASH2_DIR"); e && *e) test_qwen4_config(e, std::string("download at ") + e);
+  test_dspine2_boundary();  // DSpine2 detector + DFlash-config rejection boundary
   try {
     const auto loader = xenithium::l0::Loader::open();
     auto dev = xenithium::Device::open(loader, 0);

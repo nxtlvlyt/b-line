@@ -266,7 +266,9 @@
 // same step; 0 = one depth for all. The output is unchanged.
 // --lookup 0|2..8 [4] (with a drafter) lookup drafting: a step's drafts may come from the request's own tokens (the
 // tokens after the latest earlier occurrence of its last N tokens) when that has recently yielded more tokens per step
-// than the drafter, skipping the drafter's pass. The output is unchanged.
+// than the drafter, skipping the drafter's pass. The output is unchanged. Lookup's proposed and accepted tokens are
+// counted separately from the drafter's (/metrics: xenithium:lookup_* vs xenithium:drafter_*); the drafter's
+// acceptance never includes lookup's tokens.
 // --conf-rows 0|1 [1] (qwen38 with the DFlash drafter alone; with --unequal-segments 1): where every stream drafts a
 // 4-row block (13-16 streams, 7-8), each step gives its rows to the drafts the drafter is surest of: half the streams
 // or so verify 4 rows, the rest 2, from a few layouts whose step graphs the warm-up records (contexts up to 64K tokens,
