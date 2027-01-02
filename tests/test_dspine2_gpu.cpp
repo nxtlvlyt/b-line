@@ -31,6 +31,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <map>
 #include <unordered_set>
 #include <vector>
 
@@ -46,12 +47,15 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/gumbel.hpp"
+#include "dspine2_chain_fixture.hpp"
 
 namespace {
 
 namespace ds2 = xenithium::arch::dspine2;
 namespace kq = xenithium::kernels::dspine2;
 namespace qa = xenithium::arch::qwen38;
+namespace cr = xenithium::arch::dspine2::chain_ref;
+namespace dsl = xenithium::arch::qwen38::dspine2_loader;
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 using MK = xenithium::l0::MemKind;
@@ -303,6 +307,40 @@ void test_qsa_select(xenithium::Device &dev) {
                                         nullptr, z.data(), 9, 1, 1, 16, 1)
         .wait();
   }, "rows must be 1..8", "clsm_qsa_combine rejects rows=9");
+}
+
+// ---- ds2_copy_selection: the captures move one selection table's rows with df_copy_cols; the row
+// offsets must ride the int32 pointers -- a cast-first offset halves them and reads the wrong rows
+// (the empty first draft's list). Always runs: no pack, no weights. ----
+void test_ds2_copy_selection(xenithium::Device &dev) {
+  const int TB = 512;  // kernels::kQsaTopBlocks: the ids' per-row width
+  const int T = 600;   // rows, each encoding its row number in its ids and its count
+  std::vector<int32_t> sel(static_cast<size_t>(T) * TB), seln(T);
+  for (int r = 0; r < T; ++r) {
+    for (int c = 0; c < TB; ++c) sel[static_cast<size_t>(r) * TB + c] = r * 1000 + c;
+    seln[static_cast<size_t>(r)] = r;
+  }
+  auto *d_sel = up(dev, sel), *d_seln = up(dev, seln);
+  auto *d_id1 = dev.alloc<int32_t>(TB, MK::Device), *d_n1 = dev.alloc<int32_t>(1, MK::Device);
+  auto *d_id8 = dev.alloc<int32_t>(8 * TB, MK::Device), *d_n8 = dev.alloc<int32_t>(8, MK::Device);
+  // One even and one odd row above 300: dst row 0 must hold exactly that source row.
+  for (int row0 : {302, 303}) {
+    qa::ds2_copy_selection(dev.compute(), d_sel, d_seln, row0, 1, d_id1, d_n1);
+    const auto got = down(dev, d_id1, TB), gotn = down(dev, d_n1, 1);
+    bool ok = gotn[0] == row0;
+    for (int c = 0; c < TB && ok; ++c) ok = got[static_cast<size_t>(c)] == row0 * 1000 + c;
+    expect(ok, "ds2_copy_selection copies row " + std::to_string(row0) + " whole (ids and count encode the row)");
+  }
+  // A block of 8 rows: dst row r must hold source row 500 + r, ids and counts.
+  qa::ds2_copy_selection(dev.compute(), d_sel, d_seln, 500, 8, d_id8, d_n8);
+  const auto got8 = down(dev, d_id8, 8 * TB), gotn8 = down(dev, d_n8, 8);
+  bool ok8 = true;
+  for (int r = 0; r < 8 && ok8; ++r) {
+    ok8 = gotn8[static_cast<size_t>(r)] == 500 + r;
+    for (int c = 0; c < TB && ok8; ++c) ok8 = got8[static_cast<size_t>(r) * TB + c] == (500 + r) * 1000 + c;
+  }
+  expect(ok8, "ds2_copy_selection copies a block of 8 rows (from row 500) whole, ids and counts");
+  dev.release(d_sel); dev.release(d_seln); dev.release(d_id1); dev.release(d_n1); dev.release(d_id8); dev.release(d_n8);
 }
 
 // ---- 3. CLSM GDN: 4-tap masked conv, in-block WY7 + gated RMS norm, accepted-row replay commit ----
@@ -1204,9 +1242,10 @@ void test_full_block_gpu(xenithium::Fabric &fab) {
            std::equal(slab.begin(), slab.begin() + static_cast<std::ptrdiff_t>(ser.size()), ser.begin());
   };
   std::vector<int> marked_layers;  // declared before run_cycle: its commit callbacks capture it by reference
-  // The full cycle, exactly as the engine drives it: anchor commit, then the eight-row block commit.
+  // The full cycle, exactly as the engine drives it: the one-row anchor commit (its core already
+  // committed S, so no eager S replay), then the eight-row block commit.
   auto run_cycle = [&](qa::Qwen38DSpine2 &ad) {
-    ad.on_target_commit(0, 1, 0, [&](int l) { marked_layers.push_back(l); }, rows1.data());
+    ad.on_target_commit(0, 1, 0, [&](int l) { marked_layers.push_back(l); }, rows1.data(), false);
     ad.on_target_commit(0, 8, 0, [&](int l) { marked_layers.push_back(l); }, rows8.data());
   };
 
@@ -1223,12 +1262,24 @@ void test_full_block_gpu(xenithium::Fabric &fab) {
     return true;
   });
 
-  // -- one-row anchor through the adapter.
-  run_cycle(ad);
-  expect(executor_calls.size() == 4 && executor_calls[0] == std::make_pair(34, 1) &&
-             executor_calls[1] == std::make_pair(38, 1) && executor_calls[2] == std::make_pair(34, 8) &&
-             executor_calls[3] == std::make_pair(38, 8),
-         "full-block GPU: the adapter forwards accept_rows 1 then 8 to the eager GDN executor for {34,38}");
+  // -- one-row anchor commit: the rings and committed_pos advance with its row; the eager S replay
+  // does not run (a one-row step's core committed S after the row).
+  ad.on_target_commit(0, 1, 0, [&](int l) { marked_layers.push_back(l); }, rows1.data(), false);
+  {
+    auto &st = ad.slot_state(0);
+    expect(st.committed_pos == 1, "full-block GPU: the one-row anchor commit advances committed_pos");
+    bool rings_ok = st.gdn_bnd.size() >= 2;
+    for (int g = 0; g < 2 && rings_ok; ++g)
+      rings_ok &= st.gdn_bnd[g].valid == 1 && st.gdn_bnd[g].tap_value(2, 0) == bf16r(anchors[g][0]);
+    expect(rings_ok, "full-block GPU: the one-row anchor commit leaves its row in rings 0/1 (newest tap)");
+  }
+  expect(executor_calls.empty() && marked_layers.empty(),
+         "full-block GPU: the one-row anchor commit does not run the eager GDN executor (S is already advanced)");
+  // -- the eight-row block commit runs the executor and overwrites the taps.
+  ad.on_target_commit(0, 8, 0, [&](int l) { marked_layers.push_back(l); }, rows8.data());
+  expect(executor_calls.size() == 2 && executor_calls[0] == std::make_pair(34, 8) &&
+             executor_calls[1] == std::make_pair(38, 8),
+         "full-block GPU: the eight-row block commit forwards accept_rows 8 to the eager GDN executor for {34,38}");
   {
     auto &st = ad.slot_state(0);
     expect(st.committed_pos == 9, "full-block GPU: anchor(1) + block(8) reaches committed_pos 9");
@@ -1246,8 +1297,8 @@ void test_full_block_gpu(xenithium::Fabric &fab) {
            "full-block GPU: the unused ring (2) stays pristine through the cycle");
     expect(slab_prefix_matches(ad, 0), "full-block GPU: the synced slab prefix == serialize() after both commits");
   }
-  expect(marked_layers.size() == 4,
-         "full-block GPU: mark_precommitted fires for both layers on each fully-committed commit");
+  expect(marked_layers.size() == 2,
+         "full-block GPU: mark_precommitted fires for both layers on the eight-row block commit only");
   const std::vector<uint8_t> slab_run1 = read_slab(ad, 0);
 
   // -- snapshot/restore: slot_restored adopts the synced slab without losing state.
@@ -1470,6 +1521,86 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
                                     std::to_string(call) + "; got" + list + ")");
       }
     }
+    // The route's advanced GDN state replaces the bound committed state per eager layer: a perturbed
+    // S must change the drafts (the chain reads the route's state, not the bound one).
+    {
+      qa::Qwen38DSpine2::DraftRoute route;
+      route.anchor_tok = 5;
+      route.pos = 64;
+      const std::vector<int32_t> bound = ad.draft_chain(0, route, 7);
+      std::vector<void *> perturbed(2);
+      for (int i = 0; i < 2; ++i) {
+        std::vector<float> s(kGdnSlotS);
+        q.memcpy(s.data(), ft.gdn_S[i], s.size() * sizeof(float)).wait_and_throw();
+        for (auto &v : s) v += 0.5f;
+        perturbed[i] = fab.alloc(0, s.size() * sizeof(float));
+        q.memcpy(perturbed[i], s.data(), s.size() * sizeof(float)).wait_and_throw();
+        route.gdn_S[i] = static_cast<const float *>(perturbed[i]);
+      }
+      const std::vector<int32_t> with_state = ad.draft_chain(0, route, 7);
+      expect(with_state != bound,
+             "draft-half: the chain reads the route's advanced GDN state (a perturbed S changes the drafts)");
+      for (int i = 0; i < 2; ++i) fab.release(perturbed[i]);
+    }
+    // ---- Gates: device orchestration + the zero-KV contract ---------------------------------------
+    {
+      // (a) Device-orchestration assertion: the load-time derived cache makes per-pass weight
+      // re-derivation ZERO, and the per-pass host<->device traffic is the fixed named-readback set
+      // (identical across passes -- no per-step growth, no re-derivation drift).
+      ad.reset_draft_counters();
+      qa::Qwen38DSpine2::DraftRoute route;
+      route.anchor_tok = 5;
+      route.pos = 64;
+      const std::vector<int32_t> p1 = ad.draft_chain(0, route, 7);
+      const int64_t rt1 = ad.draft_round_trips();
+      const std::vector<int32_t> p2 = ad.draft_chain(0, route, 7);
+      const int64_t rt2 = ad.draft_round_trips() - rt1;
+      expect(ad.draft_derived_fallbacks() == 0,
+             "the card path never re-derives weights per pass (the derived cache always hits)");
+      expect(rt1 == rt2 && rt1 > 0,
+             "per-pass host<->device traffic is the fixed named-readback set (identical across passes)");
+      expect(!p1.empty() && p1 == p2,
+             "determinism -- two passes over the same state draft bit-identical tokens");
+
+      // (b) Zero-KV: the chain reads the target's GDN S READ-ONLY -- S is unchanged across a pass.
+      std::vector<float> s_before(kGdnSlotS), s_after(kGdnSlotS);
+      q.memcpy(s_before.data(), ft.gdn_S[0], s_before.size() * sizeof(float)).wait_and_throw();
+      ad.draft_chain(0, route, 7);
+      q.memcpy(s_after.data(), ft.gdn_S[0], s_after.size() * sizeof(float)).wait_and_throw();
+      expect(s_before == s_after,
+             "zero-KV: the chain reads the target GDN S read-only (S unchanged by a draft pass)");
+
+      // (c) bf16 boundary taps live in the per-slot slab: the commit wrote them there and the chain
+      // reads the slab in place (no draft KV pool, no per-layer upload).
+      const auto &snap = ad.slot_state(0);
+      const size_t taps_off = 8u * sizeof(uint32_t) + sizeof(int64_t) +
+                              static_cast<size_t>(snap.hidden) * sizeof(uint16_t) +
+                              static_cast<size_t>(snap.d_sp) * sizeof(uint16_t);
+      const auto pieces = ad.snap_pieces(0, 0);
+      bool slab_ok = pieces.size() == 1;
+      if (slab_ok) {
+        const uint8_t *slab = static_cast<const uint8_t *>(pieces[0].first);
+        const size_t stride = sizeof(int32_t) + 3u * static_cast<size_t>(snap.hidden) * sizeof(uint16_t);
+        for (int g = 0; g < snap.num_gdn && slab_ok; ++g) {
+          // The ring stores a valid int32 before its taps; probe both candidate offsets and report which
+          // (if any) matches the host mirror, so the layout is proven rather than assumed.
+          const uint8_t *ring_base = slab + taps_off + static_cast<size_t>(g) * stride;
+          std::vector<uint16_t> at_valid(3 * snap.hidden), at_taps(3 * snap.hidden);
+          q.memcpy(at_valid.data(), ring_base, at_valid.size() * sizeof(uint16_t)).wait_and_throw();
+          q.memcpy(at_taps.data(), ring_base + sizeof(int32_t), at_taps.size() * sizeof(uint16_t)).wait_and_throw();
+          const bool match_taps = at_taps == snap.gdn_bnd[static_cast<size_t>(g)].taps_bf16;
+          const bool match_valid = at_valid == snap.gdn_bnd[static_cast<size_t>(g)].taps_bf16;
+          std::printf("[slab] ring %d: valid=%d match@taps(+4)=%d match@valid(+0)=%d host[0..2]=%u,%u,%u dev_taps[0..2]=%u,%u,%u\n",
+                      g, snap.gdn_bnd[static_cast<size_t>(g)].valid, static_cast<int>(match_taps),
+                      static_cast<int>(match_valid), static_cast<unsigned>(snap.gdn_bnd[static_cast<size_t>(g)].taps_bf16[0]),
+                      static_cast<unsigned>(snap.gdn_bnd[static_cast<size_t>(g)].taps_bf16[1]),
+                      static_cast<unsigned>(snap.gdn_bnd[static_cast<size_t>(g)].taps_bf16[2]),
+                      static_cast<unsigned>(at_taps[0]), static_cast<unsigned>(at_taps[1]), static_cast<unsigned>(at_taps[2]));
+          slab_ok = match_taps;
+        }
+      }
+      expect(slab_ok, "zero-KV: bf16 boundary taps live in the per-slot slab (device bits == host mirror)");
+    }
     for (int i = 0; i < 5; ++i) { fab.release(ft.qsa_k[i]); fab.release(ft.qsa_v[i]); }
     for (int i = 0; i < 2; ++i) { fab.release(ft.gdn_S[i]); fab.release(ft.win0[i]); fab.release(ft.win1[i]); }
     fab.release(embed_pinned);
@@ -1586,8 +1717,10 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
     tb.qsa.slot_pages = 1;
     tb.qsa.pool_pages = 2;
     tb.qsa.pages = table;
-    tb.qsa.ks = static_cast<const float *>(ksc);
-    tb.qsa.vs = static_cast<const float *>(vsc);
+    for (int i = 0; i < 5; ++i) {  // every QSA tap: the shared synthetic pool stands in for each layer's own
+      tb.qsa.ks[static_cast<size_t>(i)] = static_cast<const float *>(ksc);
+      tb.qsa.vs[static_cast<size_t>(i)] = static_cast<const float *>(vsc);
+    }
     tb.qsa.k_page_bytes = kpb;
     tb.qsa.v_page_bytes = kpb;
     tb.qsa.k_page_floats = kpf;
@@ -1649,7 +1782,7 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
     throws_with(
         [&] {
           void *a = nullptr, *b = nullptr;
-          qa::translate_paged_qsa_kv(ops, tb.qsa, 1, {0, 17}, kpool, vpool, a, b);
+          qa::translate_paged_qsa_kv(ops, tb.qsa, 0, 1, {0, 17}, kpool, vpool, a, b);
         },
         "outside the pool's 2 pages", "paged-server: a foreign page entry");
 
@@ -1781,6 +1914,132 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
 }
 
 
+// ---- 8b. Synthetic draft chain on the card (always, no pack) ---------------------------------------
+// Runs the PRODUCT chain -- run_draft_chain over card_chain_ops, the very construction draft_chain binds
+// -- on small synthetic weights and checks its tokens equal chain_ref::chain_run's. The shared fixture
+// (tests/dspine2_chain_fixture.hpp, the host gate's too) materialises the weights as named device
+// tensors -- one per entry of tensor_contract(cfg, bline_converted), packed exactly as the loader
+// stores them -- and the target state once for the reference and once in card memory. This is the
+// card-side parity the real-pack gate cannot carry in CI (no pack, no $HOME).
+void test_synthetic_chain_gpu(xenithium::Fabric &fab) {
+  const ds2_fixture::Fixture f = ds2_fixture::build();
+  const cr::ChainOut ref = ds2_fixture::reference_run(f);
+  const ds2::DSpine2Config &cfg = f.cfg;
+  const int H = cfg.hidden_size;
+  const int vocab = cfg.vocab_size;
+  auto &q = fab.compute(0);
+
+  auto tok_list = [](const std::vector<int32_t> &v) {
+    std::string s;
+    for (const int32_t t : v) s += " " + std::to_string(t);
+    return s;
+  };
+  // host floats (the fixture's fill is bf16-rounded) -> device bf16; fp32 state -> device fp32 as-is
+  auto up_bf16 = [&](const std::vector<float> &src) {
+    std::vector<uint16_t> bits(src.size());
+    for (size_t i = 0; i < src.size(); ++i) bits[i] = ds2::f32_to_bf16_bits(src[i]);
+    void *d = fab.alloc(0, bits.size() * sizeof(uint16_t));
+    q.memcpy(d, bits.data(), bits.size() * sizeof(uint16_t)).wait_and_throw();
+    return d;
+  };
+  auto up_f32 = [&](const std::vector<float> &src) {
+    void *d = fab.alloc(0, src.size() * sizeof(float));
+    q.memcpy(d, src.data(), src.size() * sizeof(float)).wait_and_throw();
+    return d;
+  };
+
+  std::vector<void *> keep;  // every device/pinned allocation, freed at the end
+
+  // 1. the weights: one device tensor per contract entry, the blob's bytes uploaded as the loader stores them.
+  const auto specs = dsl::tensor_contract(cfg, dsl::PackLayout::bline_converted);
+  const auto blobs = ds2_fixture::contract_blobs(f);
+  std::map<std::string, xenithium::load::DeviceTensor> weights;
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    const dsl::TensorSpec &t = specs[i];
+    const ds2_fixture::Blob &b = blobs[i];
+    void *d = fab.alloc(0, b.bytes.size());
+    q.memcpy(d, b.bytes.data(), b.bytes.size()).wait_and_throw();
+    keep.push_back(d);
+    xenithium::load::DeviceTensor &w = weights[t.name];
+    w.store = t.store;
+    int64_t numel = 1;
+    for (const int64_t dim : t.shape) numel *= dim;
+    w.rows = t.shape[0];
+    w.cols = numel / t.shape[0];
+    w.bytes = b.bytes.size();
+    w.ptr = static_cast<const uint8_t *>(d);
+  }
+  const auto lookup = [&weights](const std::string &name) -> const xenithium::load::DeviceTensor & {
+    return weights.at(name);
+  };
+  const qa::ChainOps ops = qa::card_chain_ops(fab, 0, lookup);
+
+  // 2. the target state, once in card memory (the reference above already consumed f.in on the host).
+  ds2::DSpine2TargetView view;
+  view.num_qsa = static_cast<int>(cfg.qsa_target_layers.size());
+  for (int i = 0; i < view.num_qsa; ++i) view.qsa_layers[i] = cfg.qsa_target_layers[i];
+  for (int li = 0; li < view.num_qsa; ++li) {
+    void *k = up_bf16(f.in.qsa_k_tgt[li]);
+    void *v = up_bf16(f.in.qsa_v_tgt[li]);
+    view.qsa_k_cache[li] = k;
+    view.qsa_v_cache[li] = v;
+    keep.push_back(k);
+    keep.push_back(v);
+  }
+  view.num_gdn = 2;  // eager GDN layers {1, 2} -> rings {0, 1} (cfg.gdn_layer_map = {-1, 1, 2})
+  view.gdn_layers[0] = 1;
+  view.gdn_layers[1] = 2;
+  for (int ring = 0; ring < 2; ++ring) {
+    void *s = up_f32(f.in.gdn_S[ring]);
+    view.gdn_S_readonly[ring] = static_cast<const float *>(s);
+    keep.push_back(s);
+  }
+  ds2::DSpine2SlotSnapshot slot;
+  slot.init(cfg);  // gdn_bnd resized to num_gdn = 2
+  for (int ring = 0; ring < 2; ++ring) {
+    slot.gdn_bnd[ring].hidden = H;
+    slot.gdn_bnd[ring].valid = f.in.gdn_bnd_valid[ring];
+    slot.gdn_bnd[ring].taps_bf16.resize(static_cast<size_t>(3) * H);
+    for (int i = 0; i < 3 * H; ++i)
+      slot.gdn_bnd[ring].taps_bf16[i] = ds2::f32_to_bf16_bits(f.in.gdn_bnd[ring][i]);
+  }
+  // embed / lm: pinned-host row-major bf16 [vocab][H] (the chain reads them on the host / over PCIe).
+  uint16_t *embed_pinned =
+      static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(vocab) * H * sizeof(uint16_t)));
+  for (int i = 0; i < vocab * H; ++i) embed_pinned[i] = ds2::f32_to_bf16_bits(f.embed_full[i]);
+  uint16_t *lm_pinned = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(vocab) * H * sizeof(uint16_t)));
+  for (int i = 0; i < vocab * H; ++i) lm_pinned[i] = ds2::f32_to_bf16_bits(f.lm_full[i]);
+  keep.push_back(embed_pinned);
+  keep.push_back(lm_pinned);
+  // features: the step's aux capture, device bf16; the route anchors at row 0.
+  void *feat_dev = up_bf16(f.in.aux);
+  keep.push_back(feat_dev);
+  // h_prev: the route's target-final hidden at the anchor, host bf16 [H].
+  std::vector<uint16_t> h_prev_bits(H);
+  for (int d = 0; d < H; ++d) h_prev_bits[d] = ds2::f32_to_bf16_bits(f.in.h_prev[d]);
+
+  // 3. the pass: the product's card ops over the card-memory state, depth = the block's proposals.
+  qa::ChainState st{.cfg = cfg, .view = view, .slot = slot};
+  st.embed = reinterpret_cast<const bf16 *>(embed_pinned);
+  st.lm = reinterpret_cast<const bf16 *>(lm_pinned);
+  st.features = reinterpret_cast<const bf16 *>(feat_dev);
+  st.route.anchor_tok = f.in.anchor_tok;
+  st.route.anchor_row = 0;
+  st.route.aux_valid = f.in.aux_valid;
+  st.route.h_prev = reinterpret_cast<const bf16 *>(h_prev_bits.data());
+  st.route.pos = f.in.pos;
+  // noise stays default: greedy, matching the fixture's ChainSampling.
+  const std::vector<int32_t> tokens = qa::run_draft_chain(ops, st, cfg.block_proposals());
+  const bool chain_ok = (tokens == ref.tokens);
+  expect(chain_ok,
+         "synthetic chain: the card chain drafts chain_ref's tokens (got" + tok_list(tokens) + ", want" +
+             tok_list(ref.tokens) + ")");
+
+  for (void *p : keep) fab.release(p);
+  std::printf("[%s] test_synthetic_chain_gpu (the card chain == chain_ref on synthetic weights)\n",
+              chain_ok ? "PASS" : "FAIL");
+}
+
 int main() {
   // GPU gate: SKIP (77) when no card is visible -- the CPU-only dspine2-host gate ALWAYS carries the reference
   // parity, so this gate never masks it (ctest SKIP_RETURN_CODE 77).
@@ -1793,6 +2052,7 @@ int main() {
     auto dev = xenithium::Device::open(loader, 0);
     test_qkv_prep(dev);
     test_qsa_select(dev);
+    test_ds2_copy_selection(dev);
     test_gdn_kernels(dev);
     test_sdcb_chain(dev);
     test_tail_kernels(dev);
@@ -1802,6 +2062,7 @@ int main() {
     test_adapter_lifecycle(fab);
     test_full_block_gpu(fab);
     test_draft_chain_gpu(fab);
+    test_synthetic_chain_gpu(fab);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     std::printf("FAILED: 1 failure(s)\n");

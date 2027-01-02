@@ -43,6 +43,7 @@
 #include "xenithium/arch/common/dspine2/config.hpp"
 #include "xenithium/arch/common/dspine2/engine.hpp"
 #include "xenithium/arch/common/dspine2/sdcb_bridge.hpp"
+#include "dspine2_chain_fixture.hpp"
 #include "xenithium/arch/common/dspine2/chain_ref.hpp"
 #include "xenithium/arch/common/dspine2/target_adapter.hpp"
 #include "xenithium/arch/qwen38/dspine2.hpp"
@@ -3217,186 +3218,16 @@ static cr::ChainOut chain_fp64_recompute(const ds2::DSpine2Config &cfg, const cr
 // T2 host chain parity: deterministic capture inputs; expected proposals from an independent fp64
 // recomputation of the reference semantics; bf16-rounded tolerance documented above the mirror.
 void test_dspine2_chain_host_parity() {
-  ds2::DSpine2Config cfg;
-  cfg.num_layers = 3;
-  cfg.hidden_size = 128;
-  cfg.intermediate_size = 16;
-  cfg.vocab_size = 32;
-  cfg.block_size = 3;  // block_proposals() = 2 -> rows = 2 (anchor + one slot row)
-  cfg.num_q_heads = 2;
-  cfg.num_kv_heads = 1;
-  cfg.head_dim = 16;
-  cfg.aux_fusion_rank = 8;
-  cfg.ctx_slot_rank = 8;
-  cfg.qsa_local_window = 8;
-  cfg.qsa_block_size = 4;
-  cfg.qsa_rotary_dim = 8;  // D4: exercise the partial-rope path (rd < head_dim = 16)
-  cfg.aux_target_layers = {0, 1};
-  cfg.qsa_target_layers = {0, 1, 2};
-  cfg.gdn_layer_map = {-1, 1, 2};  // both reader modes the checkpoint uses, several heads each
-  cfg.gdn_modes = {ds2::GdnReaderMode::none, ds2::GdnReaderMode::readonly, ds2::GdnReaderMode::inblock_wy};
-  cfg.qsp_hop_layers = {1};  // one bridge hop, after layer 1
-  cfg.sdcb_k_core = 16;
-  cfg.sdcb_top_m = 2;
-  cfg.sdcb_read_rank = 4;
-  cfg.sdcb_spine_dim = 8;
-  cfg.sdcb_spine_heads = 2;
-  cfg.gdn_num_k_heads = 2;
-  cfg.gdn_num_v_heads = 4;
-  cfg.gdn_head_dim = 8;
-  cfg.tail.tail_intermediate_size = 8;
-  cfg.tail.k_cand = 16;
-
-  // deterministic weights (seeded; bf16-rounded where the device holds bf16, per the contract)
-  unsigned seed = 4200u;
-  auto F = [&](size_t n, float s = 0.3f) {
-    std::vector<float> v = rnd_f32(n, seed++, s);
-    for (auto &x : v) x = cr::bf16r(x);
-    return v;
-  };
-  cr::ChainWeights W;
-  const int H = 128, L = 3, rows = 2, n_aux = 2, I = 16, aux_r = 8;
-  W.slot_embed = F(static_cast<size_t>(rows - 1) * H);
-  W.slot_up = F(static_cast<size_t>(rows - 1) * aux_r * H);
-  W.aux_down = F(static_cast<size_t>(aux_r) * n_aux * H);
-  W.aux_up = F(static_cast<size_t>(H) * aux_r);
-  W.aux_norms = {F(H, 0.1f), F(H, 0.1f)};
-  W.mtp_ew = F(H, 0.1f);
-  W.mtp_hw = F(H, 0.1f);
-  W.si_ew = F(H, 0.1f);
-  W.si_hw = F(H, 0.1f);
-  W.mtp_eh = F(static_cast<size_t>(H) * 2 * H);
-  W.si_down = F(static_cast<size_t>(rows - 1) * aux_r * 2 * H);
-  W.ctx_proj = F(static_cast<size_t>(H) * (n_aux + 1) * H);
-  W.ctx_norm = F(H, 0.1f);
-  W.ctx_inject.assign(L, std::vector<std::vector<float>>(1));
-  for (int l = 0; l < L; ++l) W.ctx_inject[l][0] = F(static_cast<size_t>(H) * H);
-  W.layer_fusion = F(static_cast<size_t>(L) * (n_aux + 1), 0.5f);  // flat [L][n_aux+1]
-  W.final_norm = F(H, 0.1f);
-  W.in_norm.assign(L, std::vector<float>());
-  W.post_norm.assign(L, std::vector<float>());
-  for (int l = 0; l < L; ++l) { W.in_norm[l] = F(H, 0.1f); W.post_norm[l] = F(H, 0.1f); }
-  W.attn_kproj.assign(L, std::vector<float>());
-  W.mlp_kproj.assign(L, std::vector<float>());
-  W.attn_base.assign(L, std::vector<std::vector<std::vector<float>>>(2, std::vector<std::vector<float>>(2)));
-  W.mlp_base.assign(L, std::vector<std::vector<std::vector<float>>>(2, std::vector<std::vector<float>>(2)));
-  W.mlp_gate.assign(L, std::vector<float>());
-  W.mlp_up.assign(L, std::vector<float>());
-  W.mlp_down.assign(L, std::vector<float>());
-  W.qsa_q.assign(L, std::vector<float>());
-  W.qsa_k.assign(L, std::vector<float>());
-  W.qsa_v.assign(L, std::vector<float>());
-  W.qsa_o.assign(L, std::vector<float>());
-  W.qsa_qnorm.assign(L, std::vector<float>());
-  W.qsa_knorm.assign(L, std::vector<float>());
-  W.qsa_qscale.assign(L, std::vector<float>());
-  W.qsa_sink.assign(L, std::vector<float>());
-  W.oad_down.assign(L, std::vector<float>());
-  W.oad_up.assign(L, std::vector<float>());
-  for (int l = 0; l < L; ++l) {
-    W.attn_kproj[l] = F(512 * H);
-    W.mlp_kproj[l] = F(512 * H);
-    for (int p = 0; p < 2; ++p)
-      for (int t = 0; t < 2; ++t) {
-        W.attn_base[l][p][t] = F(H, 0.2f);
-        W.mlp_base[l][p][t] = F(H, 0.2f);
-      }
-    W.mlp_gate[l] = F(I * H);
-    W.mlp_up[l] = F(I * H);
-    W.mlp_down[l] = F(H * I);
-    W.qsa_q[l] = F(2 * cfg.num_q_heads * cfg.head_dim * H);
-    W.qsa_k[l] = F(cfg.num_kv_heads * cfg.head_dim * H);
-    W.qsa_v[l] = F(cfg.num_kv_heads * cfg.head_dim * H);
-    W.qsa_o[l] = F(H * cfg.num_q_heads * cfg.head_dim);
-    W.qsa_qnorm[l] = F(cfg.head_dim, 0.1f);
-    W.qsa_knorm[l] = F(cfg.head_dim, 0.1f);
-    W.qsa_qscale[l] = F(cfg.num_q_heads * cfg.head_dim);
-    W.qsa_sink[l] = F(cfg.num_q_heads, 0.5f);
-    W.oad_down[l] = F(cfg.head_dim * H);
-    W.oad_up[l] = F(H * cfg.head_dim);
-  }
-  const int hd_g = cfg.gdn_head_dim, vh = cfg.gdn_num_v_heads, kdim = cfg.gdn_num_k_heads * hd_g, vdim = vh * hd_g;
-  for (int gi = 0; gi < 2; ++gi) {  // the readonly reader, then the in-block one
-    W.gdn_q.push_back(F(kdim * H));
-    W.gdn_kv.push_back(F((kdim + vdim) * H));
-    W.gdn_z.push_back(F(vdim * H));
-    W.gdn_a.push_back(F(vh * H));
-    W.gdn_b.push_back(F(vh * H));
-    W.gdn_convq.push_back(F(4 * kdim, 0.2f));
-    W.gdn_convqkv.push_back(F(4 * (2 * kdim + vdim), 0.2f));
-    W.gdn_norm.push_back(F(hd_g, 0.1f));
-    W.gdn_out.push_back(F(H * vdim));
-    W.gdn_gate.push_back(F(H, 0.5f));
-    W.gdn_alog.push_back(F(vh, 0.5f));
-    W.gdn_dt.push_back(F(vh, 0.5f));
-  }
-  const int n_hops = 1, read_rank = 4, d_sp = 8, sp_nh = 2;
-  W.read_norm.assign(n_hops, std::vector<float>());
-  W.state_norm.assign(n_hops, std::vector<float>());
-  W.emb_norm.assign(n_hops, std::vector<float>());
-  W.read_gate.assign(n_hops, std::vector<float>());
-  W.read_down.assign(n_hops, std::vector<float>());
-  W.read_up.assign(n_hops, std::vector<float>());
-  W.read_norm[0] = F(H, 0.1f);
-  W.state_norm[0] = F(H, 0.1f);
-  W.emb_norm[0] = F(H, 0.1f);
-  W.read_gate[0] = F(read_rank * H);
-  W.read_down[0] = F(read_rank * H);
-  W.read_up[0] = F(H * read_rank);
-  W.spine_q = F(d_sp * H);
-  W.spine_k = F(d_sp * H);
-  W.spine_v = F(d_sp * H);
-  W.sp_slopes = {std::vector<float>(sp_nh, 0.0f)};  // zeros = plain causal
-  W.write_proj.assign(n_hops, std::vector<float>());
-  W.write_proj[0] = F(H * d_sp);
-  W.write_scales = {0.25f};
-  W.raw_inv_temp = {0.7f};
-  W.read_res_scales = {0.3483f};  // D5: a non-1.0 value makes the read_up scaling visible
-  for (int32_t id = 1; id < 32; id += 2) W.core_ids.push_back(id);  // 16 distinct ids of the 32-token vocab
-  W.emb_core = F(16 * H);
-  W.tail_h_norm = F(H, 0.1f);
-  W.tail_e_norm = F(H, 0.1f);
-  W.tail_gate = F(8 * 2 * H);
-  W.tail_up = F(8 * 2 * H);
-  W.tail_down = F(H * 8);
-
-  // deterministic capture inputs
-  cr::ChainInputs in;
-  in.anchor_tok = 5;
-  in.pos = 4;
-  in.aux_valid = true;
-  in.h_prev = F(H);
-  in.aux = F(n_aux * H);
-  for (int ring = 0; ring < 2; ++ring) {
-    in.gdn_S.push_back(rnd_f32(vh * hd_g * hd_g, seed++, 0.5f));  // fp32 state: not bf16-rounded
-    in.gdn_bnd.push_back(F(3 * H));
-  }
-  in.gdn_bnd_valid = {2, 3};
-  in.qsa_k_tgt.assign(L, std::vector<float>());
-  in.qsa_v_tgt.assign(L, std::vector<float>());
-  in.qsa_ctx_len.assign(L, 4);
-  in.qsa_sel.assign(L, std::vector<int32_t>(2, -1));  // dense: no selected blocks
-  for (int l = 0; l < L; ++l) {
-    in.qsa_k_tgt[l] = F(4 * cfg.num_kv_heads * cfg.head_dim);
-    in.qsa_v_tgt[l] = F(4 * cfg.num_kv_heads * cfg.head_dim);
-  }
-  std::vector<float> embed_full = F(cfg.vocab_size * H);
-  in.embed_full = &embed_full;
-  // D1/D9: the chain scores a DISTINCT lm_head table (not the embedding); seed it separately.
-  std::vector<float> lm_full = F(cfg.vocab_size * H, 0.25f);
-  in.lm_full = &lm_full;
-
-  cr::ChainSampling samp;
-  samp.greedy = true;
-  samp.key = 0x9E3779B97F4A7C15ull;
-  samp.inv_temp = 0.0f;
-
-  const cr::ChainOut out1 = cr::chain_run(cfg, W, in, 2, samp);
+  // Shared fixture (tests/dspine2_chain_fixture.hpp): the same config, seeded weights and target
+  // state the card chain check runs (test_dspine2_gpu.cpp) -- both sides see identical numbers.
+  // The shapes are the smallest every card kernel accepts (the header names each one).
+  const ds2_fixture::Fixture f = ds2_fixture::build();
+  const cr::ChainOut out1 = ds2_fixture::reference_run(f);
   check(out1.tokens.size() == 2, "chain parity: two proposals emitted");
-  const cr::ChainOut out2 = cr::chain_run(cfg, W, in, 2, samp);
+  const cr::ChainOut out2 = ds2_fixture::reference_run(f);
   check(out1.tokens == out2.tokens && out1.cand_ids == out2.cand_ids,
         "chain_run is deterministic (bit-identical across runs)");
-  const cr::ChainOut exp = chain_fp64_recompute(cfg, W, in, 2);
+  const cr::ChainOut exp = chain_fp64_recompute(f.cfg, f.W, f.in, 2);
   auto tok_list = [](const std::vector<int32_t> &v) {
     std::string s;
     for (int32_t t : v) { if (!s.empty()) s += ","; s += std::to_string(t); }
@@ -3419,13 +3250,13 @@ void test_dspine2_chain_host_parity() {
   check_msg(off < 1e-3, "chain_run's scored rows match the fp64 reference (worst element off by " + std::to_string(off) + " rms)");
   // Negative control: the parity comparison must be able to fail -- a perturbed expectation is rejected.
   std::vector<int32_t> wrong = exp.tokens;
-  wrong[0] = (wrong[0] + 1) % cfg.vocab_size;
+  wrong[0] = (wrong[0] + 1) % f.cfg.vocab_size;
   check(wrong != out1.tokens, "negative control: the parity check detects a wrong expectation");
   // Honest-degrade guard: without an lm_head table the chain cannot score, so it degrades to empty.
   {
-    cr::ChainInputs no_lm = in;
+    cr::ChainInputs no_lm = f.in;
     no_lm.lm_full = nullptr;
-    const cr::ChainOut od = cr::chain_run(cfg, W, no_lm, 2, samp);
+    const cr::ChainOut od = cr::chain_run(f.cfg, f.W, no_lm, 2, f.samp);
     check(od.tokens.empty() && od.cand_ids.empty(), "honest-degrade: missing lm_full yields no proposals");
   }
   std::printf("[PASS] test_dspine2_chain_host_parity (tokens=%s, fp64 recomputation match)\n", got.c_str());
@@ -3865,8 +3696,8 @@ void test_dspine2_server_qsa_translation() {
   q.slot_pages = slot_pages;
   q.pool_pages = pool_pages;
   q.pages = table;
-  q.ks = ks;
-  q.vs = vs;
+  for (auto &p : q.ks) p = ks;  // one synthetic pool stands in for every tap's own
+  for (auto &p : q.vs) p = vs;
   q.k_page_bytes = kpb;
   q.v_page_bytes = vpb;
   q.k_page_floats = kpf;
@@ -3880,14 +3711,15 @@ void test_dspine2_server_qsa_translation() {
   // value at [page][hkv][64][hd] widened by the [page][hkv][64] scale.
   const auto oracle_bad = [&](int slot, const std::vector<bf16> &fk, const std::vector<bf16> &fv, const std::vector<int32_t> &pos) {
     size_t bad = 0;
-    for (const int32_t p : pos) {
+    for (size_t j = 0; j < pos.size(); ++j) {  // flat row j holds positions[j] (packed rows)
+      const int32_t p = pos[j];
       const int32_t phys = table[slot * slot_pages + p / pt];
       const int32_t tok = p % pt;
       for (int kh = 0; kh < hkv; ++kh)
         for (int d = 0; d < hd; ++d) {
           const size_t co = static_cast<size_t>(phys) * kpb + (static_cast<size_t>(kh) * pt + tok) * hd + d;
           const size_t so = static_cast<size_t>(phys) * kpf + static_cast<size_t>(kh) * pt + tok;
-          const size_t fo = (static_cast<size_t>(p) * hkv + kh) * hd + d;
+          const size_t fo = (j * static_cast<size_t>(hkv) + kh) * hd + d;
           if (fk[fo] != bf16(static_cast<float>((int8_t)kpool[co]) * ks[so])) ++bad;
           if (fv[fo] != bf16(static_cast<float>((int8_t)vpool[co]) * vs[so])) ++bad;
         }
@@ -3898,10 +3730,10 @@ void test_dspine2_server_qsa_translation() {
   auto ops = card.ops();
   const std::vector<int32_t> pos = {0, 17, 63};
   void *k0 = nullptr, *v0 = nullptr, *k1 = nullptr, *v1 = nullptr;
-  q38::translate_paged_qsa_kv(ops, q, 0, pos, kpool, vpool, k0, v0);
-  q38::translate_paged_qsa_kv(ops, q, 1, pos, kpool, vpool, k1, v1);
-  const size_t flat_bytes = 64 * static_cast<size_t>(hkv) * hd * sizeof(bf16);  // rows = max(pos) + 1
-  std::vector<bf16> fk0(64 * hkv * hd), fv0(fk0.size()), fk1(fk0.size()), fv1(fk0.size());
+  q38::translate_paged_qsa_kv(ops, q, 0, 0, pos, kpool, vpool, k0, v0);
+  q38::translate_paged_qsa_kv(ops, q, 0, 1, pos, kpool, vpool, k1, v1);
+  const size_t flat_bytes = pos.size() * static_cast<size_t>(hkv) * hd * sizeof(bf16);  // rows = pos.size(), packed
+  std::vector<bf16> fk0(pos.size() * hkv * hd), fv0(fk0.size()), fk1(fk0.size()), fv1(fk0.size());
   ops.copy(fk0.data(), k0, flat_bytes);
   ops.copy(fv0.data(), v0, flat_bytes);
   ops.copy(fk1.data(), k1, flat_bytes);
@@ -3918,7 +3750,7 @@ void test_dspine2_server_qsa_translation() {
 
   // Empty positions translate to nothing (the pos-0 route reads no row).
   void *ke = nullptr, *ve = nullptr;
-  q38::translate_paged_qsa_kv(ops, q, 0, {}, kpool, vpool, ke, ve);
+  q38::translate_paged_qsa_kv(ops, q, 0, 0, {}, kpool, vpool, ke, ve);
   check(ke == nullptr && ve == nullptr, "empty positions translate to no buffers");
 
   // (a) A page-table entry outside the pool fails by name.
@@ -3927,7 +3759,7 @@ void test_dspine2_server_qsa_translation() {
     std::string err;
     try {
       void *a = nullptr, *b = nullptr;
-      q38::translate_paged_qsa_kv(ops, q, 1, pos, kpool, vpool, a, b);
+      q38::translate_paged_qsa_kv(ops, q, 0, 1, pos, kpool, vpool, a, b);
     } catch (const std::exception &e) {
       err = e.what();
     }
@@ -3949,7 +3781,7 @@ void test_dspine2_server_qsa_translation() {
     err.clear();
     try {
       void *a = nullptr, *b = nullptr;
-      q38::translate_paged_qsa_kv(ops, bad, 0, pos, kpool, vpool, a, b);
+      q38::translate_paged_qsa_kv(ops, bad, 0, 0, pos, kpool, vpool, a, b);
     } catch (const std::exception &e) {
       err = e.what();
     }
@@ -3993,10 +3825,10 @@ void test_dspine2_server_qsa_translation() {
     std::memcpy(svp, vpool, pool_pages * vpb);
     q38::Qwen38DSpine2::ServerQsaLayout l = q;
     l.pages = st;
-    l.ks = sks;
-    l.vs = svs;
+    for (auto &p : l.ks) p = sks;
+    for (auto &p : l.vs) p = svs;
     void *a = nullptr, *b = nullptr;
-    q38::translate_paged_qsa_kv(small.ops(), l, 0, pos, sp, svp, a, b);
+    q38::translate_paged_qsa_kv(small.ops(), l, 0, 0, pos, sp, svp, a, b);
     const auto &faults = small.faults();
     check(!faults.empty() && std::any_of(faults.begin(), faults.end(),
                                          [](const std::string &f) { return f.find("the K pool") != std::string::npos; }),
@@ -4022,19 +3854,19 @@ void test_dspine2_server_qsa_translation() {
     l.pages = tb;
     l.k_page_bytes = kpb16;
     l.v_page_bytes = kpb16;
-    l.ks = nullptr;
-    l.vs = nullptr;
+    for (auto &p : l.ks) p = nullptr;
+    for (auto &p : l.vs) p = nullptr;
     q38::Qwen38DSpine2::check_server_qsa(cfg, l);  // bf16 needs no scale pool
     auto bops = b16.ops();
     void *a = nullptr, *b = nullptr;
-    q38::translate_paged_qsa_kv(bops, l, 0, pos, kp, vp, a, b);
-    std::vector<bf16> got(static_cast<size_t>(64) * hkv * hd);
+    q38::translate_paged_qsa_kv(bops, l, 0, 0, pos, kp, vp, a, b);
+    std::vector<bf16> got(pos.size() * static_cast<size_t>(hkv) * hd);
     bops.copy(got.data(), a, got.size() * sizeof(bf16));
     size_t bad = 0;
-    for (const int32_t p : pos)
+    for (size_t j = 0; j < pos.size(); ++j)  // flat row j holds positions[j] (packed rows)
       for (int kh = 0; kh < hkv; ++kh)
         for (int d = 0; d < hd; ++d)
-          if (got[(static_cast<size_t>(p) * hkv + kh) * hd + d] != src[(static_cast<size_t>(kh) * pt + p % pt) * hd + d]) ++bad;
+          if (got[(j * static_cast<size_t>(hkv) + kh) * hd + d] != src[(static_cast<size_t>(kh) * pt + pos[j] % pt) * hd + d]) ++bad;
     check(bad == 0, "the bf16 KV path copies the page rows bit-exactly");
     bops.release(a);
     bops.release(b);
@@ -4042,7 +3874,553 @@ void test_dspine2_server_qsa_translation() {
   std::printf("[PASS] test_dspine2_server_qsa_translation (int8 dequantisation, bf16 passthrough, named malformed state)\n");
 }
 
+void test_dspine2_server_qsa_per_tap_scales() {
+  // The per-tap scale-pool gate: the target stores
+  // each QSA layer's int8 KV with that layer's OWN scale pools (Model::kv_pool_alloc allocates
+  // cc.ks / cc.vs per layer); the chain must dequantise every tap with its own tap's pool.
+  // Two taps with DIFFERENT pools: each tap's translated rows must use its own -- this gate fails
+  // if all taps read the first tap's pool.
+  const ds2::DSpine2Config cfg = ds2::detect_dspine2_dir(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dspine2").cfg;
+  const int hkv = cfg.num_kv_heads, hd = cfg.head_dim;  // the shipped contract: 2 x 256
+  const int n_taps = static_cast<int>(cfg.qsa_target_layers.size());  // 5: layers 23, 27, 31, 35, 39
+  const int pt = 64, slot_pages = 1, pool_pages = 2;
+  const size_t kpb = static_cast<size_t>(hkv) * pt * hd;  // int8: one byte per element
+  const size_t kpf = static_cast<size_t>(hkv) * pt;       // one fp32 scale per (token, kv head)
+  CheckedCard card(cfg);
+  int32_t *table = card.add<int32_t>("the page table", 2 * slot_pages);
+  table[0] = 0;
+  table[1] = 0;  // both taps translate the SAME codes: the only variable is the scale pool
+  uint8_t *kpool = card.add<uint8_t>("the K pool", pool_pages * kpb);
+  uint8_t *vpool = card.add<uint8_t>("the V pool", pool_pages * kpb);
+  const auto code = [](int phys, int tok, int kh, int d) {
+    return static_cast<int8_t>(d + tok * 7 + kh * 13 + phys * 29);
+  };
+  for (int phys = 0; phys < pool_pages; ++phys)
+    for (int tok = 0; tok < pt; ++tok)
+      for (int kh = 0; kh < hkv; ++kh)
+        for (int d = 0; d < hd; ++d) {
+          kpool[static_cast<size_t>(phys) * kpb + (static_cast<size_t>(kh) * pt + tok) * hd + d] = (uint8_t)code(phys, tok, kh, d);
+          vpool[static_cast<size_t>(phys) * kpb + (static_cast<size_t>(kh) * pt + tok) * hd + d] = (uint8_t)code(phys + 40, tok, kh, d + 64);
+        }
+  // One scale pool per tap, each with its own constant scales: tap i dequantises K with (i + 1)
+  // and V with 2 (i + 1) -- distinct from every other tap's, so a tap reading another's pool is
+  // wrong on every row.
+  std::vector<float *> ksp(n_taps), vsp(n_taps);
+  for (int i = 0; i < n_taps; ++i) {
+    ksp[i] = card.add<float>("the K scales of tap " + std::to_string(i), pool_pages * kpf);
+    vsp[i] = card.add<float>("the V scales of tap " + std::to_string(i), pool_pages * kpf);
+    std::fill(ksp[i], ksp[i] + pool_pages * kpf, static_cast<float>(i + 1));
+    std::fill(vsp[i], vsp[i] + pool_pages * kpf, static_cast<float>(2 * (i + 1)));
+  }
+  q38::Qwen38DSpine2::ServerQsaLayout q;
+  q.present = true;
+  q.kv = static_cast<int>(krn::QsaKv::i8);
+  q.hkv = hkv;
+  q.head_dim = hd;
+  q.page_tokens = pt;
+  q.slot_pages = slot_pages;
+  q.pool_pages = pool_pages;
+  q.pages = table;
+  for (int i = 0; i < n_taps; ++i) {
+    q.ks[static_cast<size_t>(i)] = ksp[i];
+    q.vs[static_cast<size_t>(i)] = vsp[i];
+  }
+  q.k_page_bytes = kpb;
+  q.v_page_bytes = kpb;
+  q.k_page_floats = kpf;
+  q.v_page_floats = kpf;
+  q38::Qwen38DSpine2::check_server_qsa(cfg, q);  // every tap carries its own pair: the valid layout passes
+
+  // The two taps translate the same codes with their own pools: tap 0 with scale 1, tap 1 with 2.
+  auto ops = card.ops();
+  const std::vector<int32_t> pos = {0, 17, 63};
+  void *k0 = nullptr, *v0 = nullptr, *k1 = nullptr, *v1 = nullptr;
+  q38::translate_paged_qsa_kv(ops, q, 0, 0, pos, kpool, vpool, k0, v0);
+  q38::translate_paged_qsa_kv(ops, q, 1, 0, pos, kpool, vpool, k1, v1);
+  const size_t flat_bytes = pos.size() * static_cast<size_t>(hkv) * hd * sizeof(bf16);  // rows = pos.size(), packed
+  std::vector<bf16> fk0(pos.size() * hkv * hd), fv0(fk0.size()), fk1(fk0.size()), fv1(fk0.size());
+  ops.copy(fk0.data(), k0, flat_bytes);
+  ops.copy(fv0.data(), v0, flat_bytes);
+  ops.copy(fk1.data(), k1, flat_bytes);
+  ops.copy(fv1.data(), v1, flat_bytes);
+  // Each tap's rows equal the codes widened by ITS OWN pool's scales (the contract, per tap).
+  const auto tap_oracle_bad = [&](int tap, const std::vector<bf16> &fk, const std::vector<bf16> &fv, const std::vector<int32_t> &p) {
+    size_t bad = 0;
+    for (size_t j = 0; j < p.size(); ++j) {  // flat row j holds p[j] (packed rows)
+      const int32_t pi = p[j];
+      const int32_t phys = table[pi / pt];
+      const int32_t tok = pi % pt;
+      for (int kh = 0; kh < hkv; ++kh)
+        for (int d = 0; d < hd; ++d) {
+          const size_t co = static_cast<size_t>(phys) * kpb + (static_cast<size_t>(kh) * pt + tok) * hd + d;
+          const size_t fo = (j * static_cast<size_t>(hkv) + kh) * hd + d;
+          if (fk[fo] != bf16(static_cast<float>((int8_t)kpool[co]) * static_cast<float>(tap + 1))) ++bad;
+          if (fv[fo] != bf16(static_cast<float>((int8_t)vpool[co]) * static_cast<float>(2 * (tap + 1)))) ++bad;
+        }
+    }
+    return bad;
+  };
+  check(tap_oracle_bad(0, fk0, fv0, pos) == 0, "tap 0's translated rows use tap 0's own scale pool");
+  check(tap_oracle_bad(1, fk1, fv1, pos) == 0, "tap 1's translated rows use tap 1's own scale pool");
+  // The same codes under two different pools give two different translations (the constant scales
+  // 1 vs 2 differ everywhere); a tap reading another tap's pool fails the checks above on every row.
+  check(std::memcmp(fk0.data(), fk1.data(), flat_bytes) != 0, "tap 0 and tap 1 translate different rows (their own scales)");
+  check(std::memcmp(fv0.data(), fv1.data(), flat_bytes) != 0, "the V rows differ across the two taps too");
+  // Hand-computed spot values over the contract: tap 0 (scale 1.0): code(0, 0, 0, 5) = 5 -> bf16(5.0);
+  // tap 1 (scale 2.0): the same code -> bf16(10.0).
+  check(fk0[static_cast<size_t>(0) * hkv * hd + 0 * hd + 5] == bf16(5.f), "tap 0's spot value dequantises by its own scale (code 5 x 1.0)");
+  check(fk1[static_cast<size_t>(0) * hkv * hd + 0 * hd + 5] == bf16(10.f), "tap 1's spot value dequantises by its own scale (code 5 x 2.0)");
+  ops.release(k0);
+  ops.release(v0);
+  ops.release(k1);
+  ops.release(v1);
+
+  // check_server_qsa rejects an int8 layout with a missing pool and names the tap.
+  for (int tap : {1, n_taps - 1}) {
+    q38::Qwen38DSpine2::ServerQsaLayout bad = q;
+    bad.ks[static_cast<size_t>(tap)] = nullptr;
+    std::string err;
+    try {
+      q38::Qwen38DSpine2::check_server_qsa(cfg, bad);
+    } catch (const std::exception &e) {
+      err = e.what();
+    }
+    check_msg(err.find("QSA tap " + std::to_string(tap)) != std::string::npos &&
+                  err.find("target layer " + std::to_string(cfg.qsa_target_layers[static_cast<size_t>(tap)])) != std::string::npos,
+              "an int8 layout missing tap " + std::to_string(tap) + "'s K pool is rejected by name: " + err);
+    bad = q;
+    bad.vs[static_cast<size_t>(tap)] = nullptr;
+    err.clear();
+    try {
+      q38::Qwen38DSpine2::check_server_qsa(cfg, bad);
+    } catch (const std::exception &e) {
+      err = e.what();
+    }
+    check_msg(err.find("QSA tap " + std::to_string(tap)) != std::string::npos,
+              "an int8 layout missing tap " + std::to_string(tap) + "'s V pool is rejected by name: " + err);
+  }
+  std::printf("[PASS] test_dspine2_server_qsa_per_tap_scales (each tap dequantises with its own scale pool; missing pools named)\n");
+}
+
+void test_dspine2_gdn_state_replay() {
+  // The draft-state replay gate: the chain reads
+  // each eager GDN layer's state WITH the rows the last step accepted. The replay advances a copy of
+  // {S, win} one row at a time from the step's pending log; the oracle is the target's own one-row
+  // step semantics -- the same rows through kernels::gdn_ref_core one row at a time -- and the
+  // pending log's fp32 projections round to bf16 the way the device core stages them.
+  krn::GdnShape s;
+  s.hidden = 256;
+  s.k_heads = 1;
+  s.v_heads = 2;
+  s.k_dim = s.v_dim = 128;
+  s.cards = 1;
+  const size_t sn = static_cast<size_t>(s.vh()) * s.v_dim * s.k_dim;  // S: [vh][v_dim][k_dim]
+  const size_t cc = static_cast<size_t>(s.conv_ch());
+  const size_t ld = static_cast<size_t>(s.qkvz_n());
+  const size_t la = static_cast<size_t>(s.ab_n());
+  const size_t vw = static_cast<size_t>(s.val_w());
+
+  krn::GdnRefWeights w;
+  w.conv = rnd_f32(cc * 4, 801u, 0.5f);
+  w.a_log = rnd_f32(s.vh(), 802u, 0.5f);
+  w.dt_bias = rnd_f32(s.vh(), 803u, 0.5f);
+  w.norm = rnd_f32(s.v_dim, 804u, 0.5f);
+
+  // The committed state before the step: seeded S and conv window.
+  const auto S0 = rnd_f32(sn, 805u, 0.25f);
+  const auto win0 = rnd_f32(cc * 3, 806u, 0.25f);
+  auto mk_state = [&] {
+    krn::GdnRefState st;
+    st.S.assign(S0.begin(), S0.end());
+    st.win = win0;
+    return st;
+  };
+
+  // The step's pending log: fp32 projections (not bf16-representable) and the a|b rows as bf16
+  // values (the device stores bf16(x . Wab^T)).
+  const int rows = 3;
+  const auto y_raw = rnd_f32(ld * static_cast<size_t>(rows), 807u, 1.f);
+  const auto ab_raw = rnd_f32(la * static_cast<size_t>(rows), 808u, 1.f);
+  std::vector<float> ab(la * static_cast<size_t>(rows));
+  for (size_t i = 0; i < ab.size(); ++i) ab[i] = static_cast<float>(bf16(ab_raw[i]));
+
+  // Oracle: the same rows one at a time, projections rounded to bf16 as the device core stages them.
+  krn::GdnRefState oracle = mk_state();
+  std::vector<float> o(vw), yout(vw);
+  for (int r = 0; r < rows; ++r) {
+    std::vector<float> yrow(ld);
+    for (size_t i = 0; i < ld; ++i) yrow[i] = static_cast<float>(bf16(y_raw[static_cast<size_t>(r) * ld + i]));
+    krn::gdn_ref_core(s, w, oracle, yrow.data(), ab.data() + static_cast<size_t>(r) * la, o.data(), yout.data());
+  }
+
+  krn::GdnRefState replay = mk_state();
+  q38::gdn_state_replay(s, w, replay, y_raw.data(), ab.data(), rows);
+  bool exact = replay.S.size() == oracle.S.size() && replay.win.size() == oracle.win.size();
+  for (size_t i = 0; exact && i < replay.S.size(); ++i) exact &= replay.S[i] == oracle.S[i];
+  for (size_t i = 0; exact && i < replay.win.size(); ++i) exact &= replay.win[i] == oracle.win[i];
+  check(exact, "gdn_state_replay advances {S, win} bit-exactly like one-row steps through gdn_ref_core");
+
+  // The rounding is observable: an oracle fed the raw fp32 projections must NOT reproduce the
+  // replay's state (the device core stages bf16, not fp32).
+  krn::GdnRefState unrounded = mk_state();
+  for (int r = 0; r < rows; ++r)
+    krn::gdn_ref_core(s, w, unrounded, y_raw.data() + static_cast<size_t>(r) * ld,
+                      ab.data() + static_cast<size_t>(r) * la, o.data(), yout.data());
+  double worst = 0;
+  for (size_t i = 0; i < replay.S.size(); ++i)
+    worst = std::max(worst, std::fabs(static_cast<double>(replay.S[i]) - unrounded.S[i]));
+  check(worst > 1e-6, "gdn_state_replay rounds the pending log's fp32 projections to bf16 (raw-fp32 replay diverges)");
+
+  // rows = 0 is a no-op (a one-row step / prefill: the committed state is already current).
+  krn::GdnRefState noop = mk_state();
+  const krn::GdnRefState want = mk_state();
+  q38::gdn_state_replay(s, w, noop, y_raw.data(), ab.data(), 0);
+  check(noop.S == want.S && noop.win == want.win, "gdn_state_replay with rows = 0 leaves {S, win} untouched");
+
+  std::printf("[PASS] test_dspine2_gdn_state_replay (bit-exact vs one-row-step oracle; bf16 rounding observable; rows=0 no-op)\n");
+}
+
+// ---- Prefill keep: what a prefill chunk leaves for the slot's first draft (ds2_prefill_chunk) ----
+void test_ds2_prefill_chunk_keeps() {
+  const int hidden = 8, n_rings = 2, feature_cols = 16;
+  ds2::DSpine2Config cfg;
+  cfg.hidden_size = hidden;
+  cfg.gdn_layer_map = {34, 38};
+  ds2::DSpine2SlotSnapshot st;
+  st.init(cfg);
+  q38::Ds2PrefillKeep keep;
+  auto seed = [](std::vector<bf16> &v, const std::vector<float> &f) {
+    v.resize(f.size());
+    for (size_t i = 0; i < f.size(); ++i) v[i] = bf16(f[i]);
+  };
+  std::vector<bf16> bnd1, bnd2, aux_row(feature_cols), h_row(hidden);
+  seed(bnd1, rnd_f32(static_cast<size_t>(3 * n_rings * hidden), 9001u, 1.f));
+  seed(aux_row, rnd_f32(static_cast<size_t>(feature_cols), 9002u, 1.f));
+  seed(h_row, rnd_f32(static_cast<size_t>(hidden), 9003u, 1.f));
+
+  // One chunk (m=5): the last row's aux taps and the final hidden replace the record; the ring holds
+  // the chunk's last min(3, m) = 3 boundary rows, oldest first.
+  q38::ds2_prefill_chunk(st, keep, 5, aux_row.data(), h_row.data(), bnd1.data(), feature_cols, n_rings, 0);
+  check(keep.valid && keep.anchor_row == 0 && keep.aux == aux_row && keep.h == h_row,
+        "prefill chunk records the last row's aux taps and final hidden");
+  bool ring_ok = st.gdn_bnd.size() == static_cast<size_t>(n_rings);
+  for (int g = 0; g < n_rings && ring_ok; ++g) {
+    ring_ok &= st.gdn_bnd[g].valid == 3;
+    for (int t = 0; t < 3 && ring_ok; ++t)
+      for (int d = 0; d < hidden && ring_ok; ++d)
+        ring_ok &= st.gdn_bnd[g].tap_value(t, d) ==
+                   static_cast<float>(bnd1[static_cast<size_t>(t) * n_rings * hidden + g * hidden + d]);
+  }
+  check(ring_ok, "single chunk: the ring holds the chunk's last min(3, m) boundary rows");
+
+  // Short last chunk (m=2): the ring keeps the previous chunk's rows -- tap[0] is the old last row.
+  std::vector<bf16> old_last(static_cast<size_t>(n_rings) * hidden);
+  for (int g = 0; g < n_rings; ++g)
+    for (int d = 0; d < hidden; ++d)
+      old_last[static_cast<size_t>(g) * hidden + d] =
+          bnd1[static_cast<size_t>(2 * n_rings * hidden + g * hidden + d)];
+  seed(bnd2, rnd_f32(static_cast<size_t>(2 * n_rings * hidden), 9004u, 1.f));
+  seed(aux_row, rnd_f32(static_cast<size_t>(feature_cols), 9005u, 1.f));
+  seed(h_row, rnd_f32(static_cast<size_t>(hidden), 9006u, 1.f));
+  q38::ds2_prefill_chunk(st, keep, 2, aux_row.data(), h_row.data(), bnd2.data(), feature_cols, n_rings, 0);
+  ring_ok = keep.aux == aux_row && keep.h == h_row;
+  for (int g = 0; g < n_rings && ring_ok; ++g) {
+    ring_ok &= st.gdn_bnd[g].valid == 3;
+    for (int d = 0; d < hidden && ring_ok; ++d) {
+      ring_ok &= st.gdn_bnd[g].tap_value(0, d) == static_cast<float>(old_last[static_cast<size_t>(g) * hidden + d]);
+      ring_ok &= st.gdn_bnd[g].tap_value(1, d) == static_cast<float>(bnd2[static_cast<size_t>(g) * hidden + d]);
+      ring_ok &= st.gdn_bnd[g].tap_value(2, d) ==
+                 static_cast<float>(bnd2[static_cast<size_t>(n_rings * hidden + g * hidden + d)]);
+    }
+  }
+  check(ring_ok, "short last chunk: the ring keeps the previous chunk's rows");
+  std::printf("[PASS] test_ds2_prefill_chunk_keeps (single chunk + short last chunk: aux/h replaced, ring keeps old rows)\n");
+}
+
+// ---- Prefill keep: slot lifecycle -- resumed ring, second-prompt restart, merged members ----
+void test_ds2_prefill_chunk_slots() {
+  const int hidden = 8, n_rings = 2, feature_cols = 16;
+  ds2::DSpine2Config cfg;
+  cfg.hidden_size = hidden;
+  cfg.gdn_layer_map = {34, 38};
+  auto seed = [](std::vector<bf16> &v, const std::vector<float> &f) {
+    v.resize(f.size());
+    for (size_t i = 0; i < f.size(); ++i) v[i] = bf16(f[i]);
+  };
+  std::vector<bf16> aux_row(feature_cols), h_row(hidden), bnd(static_cast<size_t>(2 * n_rings * hidden));
+  seed(aux_row, rnd_f32(static_cast<size_t>(feature_cols), 9011u, 1.f));
+  seed(h_row, rnd_f32(static_cast<size_t>(hidden), 9012u, 1.f));
+  seed(bnd, rnd_f32(static_cast<size_t>(2 * n_rings * hidden), 9013u, 1.f));
+
+  // Resumed sequence: the ring continues its restored history -- a 2-row chunk keeps the old last row.
+  ds2::DSpine2SlotSnapshot st;
+  st.init(cfg);
+  const std::vector<float> restored(hidden, 0.5f);
+  st.gdn_bnd[0].push_commit(restored.data(), 1, /*is_cont=*/true);
+  q38::Ds2PrefillKeep keep;
+  q38::ds2_prefill_chunk(st, keep, 2, aux_row.data(), h_row.data(), bnd.data(), feature_cols, n_rings, 0);
+  check(st.gdn_bnd[0].valid == 3 && st.gdn_bnd[0].tap_value(0, 0) == 0.5f,
+        "resumed sequence continues its restored ring");
+
+  // Second prompt in the same slot: the restart clears the keep and the ring; the new chunk keeps
+  // only its own rows.
+  q38::ds2_prefill_restart(keep, st);
+  check(!keep.valid && st.gdn_bnd[0].valid == 0 && st.gdn_bnd[0].tap_value(2, 0) == 0.0f,
+        "restart clears the kept context and the ring (a second prompt sees none of the first's rows)");
+  q38::ds2_prefill_chunk(st, keep, 2, aux_row.data(), h_row.data(), bnd.data(), feature_cols, n_rings, 0);
+  check(st.gdn_bnd[0].valid == 2 &&
+            st.gdn_bnd[0].tap_value(1, 0) == static_cast<float>(bnd[0]) &&
+            st.gdn_bnd[0].tap_value(2, 0) == static_cast<float>(bnd[static_cast<size_t>(n_rings * hidden)]),
+        "after restart the ring keeps only the new prompt's rows");
+
+  // Merged members: two slots keep independently -- each member's rows and anchor row are its own.
+  ds2::DSpine2SlotSnapshot stA, stB;
+  stA.init(cfg);
+  stB.init(cfg);
+  q38::Ds2PrefillKeep keepA, keepB;
+  std::vector<bf16> auxA(feature_cols), auxB(feature_cols), bndA(static_cast<size_t>(2 * n_rings * hidden)),
+      bndB(static_cast<size_t>(2 * n_rings * hidden));
+  seed(auxA, rnd_f32(static_cast<size_t>(feature_cols), 9015u, 1.f));
+  seed(auxB, rnd_f32(static_cast<size_t>(feature_cols), 9016u, 1.f));
+  seed(bndA, rnd_f32(static_cast<size_t>(2 * n_rings * hidden), 9017u, 1.f));
+  seed(bndB, rnd_f32(static_cast<size_t>(2 * n_rings * hidden), 9018u, 1.f));
+  q38::ds2_prefill_chunk(stA, keepA, 2, auxA.data(), h_row.data(), bndA.data(), feature_cols, n_rings, 0);
+  q38::ds2_prefill_chunk(stB, keepB, 2, auxB.data(), h_row.data(), bndB.data(), feature_cols, n_rings, 1);
+  check(keepA.anchor_row == 0 && keepB.anchor_row == 1 && keepA.aux == auxA && keepB.aux == auxB &&
+            stA.gdn_bnd[0].tap_value(2, 0) ==
+                static_cast<float>(bndA[static_cast<size_t>(n_rings * hidden)]) &&
+            stB.gdn_bnd[0].tap_value(2, 0) ==
+                static_cast<float>(bndB[static_cast<size_t>(n_rings * hidden)]),
+        "merged members: each slot keeps its own rows at its own anchor row");
+  std::printf("[PASS] test_ds2_prefill_chunk_slots (resumed ring + restart + merged members)\n");
+}
+
+// ---- Prefill keep: the kept rows make the first draft's route valid (ds2_prefill_route) ----
+void test_ds2_prefill_route() {
+  q38::Ds2PrefillKeep keep;
+  keep.valid = true;
+  keep.anchor_row = 3;
+  keep.aux = std::vector<bf16>(16, bf16(0.5f));
+  keep.h = std::vector<bf16>(8, bf16(0.25f));
+  q38::Qwen38DSpine2::DraftRoute route;
+  q38::ds2_prefill_route(keep, route);
+  check(route.aux_valid && route.anchor_row == 3 && route.h_prev == keep.h.data(),
+        "the kept prefill rows make the first draft's route valid at the kept anchor row");
+  q38::Ds2PrefillKeep empty;  // a slot keeping nothing
+  q38::Qwen38DSpine2::DraftRoute plain;
+  q38::ds2_prefill_route(empty, plain);
+  check(!plain.aux_valid && plain.anchor_row == -1 && plain.h_prev == nullptr,
+        "a slot keeping nothing leaves the route's invalid defaults");
+  std::printf("[PASS] test_ds2_prefill_route (kept rows -> valid route; empty keep -> defaults stand)\n");
+}
+
+// ---- Commit bookkeeping: records and the eager S replay advance on one-row steps (ds2_commit_records) ----
+void test_ds2_commit_records() {
+  std::vector<std::pair<int, int>> records = {{1, 99}};  // the previous commit's record
+  std::vector<bool> adv = q38::ds2_commit_records(records, {0}, {0}, {1}, {0});
+  check(records.size() == 1 && records[0].first == 0 && records[0].second == 0 && !adv[0],
+        "a one-row step replaces the records with its own (slot, last committed row) and skips the eager S replay");
+  records.clear();
+  adv = q38::ds2_commit_records(records, {0, 1}, {0, 5}, {2, 3}, {2, 3});
+  check(records.size() == 2 && records[0].first == 0 && records[0].second == 1 && records[1].first == 1 &&
+            records[1].second == 7 && adv[0] && adv[1],
+        "a multi-row commit records one entry per segment at row_off + n - 1 and runs the eager S replay");
+  std::printf("[PASS] test_ds2_commit_records (records replaced each commit; one-row step skips the S replay)\n");
+}
+
+// ---- GDN route: the advanced state replaces the bound committed state per layer (ds2_gdn_route_state) ----
+void test_ds2_gdn_route_state() {
+  float bound0[1] = {0.f}, bound1[1] = {1.f}, advanced[1] = {2.f};
+  ds2::DSpine2TargetView view;
+  view.num_gdn = 2;
+  view.gdn_S_readonly[0] = bound0;
+  view.gdn_S_readonly[1] = bound1;
+  q38::Qwen38DSpine2::DraftRoute route;
+  route.gdn_S[0] = advanced;  // layer 0 advanced; layer 1 null (keeps the bound state)
+  q38::ds2_gdn_route_state(view, route);
+  check(view.gdn_S_readonly[0] == advanced && view.gdn_S_readonly[1] == bound1,
+        "the route's advanced GDN state replaces the bound committed state per layer");
+  std::printf("[PASS] test_ds2_gdn_route_state (advanced state per layer; null keeps bound)\n");
+}
+
 }  // namespace
+
+// Lane 4: above 2,048 tokens each tapped QSA layer of the
+// draft chain reads the blocks the target's own indexer selected for the last committed row plus
+// the last local-window tokens; one draft's memory is bounded by that selection, never by the
+// context length. At or below 2,048 tokens nothing changes (dense plans).
+
+void test_ds2_sel_blocks_for_row() {
+  const int taps = 3, rows_cap = 4;
+  std::vector<int32_t> sel(static_cast<size_t>(taps) * rows_cap * krn::kQsaTopBlocks, -1);
+  std::vector<int32_t> sel_n(static_cast<size_t>(taps) * rows_cap, 0);
+  const std::vector<int32_t> b0 = {5, 9, 13}, b2 = {777};
+  std::copy(b0.begin(), b0.end(), sel.data() + static_cast<size_t>(2) * krn::kQsaTopBlocks);  // tap 0, row 2
+  std::copy(b2.begin(), b2.end(), sel.data() + static_cast<size_t>(2 * rows_cap + 2) * krn::kQsaTopBlocks);  // tap 2, row 2
+  sel_n[2] = 3;
+  sel_n[2 * rows_cap + 2] = 1;
+  const auto lists = q38::ds2_sel_blocks_for_row(sel.data(), sel_n.data(), taps, rows_cap, 2);
+  check(lists.size() == static_cast<size_t>(taps) && lists[0] == b0 && lists[1].empty() && lists[2] == b2,
+        "the anchor row's selected blocks per tap (ascending, the kernel's own count; no count, no list)");
+  const auto uncovered = q38::ds2_sel_blocks_for_row(sel.data(), sel_n.data(), taps, rows_cap, rows_cap);
+  bool all_empty = true;
+  for (const auto &v : uncovered) all_empty = all_empty && v.empty();
+  check(all_empty, "a row the capture does not cover gives every tap no list (never an earlier step's selection)");
+  const auto neg = q38::ds2_sel_blocks_for_row(sel.data(), sel_n.data(), taps, rows_cap, -1);
+  all_empty = true;
+  for (const auto &v : neg) all_empty = all_empty && v.empty();
+  check(all_empty, "a negative row gives every tap no list");
+  // A count no step wrote (staging at or below 2,048 tokens): no list, never a stale or huge read.
+  sel_n[2] = -1;  // tap 0's count: one no step wrote
+  const auto bad_neg = q38::ds2_sel_blocks_for_row(sel.data(), sel_n.data(), taps, rows_cap, 2);
+  check(bad_neg[0].empty() && bad_neg[2] == b2,
+        "a count of -1 gives that tap no list; the others still read their counts");
+  sel_n[2] = 3;
+  sel_n[2 * rows_cap + 2] = 100000;  // past kQsaTopBlocks: never read past the row's selection
+  const auto bad_big = q38::ds2_sel_blocks_for_row(sel.data(), sel_n.data(), taps, rows_cap, 2);
+  check(bad_big[0] == b0 && bad_big[1].empty() && bad_big[2].empty(),
+        "a count of 100000 (> kQsaTopBlocks) gives that tap no list; the others still read their counts");
+  std::printf("[PASS] test_ds2_sel_blocks_for_row (anchor row's per-tap lists; uncovered row / unwritten count: no list)\n");
+}
+
+void test_ds2_tap_plans_per_layer() {
+  const ds2::DSpine2Config cfg = ds2::detect_dspine2_dir(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dspine2").cfg;
+  const int w_loc = cfg.qsa_local_window, bt = cfg.qsa_block_size;
+  q38::Qwen38DSpine2::DraftRoute route;
+  route.pos = 3000;  // above the dense threshold: sparse plans
+  route.qsa_blocks = {{10, 20}, {100, 200}};
+  const auto plans = q38::ds2_tap_plans(cfg, route, nullptr, 2);
+  check(plans.size() == 2 && !plans[0].dense_mode && !plans[1].dense_mode,
+        "above 2,048 tokens each tap gets a sparse plan");
+  const auto has = [](const ds2::ClsmQsaPlan &p, int32_t t) {
+    for (int32_t x : p.positions)
+      if (x == t) return true;
+    return false;
+  };
+  // Block b covers tokens 4b .. 4b+3; the tail is the last w_loc tokens (2488 .. 2999).
+  check(has(plans[0], 10 * bt) && has(plans[0], 10 * bt + bt - 1) && has(plans[0], 20 * bt) &&
+            has(plans[0], 3000 - w_loc) && has(plans[0], 2999),
+        "tap 0's plan holds its selected blocks and the last local-window tokens");
+  check(has(plans[1], 100 * bt) && has(plans[1], 200 * bt + bt - 1) && has(plans[1], 2999) && !has(plans[1], 10 * bt),
+        "tap 1's plan holds ITS selected blocks -- not tap 0's -- and the tail");
+  check(plans[0].positions != plans[1].positions, "taps with different selections get different plans");
+  // The caller's built plans ride into the pass unchanged (one build per tap, never two).
+  const auto pre = q38::ds2_tap_plans(cfg, route, nullptr, 2);
+  const auto built = q38::ds2_tap_plans(cfg, route, &pre, 2);
+  check(built[0].positions == pre[0].positions && built[1].positions == pre[1].positions,
+        "the built plans ride into the pass unchanged");
+  // At or below 2,048 tokens: dense, the block lists ignored (nothing changes there).
+  q38::Qwen38DSpine2::DraftRoute dense;
+  dense.pos = 1000;
+  dense.qsa_blocks = {{10, 20}, {100, 200}};
+  const auto dp = q38::ds2_tap_plans(cfg, dense, nullptr, 2);
+  check(dp[0].dense_mode && dp[0].positions.front() == 0 && dp[0].positions.back() == 999 &&
+            dp[0].positions == dp[1].positions,
+        "at or below 2,048 tokens the plan is dense (0 .. pos - 1) and ignores the lists");
+  // 2,049 .. 2,051: still only 512 complete blocks (all selected), so the plan stays dense rather
+  // than falling back to the last local-window tokens.
+  q38::Qwen38DSpine2::DraftRoute edge;
+  edge.pos = 2050;
+  const auto ep = q38::ds2_tap_plans(cfg, edge, nullptr, 2);
+  check(ep[0].dense_mode && ep[0].positions.size() == 2050 && ep[0].positions.front() == 0 &&
+            ep[0].positions.back() == 2049 && ep[0].positions == ep[1].positions,
+        "at 2,050 tokens with no lists the plan is dense over every position");
+  // 2,052: 513 complete blocks -- the selection bites; sparse plan = selected blocks + last 512.
+  q38::Qwen38DSpine2::DraftRoute over;
+  over.pos = 2052;
+  over.qsa_blocks = {{10, 20}};
+  const auto op = q38::ds2_tap_plans(cfg, over, nullptr, 1);
+  check(!op[0].dense_mode && has(op[0], 10 * bt) && has(op[0], 20 * bt + bt - 1) && has(op[0], 2052 - w_loc) &&
+            has(op[0], 2051) && op[0].positions.front() == 10 * bt,
+        "at 2,052 tokens with lists the plan holds the selected blocks plus the last 512 tokens");
+  std::printf("[PASS] test_ds2_tap_plans_per_layer (per-tap selections differ; dense at or below 2,051; sparse from 2,052)\n");
+}
+
+void test_ds2_translate_packs_selection() {
+  // A 100,000-token context: the translation's scratch stays within the SELECTION's size (the
+  // plan's positions: the selected blocks plus the last local-window tokens) and flat row j
+  // holds positions[j] -- one draft's memory is bounded by the selection, never the context.
+  const ds2::DSpine2Config cfg = ds2::detect_dspine2_dir(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dspine2").cfg;
+  const int hkv = cfg.num_kv_heads, hd = cfg.head_dim;  // the shipped contract: 2 x 256
+  const int pt = 64;
+  const size_t kpb = static_cast<size_t>(hkv) * pt * hd;  // int8: one byte per element
+  const size_t kpf = static_cast<size_t>(hkv) * pt;       // one fp32 scale per (token, kv head)
+  const int32_t ctx = 100000;
+  const int slot_pages = (ctx + pt - 1) / pt;  // 1563 logical pages
+  std::vector<int32_t> blocks;
+  for (int b = 100; b < 200; ++b) blocks.push_back(b);  // tokens 400 .. 799
+  const ds2::ClsmQsaPlan plan =
+      ds2::build_clsm_qsa_plan(ctx, blocks, 0, 1, false, 2048, cfg.qsa_local_window, cfg.qsa_block_size);
+  const size_t rows = plan.positions.size();  // 100 blocks x 4 tokens + the last 512 = 912
+  check(rows == static_cast<size_t>(100 * cfg.qsa_block_size + cfg.qsa_local_window) && rows <= 2560,
+        "the selection's plan holds the selected blocks plus the last local-window tokens");
+  CheckedCard card(cfg);
+  int32_t *table = card.add<int32_t>("the page table", static_cast<size_t>(slot_pages));
+  for (int i = 0; i < slot_pages; ++i) table[i] = 0;  // every logical page reads physical page 0
+  uint8_t *kpool = card.add<uint8_t>("the K pool", kpb);
+  uint8_t *vpool = card.add<uint8_t>("the V pool", kpb);
+  float *ks = card.add<float>("the K scales", kpf);
+  float *vs = card.add<float>("the V scales", kpf);
+  for (size_t i = 0; i < kpf; ++i) {
+    ks[i] = 1.5f;
+    vs[i] = 2.5f;
+  }
+  for (size_t i = 0; i < kpb; ++i) kpool[i] = static_cast<uint8_t>(static_cast<int8_t>(i * 7 + 3));
+  for (size_t i = 0; i < kpb; ++i) vpool[i] = static_cast<uint8_t>(static_cast<int8_t>(i * 5 + 11));
+  q38::Qwen38DSpine2::ServerQsaLayout q;
+  q.present = true;
+  q.kv = static_cast<int>(krn::QsaKv::i8);
+  q.hkv = hkv;
+  q.head_dim = hd;
+  q.page_tokens = pt;
+  q.slot_pages = slot_pages;
+  q.pool_pages = 1;
+  q.pages = table;
+  for (auto &p : q.ks) p = ks;
+  for (auto &p : q.vs) p = vs;
+  q.k_page_bytes = kpb;
+  q.v_page_bytes = kpb;
+  q.k_page_floats = kpf;
+  q.v_page_floats = kpf;
+  // A counting allocator: the old contract allocated (max position + 1) rows per buffer (~100 MB
+  // at this context); the packed contract allocates exactly the selection's rows per buffer.
+  std::vector<uint8_t> arena(256 * 1024 * 1024);
+  size_t off = 0, alloc_total = 0;
+  q38::ChainOps ops;
+  ops.alloc = [&](size_t n) -> void * {
+    alloc_total += n;
+    void *p = arena.data() + off;
+    off += (n + 63) & ~static_cast<size_t>(63);
+    return p;
+  };
+  ops.release = [](void *) {};
+  // The translation copies the page table, each named page, and the flat rows back through ops.copy;
+  // every buffer here is host memory (the arena, the pools, the page table), so a plain memcpy moves them.
+  ops.copy = [](void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); };
+  void *a = nullptr, *b = nullptr;
+  q38::translate_paged_qsa_kv(ops, q, 0, 0, plan.positions, kpool, vpool, a, b);
+  const size_t row_bytes = static_cast<size_t>(hkv) * hd * sizeof(bf16);
+  check(alloc_total == 2 * rows * row_bytes,
+        "the translation's scratch is the selection's rows, not the context's (100,000-token context)");
+  std::vector<bf16> fk(rows * hkv * hd), fv(rows * hkv * hd);
+  ops.copy(fk.data(), a, fk.size() * sizeof(bf16));
+  ops.copy(fv.data(), b, fv.size() * sizeof(bf16));
+  size_t bad = 0;
+  for (size_t j = 0; j < plan.positions.size(); ++j) {
+    const int32_t p = plan.positions[j];
+    const int32_t tok = p % pt;
+    for (int kh = 0; kh < hkv; ++kh)
+      for (int d = 0; d < hd; ++d) {
+        const size_t co = static_cast<size_t>(kh) * pt * hd + static_cast<size_t>(tok) * hd + d;  // phys 0
+        const size_t so = static_cast<size_t>(kh) * pt + tok;
+        const size_t fo = (j * static_cast<size_t>(hkv) + kh) * hd + d;
+        if (fk[fo] != bf16(static_cast<float>((int8_t)kpool[co]) * ks[so])) ++bad;
+        if (fv[fo] != bf16(static_cast<float>((int8_t)vpool[co]) * vs[so])) ++bad;
+      }
+  }
+  check(bad == 0, "flat row j holds positions[j]'s dequantised rows (packed, 100,000-token context)");
+  std::printf("[PASS] test_ds2_translate_packs_selection (selection-bounded scratch at a 100,000-token context)\n");
+}
 
 int main(int argc, char **argv) {
   if (argc >= 3 && std::string(argv[1]) == "--verify-pack") {
@@ -4069,6 +4447,16 @@ int main(int argc, char **argv) {
   test_target_strides_cover_the_gdn_reader();
   test_dspine2_slot_view_selects_slot_state();
   test_dspine2_server_qsa_translation();
+  test_dspine2_server_qsa_per_tap_scales();
+  test_dspine2_gdn_state_replay();
+  test_ds2_prefill_chunk_keeps();
+  test_ds2_prefill_chunk_slots();
+  test_ds2_prefill_route();
+  test_ds2_commit_records();
+  test_ds2_gdn_route_state();
+  test_ds2_sel_blocks_for_row();
+  test_ds2_tap_plans_per_layer();
+  test_ds2_translate_packs_selection();
   test_causal_tail_host_reference();
   test_gdn_boundary_commit_parity();
   test_full_block_acceptance();

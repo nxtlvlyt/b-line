@@ -10,7 +10,9 @@
 #include "xenithium/arch/common/dspine2/chain_ref.hpp"
 #include "xenithium/arch/qwen38/dspine2_chain.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/drafter/dflash.hpp"  // df_copy_cols (ds2_copy_selection)
 #include "xenithium/kernels/drafter/dspine2.hpp"
+#include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/load/dense_store.hpp"
 
@@ -53,6 +55,7 @@ Qwen38DSpine2::Qwen38DSpine2(xenithium::Fabric &fab, const std::string &dir, int
 
   slot_states_.resize(static_cast<size_t>(slots_));
   for (auto &st : slot_states_) st.init(cfg_);
+  pf_keeps_.resize(static_cast<size_t>(slots_));
 
   // Align each slot's persistent state slab to 256 bytes (~58 KiB/slot; 0 draft KV ring).
   const size_t raw_b = std::max<size_t>(cfg_.persistent_slot_bytes(), slot_states_[0].byte_size());
@@ -109,6 +112,7 @@ Qwen38DSpine2::~Qwen38DSpine2() {
   }
   if (seg_pre_pin_) fab_.release(seg_pre_pin_);
   if (snap_pin_) fab_.release(snap_pin_);
+  free_derived_cache();
 }
 
 bool Qwen38DSpine2::is_eager_gdn_layer(int target_layer) const {
@@ -118,11 +122,41 @@ bool Qwen38DSpine2::is_eager_gdn_layer(int target_layer) const {
 
 void Qwen38DSpine2::reset_slot(int slot) {
   if (slot < 0 || slot >= slots_) return;
-  slot_states_[static_cast<size_t>(slot)].reset();
+  ds2_prefill_restart(pf_keeps_[static_cast<size_t>(slot)], slot_states_[static_cast<size_t>(slot)]);
   const size_t off = static_cast<size_t>(slot) * slot_state_bytes_;
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     q.memset(static_cast<uint8_t *>(card_slot_slab_[static_cast<size_t>(c)]) + off, 0, slot_state_bytes_);
+    q.wait();
+  }
+}
+
+void Qwen38DSpine2::prefill_chunk(int slot, int m, const bf16 *aux_row, const bf16 *h_row, const bf16 *bnd_rows,
+                                  int anchor_row, const std::vector<std::vector<int32_t>> &qsa_blocks) {
+  if (slot < 0 || slot >= slots_) return;
+  ds2_prefill_chunk(slot_states_[static_cast<size_t>(slot)], pf_keeps_[static_cast<size_t>(slot)], m, aux_row, h_row,
+                    bnd_rows, feature_cols(), static_cast<int>(eager_gdn_layers_.size()), anchor_row, qsa_blocks);
+  sync_slot_state(slot);
+}
+
+bool Qwen38DSpine2::prefill_route(int slot, DraftRoute &route) {
+  if (slot < 0 || slot >= slots_) return false;
+  const Ds2PrefillKeep &keep = pf_keeps_[static_cast<size_t>(slot)];
+  if (!keep.valid) return false;
+  ds2_prefill_route(keep, route);
+  auto &q = fab_.compute(0);
+  q.memcpy(step_features(0) + static_cast<size_t>(route.anchor_row) * feature_cols(), keep.aux.data(),
+            keep.aux.size() * sizeof(bf16));
+  q.wait();
+  return true;
+}
+
+void Qwen38DSpine2::sync_slot_state(int slot) {
+  const std::vector<uint8_t> bytes = slot_states_[static_cast<size_t>(slot)].serialize();
+  const size_t off = static_cast<size_t>(slot) * slot_state_bytes_;
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    q.memcpy(static_cast<uint8_t *>(card_slot_slab_[static_cast<size_t>(c)]) + off, bytes.data(), bytes.size());
     q.wait();
   }
 }
@@ -176,8 +210,19 @@ void Qwen38DSpine2::check_server_qsa(const arch::dspine2::DSpine2Config &cfg, co
                                 " (all must be positive)");
   if (!q.pages)
     throw std::invalid_argument("qwen38 dspine2: the server QSA layout has no resident page table");
-  if (q.kv == static_cast<int>(kernels::QsaKv::i8) && (!q.ks || !q.vs))
-    throw std::invalid_argument("qwen38 dspine2: the server QSA int8 layout has no resident scale pool");
+  if (q.kv == static_cast<int>(kernels::QsaKv::i8)) {
+    // The target stores each QSA layer's int8 KV with that layer's OWN scale pools
+    // (Model::kv_pool_alloc): every tap needs its pair, or the chain dequantises with the wrong
+    // layer's scales. Name the tap the binding left empty (taps past the target view's capacity
+    // are named by bind_target's capacity check).
+    const int n_qsa =
+        std::min(static_cast<int>(cfg.qsa_target_layers.size()), arch::dspine2::DSpine2TargetView::kMaxQsaRefs);
+    for (int i = 0; i < n_qsa; ++i)
+      if (!q.ks[static_cast<size_t>(i)] || !q.vs[static_cast<size_t>(i)])
+        throw std::invalid_argument("qwen38 dspine2: the server QSA int8 layout has no resident scale pool for QSA tap " +
+                                    std::to_string(i) + " (target layer " +
+                                    std::to_string(cfg.qsa_target_layers[static_cast<size_t>(i)]) + ")");
+  }
   const size_t k_row = static_cast<size_t>(q.hkv) * static_cast<size_t>(q.page_tokens) * static_cast<size_t>(q.head_dim) *
                        (q.kv == static_cast<int>(kernels::QsaKv::bf16) ? 2 : 1);
   if (q.k_page_bytes < k_row)
@@ -261,7 +306,7 @@ void Qwen38DSpine2::bind_target(const TargetBinding &tb) {
 
 void Qwen38DSpine2::on_target_commit(int slot, int accept_rows, int gdn_par,
                                      const std::function<void(int)> &mark_precommitted,
-                                     const float *const *committed_rows) {
+                                     const float *const *committed_rows, bool advance_s) {
   if (slot < 0 || slot >= slots_ || accept_rows <= 0) return;  // nothing accepted: no replay
   arch::dspine2::DSpine2SlotSnapshot &st = slot_states_[static_cast<size_t>(slot)];
   // Explicit accepted-row replay into DSpine2's persistent state: advance each eager GDN layer's
@@ -284,18 +329,12 @@ void Qwen38DSpine2::on_target_commit(int slot, int accept_rows, int gdn_par,
   st.committed_pos += accept_rows;
   // Sync the replayed persistent state into the per-card slabs: the prefix-cache snapshot pieces
   // (snap_pieces) expose exactly these bytes, so a snapshot captures the replay.
-  {
-    const std::vector<uint8_t> bytes = st.serialize();
-    const size_t off = static_cast<size_t>(slot) * slot_state_bytes_;
-    for (int c = 0; c < nc_; ++c) {
-      auto &q = fab_.compute(c);
-      q.memcpy(static_cast<uint8_t *>(card_slot_slab_[static_cast<size_t>(c)]) + off, bytes.data(), bytes.size());
-      q.wait();
-    }
-  }
+  sync_slot_state(slot);
   // The device-side eager commit executor (the runtime path): unchanged contract -- called for the
   // eager GDN layers; `mark_precommitted` fires ONLY when every layer's committed S was advanced.
-  if (eager_commit_fn_ && !eager_gdn_layers_.empty()) {
+  // advance_s false (a one-row step: its core committed S and window after its row) skips it -- the
+  // rings / committed_pos above still advanced with the committed row.
+  if (advance_s && eager_commit_fn_ && !eager_gdn_layers_.empty()) {
     bool all_ok = true;
     for (int l : eager_gdn_layers_) {
       if (!eager_commit_fn_(slot, l, accept_rows, gdn_par)) all_ok = false;
@@ -558,6 +597,289 @@ void lm_tiles_unpack_i8(const uint8_t *tiles, const float *scales, int n, int k,
 }
 }  // namespace
 
+// ---- The load-time derived cache -------------------------------------------------------------------
+// The conversions and constant builds below run ONCE and every draft pass reuses the results through the
+// ChainOps hooks -- the values are the per-pass path's values, computed with the same code. The cache is
+// built lazily (draft_chain calls the builders; load_weights warms the weight side when the head is not
+// bound yet) and lives until the adapter dies (free_derived_cache).
+
+void Qwen38DSpine2::free_derived_cache() {
+  for (auto &kv : derived_.dev_f32)
+    if (kv.second.ptr) fab_.release(const_cast<uint8_t *>(kv.second.ptr));
+  if (derived_.rope_identity)
+    fab_.release(derived_.rope_identity);
+  if (derived_.ones_gate)
+    fab_.release(derived_.ones_gate);
+  if (derived_.alibi_slopes)
+    fab_.release(derived_.alibi_slopes);
+  if (derived_.rec_gate)
+    fab_.release(derived_.rec_gate);
+  if (derived_.all_vocab)
+    fab_.release(derived_.all_vocab);
+  if (derived_.lm_rows)
+    fab_.release(derived_.lm_rows);
+  derived_ = DerivedCache{};
+}
+
+namespace {
+// bf16 [n] on the card -> host f32 (the raw_norm_h conversion, once).
+std::vector<float> conv_bf16_host(const uint16_t *bits, size_t n) {
+  std::vector<float> f(n);
+  for (size_t i = 0; i < n; ++i) f[i] = ds2::bf16_bits_to_f32(bits[i]);
+  return f;
+}
+}  // namespace
+
+void Qwen38DSpine2::build_weight_cache() {
+  if (derived_.weights_built || !store_) return;
+  auto &q = fab_.compute(0);
+  const int H = cfg_.hidden_size, L = cfg_.num_layers;
+  const int n_prop = cfg_.block_proposals(), rows = n_prop;
+  const int n_aux = static_cast<int>(cfg_.aux_target_layers.size());
+  const int n_hops = static_cast<int>(cfg_.qsp_hop_layers.size());
+  const int qh = cfg_.num_q_heads, hd = cfg_.head_dim;
+  const int kh_g = cfg_.gdn_num_k_heads, vh_g = cfg_.gdn_num_v_heads, hd_g = cfg_.gdn_head_dim;
+  const int kdim = kh_g * hd_g, vdim = vh_g * hd_g, C = kdim + kdim + vdim;
+  const int d_sp = cfg_.sdcb_spine_dim, sp_nh = cfg_.sdcb_spine_heads;
+  const int k_core = cfg_.sdcb_k_core, V = cfg_.vocab_size;
+
+  // The raw-weight downloads ride card 0's queue; every conversion below is the chain body's own code.
+  auto dl_bits = [&](const std::string &name, size_t n_u16) {
+    std::vector<uint16_t> bits(n_u16);
+    const auto &t = weight(0, name);
+    q.memcpy(bits.data(), t.ptr, n_u16 * sizeof(uint16_t)).wait_and_throw();
+    return bits;
+  };
+  auto dl_f32 = [&](const std::string &name, size_t n_f32) {
+    std::vector<float> f(n_f32);
+    const auto &t = weight(0, name);
+    q.memcpy(f.data(), t.ptr, n_f32 * sizeof(float)).wait_and_throw();
+    return f;
+  };
+  // Device fp32 [n]: download the raw bf16, convert on the host, upload (the body's raw_norm, once).
+  auto dev_norm = [&](const std::string &name, size_t n) {
+    const std::vector<uint16_t> bits = dl_bits(name, n);
+    std::vector<float> f = conv_bf16_host(bits.data(), n);
+    float *dst = static_cast<float *>(fab_.alloc(0, n * sizeof(float)));
+    q.memcpy(dst, f.data(), n * sizeof(float)).wait_and_throw();
+    load::DeviceTensor t;
+    t.ptr = reinterpret_cast<const uint8_t *>(dst);
+    t.rows = 1;
+    t.cols = static_cast<int64_t>(n);
+    t.bytes = n * sizeof(float);
+    derived_.dev_f32.emplace(name, t);
+  };
+  // Host f32 [n] from the raw bf16 (the body's raw_norm_h, once).
+  auto host_norm = [&](const std::string &name, size_t n) {
+    derived_.host_f32.emplace(name, conv_bf16_host(dl_bits(name, n).data(), n));
+  };
+  // Host f32 [n] from raw f32 bytes (the body's direct copy, once).
+  auto host_raw = [&](const std::string &name, size_t n) {
+    derived_.host_f32.emplace(name, dl_f32(name, n));
+  };
+
+  for (int l = 0; l < L; ++l) {
+    const std::string lp = "layers." + std::to_string(l) + ".";
+    dev_norm(lp + "input_layernorm.weight", H);
+    dev_norm(lp + "post_attention_layernorm.weight", H);
+    dev_norm(lp + "qsa_reader.q_norm.weight", hd);
+    dev_norm(lp + "qsa_reader.k_norm.weight", hd);
+    host_norm(lp + "qsa_reader.q_scale", static_cast<size_t>(qh) * hd);
+    host_norm(lp + "ctx_inject_gate", H);
+    // conv2 phases: base_kernel [2][2][H] -> [w_prev(H) | w_cur(H)] fp32 device, per phase.
+    for (int phase = 0; phase < 2; ++phase) {
+      const std::string nm = lp + "attn_conv.base_kernel." + std::to_string(phase);
+      const std::vector<uint16_t> bits = dl_bits(lp + "attn_conv.base_kernel", 4 * H);
+      std::vector<float> w(2 * H);
+      for (int c = 0; c < H; ++c) {
+        w[c] = ds2::bf16_bits_to_f32(bits[static_cast<size_t>(phase) * 2 * H + H + c]);   // base[p][1]
+        w[H + c] = ds2::bf16_bits_to_f32(bits[static_cast<size_t>(phase) * 2 * H + c]);    // base[p][0]
+      }
+      float *dst = static_cast<float *>(fab_.alloc(0, 2 * H * sizeof(float)));
+      q.memcpy(dst, w.data(), 2 * H * sizeof(float)).wait_and_throw();
+      load::DeviceTensor t;
+      t.ptr = reinterpret_cast<const uint8_t *>(dst);
+      t.rows = 1;
+      t.cols = 2 * H;
+      t.bytes = 2 * H * sizeof(float);
+      derived_.dev_f32.emplace(nm, t);
+      // The mlp_conv phases share the same layout under their own name.
+      const std::string nm2 = lp + "mlp_conv.base_kernel." + std::to_string(phase);
+      const std::vector<uint16_t> bits2 = dl_bits(lp + "mlp_conv.base_kernel", 4 * H);
+      std::vector<float> w2(2 * H);
+      for (int c = 0; c < H; ++c) {
+        w2[c] = ds2::bf16_bits_to_f32(bits2[static_cast<size_t>(phase) * 2 * H + H + c]);
+        w2[H + c] = ds2::bf16_bits_to_f32(bits2[static_cast<size_t>(phase) * 2 * H + c]);
+      }
+      float *dst2 = static_cast<float *>(fab_.alloc(0, 2 * H * sizeof(float)));
+      q.memcpy(dst2, w2.data(), 2 * H * sizeof(float)).wait_and_throw();
+      load::DeviceTensor t2;
+      t2.ptr = reinterpret_cast<const uint8_t *>(dst2);
+      t2.rows = 1;
+      t2.cols = 2 * H;
+      t2.bytes = 2 * H * sizeof(float);
+      derived_.dev_f32.emplace(nm2, t2);
+    }
+    // The GDN reader tensors exist only on the eager layers the config marks (the body's has_gdn),
+    // and each variant only on the layers whose mode queries it (the pack carries what the body reads).
+    const int tlayer = cfg_.gdn_layer_map[static_cast<size_t>(l)];
+    const ds2::GdnReaderMode mode = static_cast<size_t>(l) < cfg_.gdn_modes.size()
+                                        ? cfg_.gdn_modes[static_cast<size_t>(l)]
+                                        : ds2::GdnReaderMode::none;
+    if (tlayer >= 0 && mode != ds2::GdnReaderMode::none) {
+      const std::string g = lp + "gdn_reader.";
+      dev_norm(g + "norm.weight", 128);
+      if (mode == ds2::GdnReaderMode::readonly) dev_norm(g + "conv_q_tapmajor", 4 * kdim);
+      if (mode == ds2::GdnReaderMode::inblock_wy) {
+        dev_norm(g + "conv_qkv_tapmajor", 4 * C);
+        host_raw(g + "A_log", vh_g);
+        host_raw(g + "dt_bias", vh_g);
+      }
+    }
+  }
+  dev_norm("norm.weight", H);
+  dev_norm("context_norm.weight", H);
+  dev_norm("mtp_slot0.enorm.weight", H);
+  dev_norm("mtp_slot0.hnorm.weight", H);
+  dev_norm("slot_init.enorm.weight", H);
+  dev_norm("slot_init.hnorm.weight", H);
+  dev_norm("tail_corrector.h_norm.weight", H);
+  dev_norm("tail_corrector.embed_norm.weight", H);
+  for (int hi = 0; hi < n_hops; ++hi) {
+    const std::string hstr = std::to_string(hi);
+    dev_norm("bridge.read_norms." + hstr + ".weight", H);
+    dev_norm("bridge.state_norms." + hstr + ".weight", H);
+    dev_norm("bridge.emb_norms." + hstr + ".weight", H);
+  }
+  for (int i = 0; i < n_aux; ++i)
+    host_norm("aux_fusion.norms." + std::to_string(i) + ".weight", H);
+  host_norm("mtp_slot0.gate", H);
+  // The slot-init tables: bf16 -> host f32 (the body reads them on the host for the hs matvec).
+  {
+    const auto &te = weight(0, "slot_init.slot_embed");
+    std::vector<uint16_t> eb(te.bytes / 2);
+    q.memcpy(eb.data(), te.ptr, te.bytes).wait_and_throw();
+    derived_.host_f32.emplace("slot_init.slot_embed", conv_bf16_host(eb.data(), eb.size()));
+    const auto &tu = weight(0, "slot_init.up");
+    std::vector<uint16_t> ub(tu.bytes / 2);
+    q.memcpy(ub.data(), tu.ptr, tu.bytes).wait_and_throw();
+    derived_.host_f32.emplace("slot_init.up", conv_bf16_host(ub.data(), ub.size()));
+  }
+  host_raw("layer_fusion_weights", static_cast<size_t>(L) * (n_aux + 1));
+  host_raw("bridge.raw_inv_temp", n_hops);
+  host_raw("bridge.write_scales", n_hops);
+  host_raw("bridge.read_res_scales", n_hops);
+  // bridge.core_ids: the published i64 pack or the converted i32 -- the body's own conversion, once.
+  {
+    const auto &t = weight(0, "bridge.core_ids");
+    derived_.core_ids.resize(k_core);
+    if (t.bytes == static_cast<size_t>(k_core) * sizeof(int32_t)) {
+      q.memcpy(derived_.core_ids.data(), t.ptr, t.bytes).wait_and_throw();
+    } else {
+      std::vector<int64_t> w64(k_core);
+      q.memcpy(w64.data(), t.ptr, t.bytes).wait_and_throw();
+      for (int i = 0; i < k_core; ++i) derived_.core_ids[i] = static_cast<int32_t>(w64[i]);
+    }
+  }
+
+  // The pass-invariant device constants (the body builds and uploads them per pass today).
+  {
+    const int half = hd / 2;
+    derived_.rope_identity = static_cast<float *>(fab_.alloc(0, static_cast<size_t>(rows) * hd * sizeof(float)));
+    std::vector<float> rope(static_cast<size_t>(rows) * hd);
+    for (int p = 0; p < rows; ++p) {
+      float *e = rope.data() + static_cast<size_t>(p) * hd;
+      for (int i = 0; i < half; ++i) {
+        e[i] = 1.0f;        // cos
+        e[half + i] = 0.0f; // sin
+      }
+    }
+    q.memcpy(derived_.rope_identity, rope.data(), rope.size() * sizeof(float)).wait_and_throw();
+
+    derived_.ones_gate = static_cast<float *>(fab_.alloc(0, H * sizeof(float)));
+    std::vector<float> ones(H, 1.0f);
+    q.memcpy(derived_.ones_gate, ones.data(), ones.size() * sizeof(float)).wait_and_throw();
+
+    derived_.alibi_slopes = static_cast<float *>(fab_.alloc(0, sp_nh * sizeof(float)));
+    std::vector<float> sl(sp_nh);
+    for (int h = 0; h < sp_nh; ++h)
+      sl[h] = 0.25f * std::pow(2.0f, static_cast<float>(h) / static_cast<float>(std::max(1, sp_nh - 1)));
+    q.memcpy(derived_.alibi_slopes, sl.data(), sl.size() * sizeof(float)).wait_and_throw();
+
+    derived_.rec_gate = static_cast<float *>(fab_.alloc(0, d_sp * sizeof(float)));
+    std::vector<float> g(d_sp, 1e30f);
+    q.memcpy(derived_.rec_gate, g.data(), g.size() * sizeof(float)).wait_and_throw();
+
+    derived_.all_vocab = static_cast<int32_t *>(fab_.alloc(0, static_cast<size_t>(rows) * V * sizeof(int32_t)));
+    std::vector<int32_t> av(static_cast<size_t>(rows) * V);
+    for (int r = 0; r < rows; ++r)
+      std::iota(av.begin() + static_cast<size_t>(r) * V, av.begin() + static_cast<size_t>(r + 1) * V, 0);
+    q.memcpy(derived_.all_vocab, av.data(), av.size() * sizeof(int32_t)).wait_and_throw();
+  }
+  derived_.weights_built = true;
+}
+
+void Qwen38DSpine2::build_head_cache() {
+  if (derived_.lm_rows || !head_bound()) return;
+  auto &q = fab_.compute(0);
+  // The same validation and unpacking draft_chain does per pass today -- once, into pinned host rows.
+  const kernels::DenseWeights &lmw = *head_.lm[static_cast<size_t>(0)];
+  const bool lm_i8 = lmw.kind == kernels::DenseKind::i8;
+  if (!lmw.valid() || (lmw.kind != kernels::DenseKind::bf16 && !lm_i8) || lmw.n != head_.vocab ||
+      lmw.k != cfg_.hidden_size || lmw.n != cfg_.vocab_size)
+    return;  // malformed: draft_chain keeps its named degrade path
+  derived_.lm_rows = static_cast<bf16 *>(
+      fab_.alloc_host(static_cast<size_t>(lmw.n) * lmw.k * sizeof(bf16)));
+  if (lm_i8) {
+    const size_t codes_bytes = static_cast<size_t>(lmw.n) * lmw.k;
+    std::vector<uint8_t> codes_host(codes_bytes);
+    std::vector<float> scales_host(static_cast<size_t>(lmw.n));
+    q.memcpy(codes_host.data(), lmw.w, codes_bytes).wait_and_throw();
+    q.memcpy(scales_host.data(), lmw.scale, scales_host.size() * sizeof(float)).wait_and_throw();
+    lm_tiles_unpack_i8(codes_host.data(), scales_host.data(), lmw.n, lmw.k,
+                       reinterpret_cast<uint16_t *>(derived_.lm_rows));
+  } else {
+    const size_t lm_bytes = lmw.bytes();
+    std::vector<uint8_t> lm_tiles_host(lm_bytes);
+    q.memcpy(lm_tiles_host.data(), lmw.w, lm_bytes).wait_and_throw();
+    lm_tiles_unpack(reinterpret_cast<const uint16_t *>(lm_tiles_host.data()), lmw.n, lmw.k,
+                    reinterpret_cast<uint16_t *>(derived_.lm_rows));
+  }
+}
+
+// The card-side ChainOps factory: the synthetic GPU test binds the product kernels over the
+// fixture's device tensors through it. draft_chain keeps its own inline construction (the
+// derived-cache hooks and the round-trip counters); this factory leaves those hooks null, so the chain
+// takes the per-pass conversion path -- the same values, computed once here for the test's benefit.
+ChainOps card_chain_ops(Fabric &fab, int card,
+                        const std::function<const load::DeviceTensor &(const std::string &)> &weight) {
+  auto &q = fab.compute(card);
+  namespace k2 = kernels::dspine2;
+  return ChainOps{
+      .alloc = [&fab, card](size_t bytes) { return fab.alloc(card, bytes); },
+      .release = [&fab](void *p) { fab.release(p); },
+      .copy = [&q](void *dst, const void *src, size_t bytes) { q.memcpy(dst, src, bytes).wait_and_throw(); },
+      .zero = [&q](void *dst, size_t bytes) { q.memset(dst, 0, bytes).wait_and_throw(); },
+      .weight = weight,
+      .dense_gemm = [&q](int rows, const bf16 *x, const kernels::DenseWeights &w, float *y) { kernels::dense_gemm(q, rows, x, w, y); },
+      .entry_aux_dual_norm = on(q, k2::entry_aux_dual_norm),
+      .conv2_prep_steer = on(q, k2::conv2_prep_steer),
+      .conv2_finish_norm = on(q, k2::conv2_finish_norm),
+      .clsm_qsa_qkv_prep = on(q, k2::clsm_qsa_qkv_prep),
+      .clsm_qsa_splitk_indirect = on(q, k2::clsm_qsa_splitk_indirect),
+      .clsm_qsa_combine_blk7_sink_gate = on(q, k2::clsm_qsa_combine_blk7_sink_gate),
+      .clsm_gdn_conv4_prep = on(q, k2::clsm_gdn_conv4_prep),
+      .clsm_gdn_state_wy7_norm = on(q, k2::clsm_gdn_state_wy7_norm),
+      .clsm_gdn_gate_add = on(q, k2::clsm_gdn_gate_add),
+      .sdcb_gather_dot_2d = on(q, k2::sdcb_gather_dot_2d),
+      .sdcb_weighted_gather_acc = on(q, k2::sdcb_weighted_gather_acc),
+      .sdcb_qsp_spine7_fused = on(q, k2::sdcb_qsp_spine7_fused),
+      .sdcb_writeback_ctx_norm = on(q, k2::sdcb_writeback_ctx_norm),
+      .tail_triple_norm = on(q, k2::tail_triple_norm),
+      .tail_cand_coupled_sample = on(q, k2::tail_cand_coupled_sample),
+  };
+}
+
 std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &route, int depth) {
   // Gates: degrade to plain decode without throwing. The engine routes via draft_ready(); these
   // guards keep a direct call (parity tests) safe. nc_ != 1: the chain orchestrates card 0 only --
@@ -571,12 +893,39 @@ std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &rout
 
   auto &q = fab_.compute(0);
   namespace k2 = kernels::dspine2;
+  // The derived cache is built once (weights at load / head at first draft) and every
+  // pass reads the cached forms through these hooks; the chain body falls back to its per-pass
+  // conversion for any name the cache does not hold (the host gate's path).
+  build_weight_cache();
+  build_head_cache();
   const ChainOps card0{
       .alloc = [this](size_t bytes) { return fab_.alloc(0, bytes); },
       .release = [this](void *p) { fab_.release(p); },
-      .copy = [&q](void *dst, const void *src, size_t bytes) { q.memcpy(dst, src, bytes).wait_and_throw(); },
-      .zero = [&q](void *dst, size_t bytes) { q.memset(dst, 0, bytes).wait_and_throw(); },
+      .copy = [&q, this](void *dst, const void *src, size_t bytes) {
+        draft_rt_total_.fetch_add(1, std::memory_order_relaxed);  // the assertion counts every blocking transfer
+        q.memcpy(dst, src, bytes).wait_and_throw();
+      },
+      .zero = [&q, this](void *dst, size_t bytes) {
+        draft_rt_total_.fetch_add(1, std::memory_order_relaxed);
+        q.memset(dst, 0, bytes).wait_and_throw();
+      },
       .weight = [this](const std::string &name) -> const load::DeviceTensor & { return weight(0, name); },
+      .derived = [this](const std::string &name) -> const load::DeviceTensor & {
+        static const load::DeviceTensor missing{};
+        auto it = derived_.dev_f32.find(name);
+        return it == derived_.dev_f32.end() ? missing : it->second;
+      },
+      .host_derived = [this](const std::string &name) -> const std::vector<float> & {
+        static const std::vector<float> missing{};
+        auto it = derived_.host_f32.find(name);
+        return it == derived_.host_f32.end() ? missing : it->second;
+      },
+      .host_derived_i32 = [this](const std::string &name) -> const std::vector<int32_t> & {
+        static const std::vector<int32_t> missing{};
+        if (name == "bridge.core_ids") return derived_.core_ids;
+        return missing;
+      },
+      .derived_fallback = [this] { draft_rt_fallback_.fetch_add(1, std::memory_order_relaxed); },
       .dense_gemm = [&q](int rows, const bf16 *x, const kernels::DenseWeights &w, float *y) { kernels::dense_gemm(q, rows, x, w, y); },
       .entry_aux_dual_norm = on(q, k2::entry_aux_dual_norm),
       .conv2_prep_steer = on(q, k2::conv2_prep_steer),
@@ -601,32 +950,50 @@ std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &rout
   // cache); a malformed server state degrades to plain decode with the error named on stderr
   // (bind_target validated the layout at load).
   ds2::DSpine2TargetView view = slot_view(binding_.views[0], binding_.strides, slot);
+  // The route's advanced GDN state (the last step's accepted rows replayed into the committed state,
+  // Model::dspine2_gdn_route) replaces the bound committed state per eager layer; a null entry keeps
+  // the bound state. The target's own state is never written.
+  ds2_gdn_route_state(view, route);
+  // The boundary taps stay bf16 bits in the per-slot slab (zero-KV: the slab is the
+  // persistent slot state, not a draft KV pool). Sync once (the commit path already syncs; this covers
+  // direct calls) and point the chain at the slab's ring taps -- the device reads them in place.
+  sync_slot_state(slot);
+  const auto &snap_host = slot_states_[static_cast<size_t>(slot)];
+  const uint8_t *slab_base =
+      static_cast<const uint8_t *>(card_slot_slab_[0]) + static_cast<size_t>(slot) * slot_state_bytes_;
+  const size_t taps_base = 8u * sizeof(uint32_t) + sizeof(int64_t) +
+                          static_cast<size_t>(snap_host.hidden) * sizeof(uint16_t) +
+                          static_cast<size_t>(snap_host.d_sp) * sizeof(uint16_t);
+  std::vector<const bf16 *> bnd_taps(static_cast<size_t>(snap_host.num_gdn), nullptr);
+  for (int g = 0; g < snap_host.num_gdn; ++g)
+    bnd_taps[static_cast<size_t>(g)] = reinterpret_cast<const bf16 *>(
+        slab_base + taps_base + static_cast<size_t>(g) * (sizeof(int32_t) + 3u * static_cast<size_t>(snap_host.hidden) * sizeof(uint16_t)));
+  // The per-tap QSA plans (run_draft_chain reads the same ones): each tapped layer's positions from
+  // the route's selected blocks for the committed last row plus the last local-window tokens.
+  const std::vector<ds2::ClsmQsaPlan> tap_plans = ds2_tap_plans(cfg_, route, nullptr, view.num_qsa);
   std::vector<void *> scratch;
   const auto release_scratch = [&] {
     for (void *p : scratch)
       if (p) card0.release(p);
   };
   if (binding_.qsa.present) {
-    // The chain's shared QSA plan (run_draft_chain builds the identical one): the positions whose
-    // rows the translation materialises.
-    const ds2::ClsmQsaPlan plan =
-        ds2::build_clsm_qsa_plan(static_cast<int32_t>(route.pos), {}, 0, 1, false, 2048, cfg_.qsa_local_window, cfg_.qsa_block_size);
-    if (!plan.positions.empty()) {
-      try {
-        for (int li = 0; li < view.num_qsa; ++li) {
-          void *kf = nullptr, *vf = nullptr;
-          translate_paged_qsa_kv(card0, binding_.qsa, slot, plan.positions, view.qsa_k_cache[static_cast<size_t>(li)],
-                                 view.qsa_v_cache[static_cast<size_t>(li)], kf, vf);
-          scratch.push_back(kf);
-          scratch.push_back(vf);
-          view.qsa_k_cache[static_cast<size_t>(li)] = kf;
-          view.qsa_v_cache[static_cast<size_t>(li)] = vf;
-        }
-      } catch (const std::exception &e) {
-        std::fprintf(stderr, "qwen38 dspine2: draft chain degraded to plain decode (malformed server state): %s\n", e.what());
-        release_scratch();
-        return {};
+    // Each tap's translation materialises its own plan's positions, packed into flat rows; a tap
+    // whose plan has no positions (an empty context) reads no row and keeps its bound cache.
+    try {
+      for (int li = 0; li < view.num_qsa; ++li) {
+        if (tap_plans[static_cast<size_t>(li)].positions.empty()) continue;
+        void *kf = nullptr, *vf = nullptr;
+        translate_paged_qsa_kv(card0, binding_.qsa, li, slot, tap_plans[static_cast<size_t>(li)].positions,
+                               view.qsa_k_cache[static_cast<size_t>(li)], view.qsa_v_cache[static_cast<size_t>(li)], kf, vf);
+        scratch.push_back(kf);
+        scratch.push_back(vf);
+        view.qsa_k_cache[static_cast<size_t>(li)] = kf;
+        view.qsa_v_cache[static_cast<size_t>(li)] = vf;
       }
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "qwen38 dspine2: draft chain degraded to plain decode (malformed server state): %s\n", e.what());
+      release_scratch();
+      return {};
     }
   }
   // D1/D9: the chain scores the target lm_head rows at hop / pass-1 / tail (chain_ref's contract).
@@ -634,11 +1001,11 @@ std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &rout
   // the on-card default (DeployParams dense_bytes = 1) stores it as int8 codes with one fp32 scale
   // per row (arch.cpp's rows-split lm_head, quantised at load), and a bf16-stored head arrives as
   // packed bf16 tiles. Both storages are accepted: the tile layout is unpacked into row-major
-  // pinned host memory once per pass -- correctness first, the per-pass cost is accepted (todo 4
-  // caches it) -- and the int8 rows are dequantised on the way out (bf16(code * scale[row]), the
-  // values the on-card W8A8 head gemm scores), so both feed the chain the same scoring math. A
-  // missing / malformed pack degrades to plain decode with the reason named on stderr (the same
-  // contract as the QSA translation above).
+  // pinned host memory ONCE (the head cache -- the per-pass unpack cost ~533 ms) and the
+  // int8 rows are dequantised on the way out (bf16(code * scale[row]), the values the on-card W8A8
+  // head gemm scores), so both feed the chain the same scoring math. A missing / malformed pack
+  // degrades to plain decode with the reason named on stderr (the same contract as the QSA
+  // translation above).
   const kernels::DenseWeights &lmw = *head_.lm[static_cast<size_t>(0)];
   const bool lm_i8 = lmw.kind == kernels::DenseKind::i8;
   if (!lmw.valid() || (lmw.kind != kernels::DenseKind::bf16 && !lm_i8) || lmw.n != head_.vocab ||
@@ -647,30 +1014,17 @@ std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &rout
     release_scratch();
     return {};
   }
-  bf16 *lm_out = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(lmw.n) * lmw.k * sizeof(bf16)));
-  scratch.push_back(lm_out);
-  if (lm_i8) {
-    // The store's two regions copied on their own (dense_store.cpp's layout): the packed codes
-    // (pack_dense_i8's tiles, one byte per element) at the block head and the per-row scales
-    // (one fp32 per row) at scale_off -- DenseWeights::bytes()'s single span assumes no padding.
-    const size_t codes_bytes = static_cast<size_t>(lmw.n) * lmw.k;
-    std::vector<uint8_t> codes_host(codes_bytes);
-    std::vector<float> scales_host(static_cast<size_t>(lmw.n));
-    q.memcpy(codes_host.data(), lmw.w, codes_bytes).wait_and_throw();
-    q.memcpy(scales_host.data(), lmw.scale, scales_host.size() * sizeof(float)).wait_and_throw();
-    lm_tiles_unpack_i8(codes_host.data(), scales_host.data(), lmw.n, lmw.k, reinterpret_cast<uint16_t *>(lm_out));
-  } else {
-    const size_t lm_bytes = lmw.bytes();  // n * k * 2 for bf16
-    std::vector<uint8_t> lm_tiles_host(lm_bytes);
-    q.memcpy(lm_tiles_host.data(), lmw.w, lm_bytes).wait_and_throw();
-    lm_tiles_unpack(reinterpret_cast<const uint16_t *>(lm_tiles_host.data()), lmw.n, lmw.k,
-                    reinterpret_cast<uint16_t *>(lm_out));
+  if (!derived_.lm_rows) {  // malformed above returns first; the cache holds the unpacked rows
+    std::fprintf(stderr, "qwen38 dspine2: draft chain degraded to plain decode (lm_head cache build failed)\n");
+    release_scratch();
+    return {};
   }
 
   std::vector<int32_t> out = run_draft_chain(
       card0,
-      {cfg_, view, slot_state(slot), head_.embed[0], reinterpret_cast<const bf16 *>(lm_out), feat_dev_[0], route,
-       noise(slot)},
+      {cfg_,          view,                 slot_state(slot), head_.embed[0], derived_.lm_rows, feat_dev_[0], route,
+       noise(slot),   tap_plans,            derived_.rope_identity,           derived_.ones_gate, derived_.alibi_slopes,
+       derived_.rec_gate, derived_.all_vocab, bnd_taps},
       depth);
   release_scratch();
   return out;
@@ -702,7 +1056,6 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   const float scale_g = std::pow(static_cast<float>(hd_g), -0.5f);
   const bool valid = route.aux_valid;
   const int64_t pos = route.pos;
-  const int L_c = static_cast<int>(pos);  // target QSA cache context length == committed length
   const int splits = 2;
 
   // D1: the chain scores the target lm_head rows (hop / pass-1 / tail) and gathers the expected
@@ -741,7 +1094,15 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   // -- weight conversions ------------------------------------------------------------------------
   auto mat = [&](const std::string &name) { return ops.weight(name).dense(); };
   // bf16 raw tensor [n] -> fp32 device [n].
+  // With the derived cache set (the card path), the conversion ran at load and the
+  // cached form is read directly; without it (the host gate) the per-pass conversion below runs.
   auto raw_norm = [&](const std::string &name, size_t n) {
+    if (ops.derived) {
+      const auto &dt = ops.derived(name);
+      if (dt.ptr && dt.bytes >= n * sizeof(float))
+        return reinterpret_cast<float *>(const_cast<uint8_t *>(dt.ptr));
+    }
+    if (ops.derived_fallback) ops.derived_fallback();  // cache miss: the per-pass re-derivation runs
     const auto &t = ops.weight(name);
     std::vector<uint16_t> bits(n);
     ops.copy(bits.data(), t.ptr, n * sizeof(uint16_t));
@@ -753,12 +1114,36 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   };
   // bf16 raw tensor [n] -> host f32 (for the host-side rms of the aux capture).
   auto raw_norm_h = [&](const std::string &name, size_t n) {
+    if (ops.host_derived) {
+      const auto &cv = ops.host_derived(name);
+      if (cv.size() >= n) return std::vector<float>(cv.begin(), cv.begin() + n);
+    }
+    if (ops.derived_fallback) ops.derived_fallback();
     const auto &t = ops.weight(name);
     std::vector<uint16_t> bits(n);
     ops.copy(bits.data(), t.ptr, n * sizeof(uint16_t));
     std::vector<float> f(n);
     for (size_t i = 0; i < n; ++i) f[i] = ds2::bf16_bits_to_f32(bits[i]);
     return f;
+  };
+  // Host f32 table [n] by name from the cache, or the per-pass download-and-convert fallback into
+  // `tmp` (bf16_src: the raw tensor holds bf16 bits; otherwise raw f32 bytes -- the body's own copies).
+  auto host_table = [&](const std::string &name, size_t n, std::vector<float> &tmp, bool bf16_src) -> const float * {
+    if (ops.host_derived) {
+      const auto &cv = ops.host_derived(name);
+      if (cv.size() >= n) return cv.data();
+    }
+    if (ops.derived_fallback) ops.derived_fallback();
+    tmp.assign(n, 0.f);
+    const auto &t = ops.weight(name);
+    if (bf16_src) {
+      std::vector<uint16_t> bits(n);
+      ops.copy(bits.data(), t.ptr, n * sizeof(uint16_t));
+      for (size_t i = 0; i < n; ++i) tmp[i] = ds2::bf16_bits_to_f32(bits[i]);
+    } else {
+      ops.copy(tmp.data(), t.ptr, n * sizeof(float));
+    }
+    return tmp.data();
   };
   auto raw_f32_dev = [&](const std::string &name) {
     return reinterpret_cast<const float *>(ops.weight(name).ptr);
@@ -767,6 +1152,12 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   // chain_ref passes base[p][1] as w_prev and base[p][0] as w_cur (the kernel loads conv2_w[c]
   // as the prev multiplier and conv2_w[H+c] as the cur multiplier).
   auto conv2_w = [&](const std::string &name, int phase) {
+    if (ops.derived) {
+      const auto &dt = ops.derived(name + "." + std::to_string(phase));
+      if (dt.ptr && dt.bytes >= 2 * H * sizeof(float))
+        return reinterpret_cast<float *>(const_cast<uint8_t *>(dt.ptr));
+    }
+    if (ops.derived_fallback) ops.derived_fallback();
     const auto &t = ops.weight(name);
     std::vector<uint16_t> bits(4 * H);
     ops.copy(bits.data(), t.ptr, bits.size() * sizeof(uint16_t));
@@ -886,18 +1277,11 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   std::vector<float> h0_h(H);
   for (int d = 0; d < H; ++d) h0_h[d] = valid ? raw_e_h[d] + mtp_delta_h[d] : raw_e_h[d];
   // slot init: si_lat = silu(lin([e_nsi; h_nsi])) [(n_prop-1)][aux_r]; hs = anc_rms*(slot_embed + si_lat.si_up).
-  std::vector<float> slot_embed_h(static_cast<size_t>(n_prop - 1) * H);
-  std::vector<float> slot_up_h(static_cast<size_t>(n_prop - 1) * aux_r * H);
-  {
-    const auto &te = ops.weight("slot_init.slot_embed");
-    std::vector<uint16_t> eb(te.bytes / 2);
-    ops.copy(eb.data(), te.ptr, te.bytes);
-    for (size_t i = 0; i < eb.size(); ++i) slot_embed_h[i] = ds2::bf16_bits_to_f32(eb[i]);
-    const auto &tu = ops.weight("slot_init.up");
-    std::vector<uint16_t> ub(tu.bytes / 2);
-    ops.copy(ub.data(), tu.ptr, tu.bytes);
-    for (size_t i = 0; i < ub.size(); ++i) slot_up_h[i] = ds2::bf16_bits_to_f32(ub[i]);
-  }
+  const size_t n_slot_embed = static_cast<size_t>(n_prop - 1) * H;
+  const size_t n_slot_up = static_cast<size_t>(n_prop - 1) * aux_r * H;
+  std::vector<float> slot_embed_tmp, slot_up_tmp;  // the per-pass fallback storage
+  const float *slot_embed_h = host_table("slot_init.slot_embed", n_slot_embed, slot_embed_tmp, true);
+  const float *slot_up_h = host_table("slot_init.up", n_slot_up, slot_up_tmp, true);
   std::vector<float> si_lat_h(static_cast<size_t>(n_prop - 1) * aux_r);
   {
     std::vector<float> cat2(2 * H);
@@ -940,11 +1324,9 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     ops.dense_gemm(1, taps6_bf16, mat("context_proj.weight"), base_ctx_f32);
     base_ctx_h = dl(base_ctx_f32, H);
   }
-  std::vector<float> layer_fusion_h(static_cast<size_t>(L) * (n_aux + 1));
-  {
-    const auto &t = ops.weight("layer_fusion_weights");  // f32 raw [L][n_aux+1]
-    ops.copy(layer_fusion_h.data(), t.ptr, t.bytes);
-  }
+  std::vector<float> layer_fusion_tmp;
+  const float *layer_fusion_h =
+      host_table("layer_fusion_weights", static_cast<size_t>(L) * (n_aux + 1), layer_fusion_tmp, false);
   std::vector<float> ctx_delta_h(static_cast<size_t>(L) * H, 0.f);
   {
     float *ctx_delta_dev = ws.f32(static_cast<size_t>(L) * H);
@@ -953,7 +1335,7 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     // softmax(layer_fusion_weights, axis=-1)); the raw weights were a documented divergence.
     std::vector<float> fusion_probs(static_cast<size_t>(n_aux + 1));
     for (int l = 0; l < L; ++l) {
-      crf::softmax_ref(layer_fusion_h.data() + static_cast<size_t>(l) * (n_aux + 1), n_aux + 1,
+      crf::softmax_ref(layer_fusion_h + static_cast<size_t>(l) * (n_aux + 1), n_aux + 1,
                        fusion_probs.data());
       std::vector<float> res_ctx(H);
       for (int d = 0; d < H; ++d) {
@@ -982,10 +1364,12 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   }
   // h = [h0; hs]; context injection: python broadcasts ctx_delta[0] over EVERY row (drafter.py
   // :1004) -- composed as gate_add with a ones gate; hn = rms(h, in_norm[0]) per row.
-  float *ones_f32 = ws.f32(H);
-  {
+  const float *ones_f32 = in.k_ones_gate;
+  if (!ones_f32) {
+    float *o = ws.f32(H);
     std::vector<float> ones(H, 1.0f);
-    ul(ones_f32, ones);
+    ul(o, ones);
+    ones_f32 = o;
   }
   float *h_f32 = ws.f32(static_cast<size_t>(rows) * H);
   {
@@ -1006,19 +1390,29 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   ops.conv2_finish_norm(h_f32, in_norm_f32[0], hn_f32, rows, H, eps);
 
   // ---- shared scratch: core ids, rope table, gate-add ones, GDN zero/slope buffers -------------
-  const auto &t_core = ops.weight("bridge.core_ids");
-  std::vector<int32_t> core_ids_h(k_core);
-  if (t_core.bytes == static_cast<size_t>(k_core) * sizeof(int32_t)) {
-    ops.copy(core_ids_h.data(), t_core.ptr, t_core.bytes);
-  } else {  // i64 pack
-    std::vector<int64_t> w64(k_core);
-    ops.copy(w64.data(), t_core.ptr, t_core.bytes);
-    for (int i = 0; i < k_core; ++i) core_ids_h[i] = static_cast<int32_t>(w64[i]);
+  const int32_t *core_ids_h = nullptr;
+  std::vector<int32_t> core_ids_tmp;
+  if (ops.host_derived_i32) {
+    const auto &cv = ops.host_derived_i32("bridge.core_ids");
+    if (cv.size() >= static_cast<size_t>(k_core)) core_ids_h = cv.data();
+  }
+  if (!core_ids_h) {
+    if (ops.derived_fallback) ops.derived_fallback();
+    core_ids_tmp.resize(k_core);
+    const auto &t_core = ops.weight("bridge.core_ids");
+    if (t_core.bytes == static_cast<size_t>(k_core) * sizeof(int32_t)) {
+      ops.copy(core_ids_tmp.data(), t_core.ptr, t_core.bytes);
+    } else {  // i64 pack
+      std::vector<int64_t> w64(k_core);
+      ops.copy(w64.data(), t_core.ptr, t_core.bytes);
+      for (int i = 0; i < k_core; ++i) core_ids_tmp[i] = static_cast<int32_t>(w64[i]);
+    }
+    core_ids_h = core_ids_tmp.data();
   }
   // sdcb_gather_dot_2d reads its ids as [rows][num_cands]: one copy of the shared shortlist per row.
   int32_t *core_ids_dev = ws.i32(static_cast<size_t>(rows) * k_core);
   for (int r = 0; r < rows; ++r)
-    ops.copy(core_ids_dev + static_cast<size_t>(r) * k_core, core_ids_h.data(), k_core * sizeof(int32_t));
+    ops.copy(core_ids_dev + static_cast<size_t>(r) * k_core, core_ids_h, k_core * sizeof(int32_t));
   // D4: the qkv_prep kernel rotates the FIXED half-split pairs (d, hd/2 + d) read from this table;
   // upstream QSA partial RoPE (partial_rotary_factor=0.25, drafter.py _qk_prep / _rope_cs) rotates
   // the pairs (i, i + qsa_rotary_dim/2) = (i, i + 32) over only the first 64 dims and passes
@@ -1026,18 +1420,23 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   // therefore the IDENTITY rotation (cos = 1, sin = 0): the kernel applies the Gemma (1 + w) norm
   // only, and the partial RoPE + the D8 q_scale are applied on the host right after it with the
   // oracle's own routine (ds2::apply_neox_rope_partial_f32, bit-exact -- see the QSA reader below).
+  // The table is the identity, so it carries one entry per query row and qkv_prep runs at base_pos
+  // 0 (the kernel indexes rope[base_pos + row]; the rows read the same identity values their
+  // absolute positions would have). The pass's memory no longer grows with the committed length.
   const int half = hd / 2;
-  float *rope_f32 = ws.f32(static_cast<size_t>(pos + rows) * hd);
-  {
-    std::vector<float> rope(static_cast<size_t>(pos + rows) * hd);
-    for (int64_t p = 0; p < pos + rows; ++p) {
+  const float *rope_f32 = in.k_rope_identity;
+  if (!rope_f32) {
+    float *r = ws.f32(static_cast<size_t>(rows) * hd);
+    std::vector<float> rope(static_cast<size_t>(rows) * hd);
+    for (int64_t p = 0; p < rows; ++p) {
       float *e = rope.data() + static_cast<size_t>(p) * hd;
       for (int i = 0; i < half; ++i) {
         e[i] = 1.0f;        // cos
         e[half + i] = 0.0f; // sin
       }
     }
-    ul(rope_f32, rope);
+    ul(r, rope);
+    rope_f32 = r;
   }
 
   // ---- layer loop (chain_ref.hpp layers): attention, GDN reader, conv2 residuals, hop ---------
@@ -1064,33 +1463,33 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     read_up[hi] = mat("bridge.read_up." + hstr + ".weight");
     write_proj[hi] = mat("bridge.write_projs." + hstr + ".weight");
   }
-  std::vector<float> raw_inv_temp_h(n_hops), write_scales_h(n_hops), read_res_scales_h(n_hops);
-  {
-    const auto &t = ops.weight("bridge.raw_inv_temp");
-    ops.copy(raw_inv_temp_h.data(), t.ptr, t.bytes);
-    const auto &t2 = ops.weight("bridge.write_scales");
-    ops.copy(write_scales_h.data(), t2.ptr, t2.bytes);
-    // D5: bridge.read_res_scales[hop] scales the read_up projection (drafter.py).
-    const auto &t3 = ops.weight("bridge.read_res_scales");
-    ops.copy(read_res_scales_h.data(), t3.ptr, t3.bytes);
-  }
+  std::vector<float> raw_inv_tmp, write_scales_tmp, read_res_tmp;
+  const float *raw_inv_temp_h = host_table("bridge.raw_inv_temp", n_hops, raw_inv_tmp, false);
+  const float *write_scales_h = host_table("bridge.write_scales", n_hops, write_scales_tmp, false);
+  // D5: bridge.read_res_scales[hop] scales the read_up projection (drafter.py).
+  const float *read_res_scales_h = host_table("bridge.read_res_scales", n_hops, read_res_tmp, false);
   const kernels::DenseWeights pfx_q = mat("bridge.pfx_q.weight"), pfx_k = mat("bridge.pfx_k.weight"),
                                pfx_v = mat("bridge.pfx_v.weight");
   // D7: ALiBi slopes are computed from the head count, not a weight (drafter.py _alibi:
   // slopes[i] = -0.25 * 2^(i/max(1,nh-1))). The spine kernel subtracts slope*(m-j)
   // (sdcb_esimd.cpp), matching the oracle's sc[j] = dot*sp_scale - alibi_slope*(m-j), so the
   // per-head slope passed here is +0.25 * 2^(h/max(1,sp_nh-1)) -- the oracle's own values.
-  float *slopes_f32 = ws.f32(sp_nh);
-  {
+  const float *slopes_f32 = in.k_alibi_slopes;
+  if (!slopes_f32) {
+    float *s = ws.f32(sp_nh);
     std::vector<float> sl(sp_nh);
     for (int h = 0; h < sp_nh; ++h)
       sl[h] = 0.25f * std::pow(2.0f, static_cast<float>(h) / static_cast<float>(std::max(1, sp_nh - 1)));
-    ul(slopes_f32, sl);
+    ul(s, sl);
+    slopes_f32 = s;
   }
-  float *rec_gate_b_dev = ws.f32(d_sp);  // one gate per spine channel; 1e30 opens it fully
-  {
-    std::vector<float> g(d_sp, 1e30f);
-    ul(rec_gate_b_dev, g);
+  // one gate per spine channel; 1e30 opens it fully
+  const float *rec_gate_b_dev = in.k_rec_gate;
+  if (!rec_gate_b_dev) {
+    float *g = ws.f32(d_sp);
+    std::vector<float> gv(d_sp, 1e30f);
+    ul(g, gv);
+    rec_gate_b_dev = g;
   }
 
   // The SDCB bridge hop: read shortlist -> expected embedding -> spine attention over
@@ -1203,12 +1602,25 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
       }
   };
 
-  // shared QSA plan: L_c == committed length, no selected blocks -> local-window/dense plan.
-  const ds2::ClsmQsaPlan qsa_plan =
-      ds2::build_clsm_qsa_plan(L_c, {}, 0, 1, false, 2048, cfg.qsa_local_window, cfg.qsa_block_size);
-  const int num_pos = static_cast<int>(qsa_plan.positions.size());
-  int32_t *pos_list_dev = ws.i32(num_pos);
-  ops.copy(pos_list_dev, qsa_plan.positions.data(), static_cast<size_t>(num_pos) * sizeof(int32_t));
+  // The per-tap QSA plans: each tapped layer's positions from the route's selected blocks for the
+  // committed last row plus the last local-window tokens (the caller's built plans -- draft_chain
+  // translated each tap's KV with them -- or, on the direct-call path, the route's lists). The
+  // position list uploaded per tap packs the flat rows 0 .. n - 1: translate_paged_qsa_kv writes
+  // flat row j = positions[j], the kernel reads a flat row by the list, and K already carries its
+  // rotation. At or below 2,048 tokens every plan is dense (0 .. L_c - 1) and the packed list is
+  // the identity -- the pass reads exactly the rows it read before. The tap count is the config's
+  // own (bind_target holds the view's num_qsa to it); the view's default of 0 is not a tap count.
+  const std::vector<ds2::ClsmQsaPlan> tap_plans =
+      ds2_tap_plans(cfg, in.route, in.qsa_plans.empty() ? nullptr : &in.qsa_plans,
+                    static_cast<int>(cfg.qsa_target_layers.size()));
+  std::vector<int32_t *> pos_list_dev(tap_plans.size(), nullptr);
+  for (size_t t = 0; t < tap_plans.size(); ++t) {
+    const int32_t n = static_cast<int32_t>(tap_plans[t].positions.size());
+    std::vector<int32_t> list(static_cast<size_t>(n));
+    for (int32_t j = 0; j < n; ++j) list[static_cast<size_t>(j)] = j;
+    pos_list_dev[t] = ws.i32(static_cast<size_t>(n));
+    ops.copy(pos_list_dev[t], list.data(), static_cast<size_t>(n) * sizeof(int32_t));
+  }
   float *part_f32 = ws.f32(static_cast<size_t>(rows) * qh * splits * hd);
   float *lse_f32 = ws.f32(static_cast<size_t>(rows) * qh * splits);
 
@@ -1287,10 +1699,12 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
           }
       ul(q_in_f32, q_in_h);
     }
-    // The kernel applies the Gemma (1 + w) norm only (identity rope table above).
+    // The kernel applies the Gemma (1 + w) norm only (identity rope table above, one entry per row
+    // at base_pos 0): the split / combine kernels' intra-block causal rows read the draft's own k
+    // rows from k_rot_f32, and the host's partial RoPE below stays at the rows' absolute positions.
     ops.clsm_qsa_qkv_prep(q_in_f32, k_lin_f32, raw_norm(lp + "qsa_reader.q_norm.weight", hd),
                           raw_norm(lp + "qsa_reader.k_norm.weight", hd), rope_f32, q_rot_f32, k_rot_f32,
-                          rows, qh, kvh, hd, static_cast<int32_t>(pos), eps);
+                          rows, qh, kvh, hd, 0, eps);
     // D4 + D8 on the host, right after the kernel: partial RoPE over qsa_rotary_dim = 64 with the
     // oracle's own routine (bit-exact), then the per-head (1 + q_scale) on q only (drafter.py:
     // k gets no scale; the scale applies AFTER RoPE, over all hd dims). Position = pos + row,
@@ -1315,7 +1729,8 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     }
     const bf16 *k_tgt = static_cast<const bf16 *>(view.qsa_k_cache[li]);
     const bf16 *v_tgt = static_cast<const bf16 *>(view.qsa_v_cache[li]);
-    ops.clsm_qsa_splitk_indirect(q_rot_f32, k_tgt, v_tgt, pos_list_dev, part_f32, lse_f32, rows,
+    const int32_t num_pos = static_cast<int32_t>(tap_plans[static_cast<size_t>(li)].positions.size());
+    ops.clsm_qsa_splitk_indirect(q_rot_f32, k_tgt, v_tgt, pos_list_dev[static_cast<size_t>(li)], part_f32, lse_f32, rows,
                                  num_pos, qh, kvh, hd, splits);
     ops.clsm_qsa_combine_blk7_sink_gate(q_rot_f32, k_rot_f32, v_lin_f32, part_f32, lse_f32,
                                         raw_f32_dev(lp + "qsa_reader.sink_logits"), nullptr, attn_out_f32,
@@ -1358,13 +1773,21 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
         S = S_zero.data();  // host zeros: the kernel never reads an empty ring on this path
       }
       const int bnd_valid = (ring >= 0) ? in.slot.gdn_bnd[static_cast<size_t>(ring)].valid : 0;
-      // boundary taps: host ring bits uploaded as bf16 (bit-identical), then the boundary lin(s).
-      bf16 *bx_dev = ws.bf16_buf(3 * H);
-      if (ring >= 0) {
-        const auto &ring_st = in.slot.gdn_bnd[static_cast<size_t>(ring)];
-        ops.copy(bx_dev, ring_st.taps_bf16.data(), 3u * H * sizeof(uint16_t));
+      // Boundary taps: with the slab wired the bf16 bits the commit wrote live in the
+      // per-slot slab and the kernel reads them there -- no per-layer upload; otherwise the host ring
+      // bits upload as bf16 (bit-identical), then the boundary lin(s).
+      bf16 *bx_dev = nullptr;
+      if (!in.bnd_taps_dev.empty() && ring >= 0 && static_cast<size_t>(ring) < in.bnd_taps_dev.size() &&
+          in.bnd_taps_dev[static_cast<size_t>(ring)]) {
+        bx_dev = const_cast<bf16 *>(in.bnd_taps_dev[static_cast<size_t>(ring)]);  // the slab's own bits
       } else {
-        ops.zero(bx_dev, 3u * H * sizeof(uint16_t));
+        bx_dev = ws.bf16_buf(3 * H);
+        if (ring >= 0) {
+          const auto &ring_st = in.slot.gdn_bnd[static_cast<size_t>(ring)];
+          ops.copy(bx_dev, ring_st.taps_bf16.data(), 3u * H * sizeof(uint16_t));
+        } else {
+          ops.zero(bx_dev, 3u * H * sizeof(uint16_t));
+        }
       }
       float *qd_f32 = ws.f32(static_cast<size_t>(rows) * kdim);
       ops.dense_gemm(rows, hn_conv_bf16, mat(g + "q_proj.weight"), qd_f32);
@@ -1448,13 +1871,9 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
         // g/beta on host: g = -exp(A_log)*softplus(a + dt_bias); beta = sigmoid(b).
         std::vector<float> a_h = dl(a_buf, static_cast<size_t>(rows) * vh_g);
         std::vector<float> b_h = dl(b_buf, static_cast<size_t>(rows) * vh_g);
-        std::vector<float> alog_h(vh_g), dt_h(vh_g);
-        {
-          const auto &t = ops.weight(g + "A_log");
-          ops.copy(alog_h.data(), t.ptr, t.bytes);
-          const auto &t2 = ops.weight(g + "dt_bias");
-          ops.copy(dt_h.data(), t2.ptr, t2.bytes);
-        }
+        std::vector<float> alog_tmp, dt_tmp;
+        const float *alog_h = host_table(g + "A_log", vh_g, alog_tmp, false);
+        const float *dt_h = host_table(g + "dt_bias", vh_g, dt_tmp, false);
         std::vector<float> g_h(static_cast<size_t>(rows) * vh_g), beta_h(static_cast<size_t>(rows) * vh_g);
         for (int r = 0; r < rows; ++r)
           for (int j = 0; j < vh_g; ++j) {
@@ -1573,11 +1992,17 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   // ---- pass-1: D9 -- the FULL-vocabulary top-k_cand per row (drafter.py scores the whole lm_head;
   // chain_ref.hpp's pass-1 is the reference): the candidate ids are absolute, no core restriction. ----
   const int V = cfg.vocab_size;
-  std::vector<int32_t> all_vocab(static_cast<size_t>(rows) * V);
-  for (int r = 0; r < rows; ++r)
-    std::iota(all_vocab.begin() + static_cast<size_t>(r) * V, all_vocab.begin() + static_cast<size_t>(r + 1) * V, 0);
-  int32_t *all_vocab_dev = ws.i32(all_vocab.size());
-  ops.copy(all_vocab_dev, all_vocab.data(), all_vocab.size() * sizeof(int32_t));
+  int32_t *all_vocab_dev;
+  std::vector<int32_t> all_vocab;
+  if (in.k_all_vocab) {
+    all_vocab_dev = const_cast<int32_t *>(in.k_all_vocab);
+  } else {
+    all_vocab.resize(static_cast<size_t>(rows) * V);
+    for (int r = 0; r < rows; ++r)
+      std::iota(all_vocab.begin() + static_cast<size_t>(r) * V, all_vocab.begin() + static_cast<size_t>(r + 1) * V, 0);
+    all_vocab_dev = ws.i32(all_vocab.size());
+    ops.copy(all_vocab_dev, all_vocab.data(), all_vocab.size() * sizeof(int32_t));
+  }
   float *logits1 = ws.f32(static_cast<size_t>(rows) * V);
   ops.sdcb_gather_dot_2d(hn_f32, lm_tbl, all_vocab_dev, logits1, rows, V, H, 1.0f);
   std::vector<float> logits1_h = dl(logits1, static_cast<size_t>(rows) * V);
@@ -1667,7 +2092,135 @@ arch::dspine2::DSpine2TargetView slot_view(const arch::dspine2::DSpine2TargetVie
   return v;
 }
 
-void translate_paged_qsa_kv(const ChainOps &ops, const Qwen38DSpine2::ServerQsaLayout &q, int slot,
+void ds2_prefill_restart(Ds2PrefillKeep &keep, arch::dspine2::DSpine2SlotSnapshot &st) {
+  keep = Ds2PrefillKeep{};
+  st.reset();
+}
+
+void ds2_prefill_chunk(arch::dspine2::DSpine2SlotSnapshot &st, Ds2PrefillKeep &keep, int m, const bf16 *aux_row,
+                       const bf16 *h_row, const bf16 *bnd_rows, int feature_cols, int n_rings, int anchor_row,
+                       const std::vector<std::vector<int32_t>> &qsa_blocks) {
+  keep.valid = true;
+  keep.anchor_row = anchor_row;
+  keep.aux.assign(aux_row, aux_row + feature_cols);
+  keep.h.assign(h_row, h_row + st.hidden);
+  keep.qsa_blocks = qsa_blocks;  // the chunk's selection replaces the previous chunk's (the last chunk's wins)
+  const int nr = std::min(3, m);
+  const int hidden = st.hidden, cols = n_rings * hidden;
+  std::vector<float> rows(static_cast<size_t>(nr) * hidden);
+  for (int g = 0; g < n_rings; ++g) {
+    for (int r = 0; r < nr; ++r)
+      for (int d = 0; d < hidden; ++d)
+        rows[static_cast<size_t>(r) * hidden + d] =
+            static_cast<float>(bnd_rows[static_cast<size_t>(r) * cols + g * hidden + d]);
+    st.gdn_bnd[static_cast<size_t>(g)].push_commit(rows.data(), nr, /*is_cont=*/true);
+  }
+}
+
+void ds2_prefill_route(const Ds2PrefillKeep &keep, Qwen38DSpine2::DraftRoute &route) {
+  if (!keep.valid) return;
+  route.aux_valid = true;
+  route.anchor_row = keep.anchor_row;
+  route.h_prev = keep.h.data();
+  route.qsa_blocks = keep.qsa_blocks;
+}
+
+// The per-tap QSA plans one draft reads: `built` carries the plans the caller already built for
+// the translation (draft_chain translates each tap's KV with its own plan and hands the same
+// plans over -- one build per tap, never two); without them the plans come from the route's block
+// lists (the direct-call / test path). Each tap's plan: the route's selected blocks for the
+// committed last row's query plus the last local-window tokens (build_clsm_qsa_plan; a tap with no
+// list -- at or below 2,051 tokens, i.e. 512 complete blocks -- leaves that plan dense).
+std::vector<ds2::ClsmQsaPlan> ds2_tap_plans(const ds2::DSpine2Config &cfg, const Qwen38DSpine2::DraftRoute &route,
+                                            const std::vector<ds2::ClsmQsaPlan> *built, int taps) {
+  if (built && static_cast<int>(built->size()) == taps) return *built;
+  std::vector<ds2::ClsmQsaPlan> plans(static_cast<size_t>(taps));
+  const std::vector<int32_t> none;
+  for (int t = 0; t < taps; ++t) {
+    const std::vector<int32_t> &blocks =
+        t < static_cast<int>(route.qsa_blocks.size()) ? route.qsa_blocks[static_cast<size_t>(t)] : none;
+    plans[static_cast<size_t>(t)] =
+        // Dense up to kQsaTopBlocks * block + block - 1 (2,051), not 2,048: at 2,049 .. 2,051 tokens
+        // there are still only 512 complete blocks and every one of them is selected (prefill makes
+        // no real selection there), so a sparse plan would wrongly fall back to the last local-window
+        // tokens only. From 2,052 tokens on, 513 complete blocks exist and the selection bites.
+        ds2::build_clsm_qsa_plan(static_cast<int32_t>(route.pos), blocks, 0, 1, false,
+                                 kernels::kQsaTopBlocks * cfg.qsa_block_size + cfg.qsa_block_size - 1, cfg.qsa_local_window,
+                                 cfg.qsa_block_size);
+  }
+  return plans;
+}
+
+void ds2_copy_selection(sycl::queue &q, const int32_t *sel, const int32_t *sel_n, int row0, int rows, int32_t *dst_sel,
+                        int32_t *dst_n) {
+  // The offsets ride the int32 pointers; the bf16 cast comes after (df_copy_cols counts 2-byte
+  // elements: casting first would halve every row offset and read the wrong rows).
+  kernels::df_copy_cols(q, rows,
+                        reinterpret_cast<const bf16 *>(sel + static_cast<size_t>(row0) * kernels::kQsaTopBlocks),
+                        2 * kernels::kQsaTopBlocks, 0, reinterpret_cast<bf16 *>(dst_sel), 2 * kernels::kQsaTopBlocks, 0,
+                        2 * kernels::kQsaTopBlocks);
+  kernels::df_copy_cols(q, rows, reinterpret_cast<const bf16 *>(sel_n + row0), 2, 0, reinterpret_cast<bf16 *>(dst_n), 2, 0, 2);
+}
+
+std::vector<std::vector<int32_t>> ds2_sel_blocks_for_row(const int32_t *sel, const int32_t *sel_n, int taps,
+                                                         int rows_cap, int row) {
+  std::vector<std::vector<int32_t>> out(static_cast<size_t>(taps));
+  if (row < 0 || row >= rows_cap) return out;  // a row the capture does not cover: no list, ever
+  for (int t = 0; t < taps; ++t) {
+    const int n = sel_n[static_cast<size_t>(t) * rows_cap + row];
+    if (n <= 0 || n > kernels::kQsaTopBlocks) continue;  // a count no step wrote (contexts at or below 2,048 tokens): no list
+    const int32_t *src = sel + (static_cast<size_t>(t) * rows_cap + row) * kernels::kQsaTopBlocks;
+    out[static_cast<size_t>(t)].assign(src, src + n);
+  }
+  return out;
+}
+
+std::vector<std::vector<int32_t>> ds2_pf_sel_lists(const int32_t *staging, int taps) {
+  std::vector<std::vector<int32_t>> out(static_cast<size_t>(taps));
+  const size_t stride = static_cast<size_t>(kernels::kQsaTopBlocks) + 1;
+  for (int t = 0; t < taps; ++t) {
+    const int32_t *row = staging + static_cast<size_t>(t) * stride;
+    const int n = row[kernels::kQsaTopBlocks];
+    if (n <= 0 || n > kernels::kQsaTopBlocks) continue;  // a count no step wrote (contexts at or below 2,048 tokens) or past the scratch: no list
+    out[static_cast<size_t>(t)].assign(row, row + n);
+  }
+  return out;
+}
+
+std::vector<bool> ds2_commit_records(std::vector<std::pair<int, int>> &records, const std::vector<int> &slots,
+                                     const std::vector<int> &row_off, const std::vector<int> &n,
+                                     const std::vector<int> &last_rows) {
+  records.clear();
+  std::vector<bool> advance;
+  for (size_t i = 0; i < n.size(); ++i) {
+    records.push_back({slots[i], row_off[i] + n[i] - 1});
+    advance.push_back(last_rows[i] > 0);
+  }
+  return advance;
+}
+
+void ds2_gdn_route_state(arch::dspine2::DSpine2TargetView &view, const Qwen38DSpine2::DraftRoute &route) {
+  for (int i = 0; i < view.num_gdn; ++i)
+    if (route.gdn_S[static_cast<size_t>(i)])
+      view.gdn_S_readonly[static_cast<size_t>(i)] = route.gdn_S[static_cast<size_t>(i)];
+}
+
+void gdn_state_replay(const kernels::GdnShape &s, const kernels::GdnRefWeights &w, kernels::GdnRefState &st,
+                      const float *y_log, const float *ab_log, int rows) {
+  if (rows <= 0) return;  // nothing pending: the committed state is already current
+  // The pending log holds the gemm's fp32 projections: each rounds to bf16 as the device core
+  // stages its rows (raw fp32, rounded on use). The a|b log already holds bf16 values.
+  const size_t ld = static_cast<size_t>(s.qkvz_n());
+  std::vector<float> y(ld * static_cast<size_t>(rows));
+  for (size_t i = 0; i < y.size(); ++i) y[i] = static_cast<float>(bf16(y_log[i]));
+  const size_t la = static_cast<size_t>(s.ab_n());
+  std::vector<float> o(static_cast<size_t>(s.val_w())), yy(o.size());
+  for (int r = 0; r < rows; ++r)
+    kernels::gdn_ref_core(s, w, st, y.data() + static_cast<size_t>(r) * ld, ab_log + static_cast<size_t>(r) * la, o.data(),
+                          yy.data());
+}
+
+void translate_paged_qsa_kv(const ChainOps &ops, const Qwen38DSpine2::ServerQsaLayout &q, int tap, int slot,
                             const std::vector<int32_t> &positions, const void *k_pool, const void *v_pool,
                             void *&k_flat, void *&v_flat) {
   k_flat = v_flat = nullptr;
@@ -1675,9 +2228,14 @@ void translate_paged_qsa_kv(const ChainOps &ops, const Qwen38DSpine2::ServerQsaL
   if (slot < 0 || (q.kv != static_cast<int>(kernels::QsaKv::bf16) && q.kv != static_cast<int>(kernels::QsaKv::i8)))
     throw std::invalid_argument("qwen38 dspine2: paged QSA translation got slot " + std::to_string(slot) + " or KV dtype " +
                                 std::to_string(q.kv) + " outside bf16 / int8 (bind_target rejects it)");
-  int32_t max_pos = 0;
-  for (int32_t p : positions) max_pos = std::max(max_pos, p);
-  const size_t rows = static_cast<size_t>(max_pos) + 1;
+  if (tap < 0 || tap >= arch::dspine2::DSpine2TargetView::kMaxQsaRefs)
+    throw std::invalid_argument("qwen38 dspine2: paged QSA translation got QSA tap " + std::to_string(tap) +
+                                " outside the target view's 0.." + std::to_string(arch::dspine2::DSpine2TargetView::kMaxQsaRefs - 1));
+  // Packed rows: flat row j holds positions[j] (the chain uploads 0 .. n - 1 as the position list;
+  // the kernel indexes a flat row by the list, and K already carries its rotation). The pass's
+  // memory is bounded by the position list -- the target indexer's selection plus the last
+  // local-window tokens -- never by the context length.
+  const size_t rows = positions.size();
   const size_t row_bytes = static_cast<size_t>(q.hkv) * static_cast<size_t>(q.head_dim) * sizeof(bf16);
   const size_t flat_bytes = rows * row_bytes;
   k_flat = ops.alloc(flat_bytes);
@@ -1696,13 +2254,19 @@ void translate_paged_qsa_kv(const ChainOps &ops, const Qwen38DSpine2::ServerQsaL
       ops.copy(pk.data(), reinterpret_cast<const char *>(k_pool) + static_cast<size_t>(phys) * q.k_page_bytes, q.k_page_bytes);
       ops.copy(pv.data(), reinterpret_cast<const char *>(v_pool) + static_cast<size_t>(phys) * q.v_page_bytes, q.v_page_bytes);
       if (q.kv == static_cast<int>(kernels::QsaKv::i8)) {
-        ops.copy(pks.data(), reinterpret_cast<const char *>(q.ks) + static_cast<size_t>(phys) * q.k_page_floats * sizeof(float), pks.size());
-        ops.copy(pvs.data(), reinterpret_cast<const char *>(q.vs) + static_cast<size_t>(phys) * q.v_page_floats * sizeof(float), pvs.size());
+        // This tap's own layer's scale pools (q.ks[tap] / q.vs[tap]), never another tap's.
+        ops.copy(pks.data(), reinterpret_cast<const char *>(q.ks[static_cast<size_t>(tap)]) +
+                                 static_cast<size_t>(phys) * q.k_page_floats * sizeof(float),
+                 pks.size());
+        ops.copy(pvs.data(), reinterpret_cast<const char *>(q.vs[static_cast<size_t>(tap)]) +
+                                 static_cast<size_t>(phys) * q.v_page_floats * sizeof(float),
+                 pvs.size());
       }
       cur_phys = phys;
     };
     const int pt = q.page_tokens;
-    for (int32_t p : positions) {
+    for (size_t j = 0; j < positions.size(); ++j) {
+      const int32_t p = positions[j];
       const int32_t lp = p / pt;
       if (lp < 0 || lp >= q.slot_pages)
         throw std::invalid_argument("qwen38 dspine2: position " + std::to_string(p) + " maps to logical page " + std::to_string(lp) +
@@ -1715,14 +2279,15 @@ void translate_paged_qsa_kv(const ChainOps &ops, const Qwen38DSpine2::ServerQsaL
       fetch(phys);
       const int32_t tok = p % pt;
       for (int kh = 0; kh < q.hkv; ++kh) {
-        bf16 *dk = fk.data() + (static_cast<size_t>(p) * q.hkv + static_cast<size_t>(kh)) * q.head_dim;
-        bf16 *dv = fv.data() + (static_cast<size_t>(p) * q.hkv + static_cast<size_t>(kh)) * q.head_dim;
+        bf16 *dk = fk.data() + (j * static_cast<size_t>(q.hkv) + static_cast<size_t>(kh)) * q.head_dim;
+        bf16 *dv = fv.data() + (j * static_cast<size_t>(q.hkv) + static_cast<size_t>(kh)) * q.head_dim;
         if (q.kv == static_cast<int>(kernels::QsaKv::i8)) {
           // The code widens to bf16 exactly; the token's scale folds in fp32, RNE to bf16 (the
           // server's int8 contract: s = amax / 127, code = rne(x / s); an all-zero row stores s = 0).
           // The server's pools are head-major ([page][hkv][64][hd] codes, [page][hkv][64] scales --
           // qsa.hpp's cache contract, the kernel's own scale index (phys * hkv + kh) * 64 + tok);
-          // the chain's flat rows are token-major per position ([pos][hkv][hd]).
+          // the chain's flat rows are token-major per packed row ([row j][hkv][hd], j the index
+          // into the plan's positions).
           const float ks = reinterpret_cast<const float *>(pks.data())[static_cast<size_t>(kh) * pt + tok];
           const float vs = reinterpret_cast<const float *>(pvs.data())[static_cast<size_t>(kh) * pt + tok];
           const int8_t *ck = reinterpret_cast<const int8_t *>(pk.data()) + (static_cast<size_t>(kh) * pt + tok) * q.head_dim;

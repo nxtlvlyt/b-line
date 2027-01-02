@@ -515,7 +515,8 @@ class Backend final : public serve::Backend {
                  : m.has_dspine2() ? ("; DSpine2 zero-KV drafter " + o_.drafter_model + " (block " + std::to_string(m.dspine2()->config().block_size) +
                                       ", " + std::to_string(m.dspine2()->config().block_proposals()) + " proposals, no draft KV ring); " +
                                       (m.dspine2()->draft_ready()
-                                           ? "drafting: on (depth cap " + std::to_string(m.dspine2()->config().block_proposals()) + ")"
+                                           ? "drafting: on (depth cap " +
+                                                 std::to_string(std::min(o_.mtp_depth, m.dspine2()->config().block_proposals())) + ")"
                                            : "drafting: OFF (" + std::string(m.dspine2()->draft_blocked_reason() ? m.dspine2()->draft_blocked_reason()
                                                                                                                  : "head/weights not bound") + ")")).c_str()
                  : m.has_drafter() ? ("; MTP drafter (depth " + std::to_string(o_.mtp_depth) + ")").c_str()
