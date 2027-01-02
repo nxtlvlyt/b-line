@@ -229,40 +229,71 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   }
   mo.threads = o.threads;
   mo.mtp_dir = o.mtp;
-  // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
-  // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
-  // drafts steps of fewer than N sequences, the MTP layer steps of N or more
+  // --drafter-model DIR = the block drafter instead of the MTP layer: DFlash 2, DSpine v1, or DSpine2 / DBlaze V4.
+  // For DFlash its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters:
+  // the block drafter drafts steps of fewer than N sequences, the MTP layer steps of N or more
   if (o.drafter != 0 && !o.drafter_model.empty()) {
-    if (const auto ds2 = arch::dspine2::detect_dspine2_dir(o.drafter_model); ds2.is_dspine2)
-      throw serve::OptionError(arch::dspine2::dspine2_wip_message(o.drafter_model, ds2.architecture));
-    if (!arch::DFlashConfig::is_dflash(o.drafter_model))
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
-    arch::DFlashConfig dc;
-    try {
-      dc = arch::DFlashConfig::load(o.drafter_model);
-    } catch (const std::exception &e) {
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+    const auto ds2 = arch::dspine2::detect_dspine2_dir(o.drafter_model);
+    if (ds2.is_dspine2) {
+      // DSpine2 / DBlaze V4 zero-KV drafter: the Model's factory constructs Qwen38DSpine2 from this directory
+      // (detect_dspine2_dir routes it there); it never goes through DFlashOptions as if it were DFlash. Validate the
+      // checkpoint against this target, keep the flags that map to its eight-row block, reject the rest clearly. The
+      // defaults and non-explicit values pass through, so the plain "start with a DSpine2 checkpoint" path is unaffected.
+      const auto tc = Config::parse(cfg);
+      const arch::dspine2::DSpine2Config &d2 = ds2.cfg;
+      if (d2.hidden_size != tc.hidden)
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": a DSpine2 drafter for another target (hidden " +
+                                 std::to_string(d2.hidden_size) + "; this model: " + std::to_string(tc.hidden) + ")");
+      if (d2.block_size != 8)
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": DSpine2 verifies eight-row blocks (block_size 8; this checkpoint: " +
+                                 std::to_string(d2.block_size) + ")");
+      // Flags with no DSpine2 meaning (its eight-row block verifies as a chain; its target taps come from the
+      // checkpoint's own config): reject them rather than silently ignoring. Each keys off an explicit bit or a
+      // non-default value, so a default start never trips them.
+      if (o.drafter_tree_explicit && o.drafter_tree > 0)
+        throw serve::OptionError("--drafter-tree: DSpine2 verifies its eight-row block as a chain (no DFlash draft trees)");
+      if (o.drafter_feat_tap_explicit || o.drafter_feat_shift != 0)
+        throw serve::OptionError("--drafter-feat-tap / --drafter-feat-shift: DSpine2 reads the target's features at the taps its checkpoint names (no DFlash feature capture)");
+      if (o.q38_drafter_int4 != 0)
+        throw serve::OptionError("--q38-drafter-int4: DSpine2's draft matrices load as the checkpoint holds them (no int4 g128 RTN path)");
+      if (o.draft_vocab_explicit)
+        throw serve::OptionError("--draft-vocab: DSpine2 has no draft vocabulary (its tail scores with the target's lm_head)");
+      mo.dflash_dir = o.drafter_model;  // Model factory: detect_dspine2_dir -> Qwen38DSpine2 (never DFlashOptions)
+      // Depth (--mtp-depth, which the Backend caps at the block's 7 proposals = eight-row block - 1) and the confidence
+      // cut stay as parsed; the dual --drafter-mtp-from beside the MTP layer is not a DSpine2 path yet, so one drafter.
+      if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
+      else mo.mtp_dir.clear();
+      // No DFlash-only option (tree / feat / defer / dense bytes / vocab) is set here: DSpine2 never goes through DFlashOptions.
+    } else {
+      if (!arch::DFlashConfig::is_dflash(o.drafter_model))
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
+      arch::DFlashConfig dc;
+      try {
+        dc = arch::DFlashConfig::load(o.drafter_model);
+      } catch (const std::exception &e) {
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + e.what());
+      }
+      const auto tc = Config::parse(cfg);
+      // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)
+      // is checked by its target_layer_ids at load
+      if (dc.hidden != tc.hidden || (dc.target_layers_total > 0 && dc.target_layers_total != tc.layers))
+        throw serve::OptionError("--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
+                                 std::to_string(dc.target_layers_total) + " target layers; this model: " + std::to_string(tc.hidden) + ", " +
+                                 std::to_string(tc.layers) + ")");
+      mo.dflash_dir = o.drafter_model;
+      if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
+      else mo.mtp_dir.clear();
+      const bool is_qwen4 = tc.family == Family::qwen4_moe;
+      mo.dflash_ctx_defer = o.drafter_defer;
+      mo.dflash_conf_cut = resolve_dflash_cut(is_qwen4, /*has_dflash=*/true, o.drafter_cut, o.drafter_cut_explicit);
+      // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
+      mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
+      mo.dflash_tree_seqs = o.drafter_tree_seqs;
+      mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
+      mo.dflash_feat_shift = o.drafter_feat_shift;
+      mo.dflash_feat_tap = resolve_dflash_feat_tap(is_qwen4, /*has_dflash=*/true, o.drafter_feat_tap, o.drafter_feat_tap_explicit);
+      mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
     }
-    const auto tc = Config::parse(cfg);
-    // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)
-    // is checked by its target_layer_ids at load
-    if (dc.hidden != tc.hidden || (dc.target_layers_total > 0 && dc.target_layers_total != tc.layers))
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
-                               std::to_string(dc.target_layers_total) + " target layers; this model: " + std::to_string(tc.hidden) + ", " +
-                               std::to_string(tc.layers) + ")");
-    mo.dflash_dir = o.drafter_model;
-    if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
-    else mo.mtp_dir.clear();
-    const bool is_qwen4 = tc.family == Family::qwen4_moe;
-    mo.dflash_ctx_defer = o.drafter_defer;
-    mo.dflash_conf_cut = resolve_dflash_cut(is_qwen4, /*has_dflash=*/true, o.drafter_cut, o.drafter_cut_explicit);
-    // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
-    mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
-    mo.dflash_tree_seqs = o.drafter_tree_seqs;
-    mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
-    mo.dflash_feat_shift = o.drafter_feat_shift;
-    mo.dflash_feat_tap = resolve_dflash_feat_tap(is_qwen4, /*has_dflash=*/true, o.drafter_feat_tap, o.drafter_feat_tap_explicit);
-    mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
   }
   mo.moe_topk = o.moe_topk;  // opt-in test-time top-k (0 = the checkpoint's); validated above
   mo.moe_topk_norm = kernels::moe_topk_norm_parse(o.moe_topk_norm);
@@ -481,6 +512,12 @@ class Backend final : public serve::Backend {
                  m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) +
                                      (mo.dflash_dense_bytes == 4 ? ", int4 matrices" : "") + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()
+                 : m.has_dspine2() ? ("; DSpine2 zero-KV drafter " + o_.drafter_model + " (block " + std::to_string(m.dspine2()->config().block_size) +
+                                      ", " + std::to_string(m.dspine2()->config().block_proposals()) + " proposals, no draft KV ring); " +
+                                      (m.dspine2()->draft_ready()
+                                           ? "drafting: on (depth cap " + std::to_string(m.dspine2()->config().block_proposals()) + ")"
+                                           : "drafting: OFF (" + std::string(m.dspine2()->draft_blocked_reason() ? m.dspine2()->draft_blocked_reason()
+                                                                                                                 : "head/weights not bound") + ")")).c_str()
                  : m.has_drafter() ? ("; MTP drafter (depth " + std::to_string(o_.mtp_depth) + ")").c_str()
                                    : "",
                  m.has_dflash() && m.dflash()->draft_vocab() > 0 ? (" (draft vocabulary " + std::to_string(m.dflash()->draft_vocab()) + ")").c_str()

@@ -10,6 +10,12 @@ namespace xenithium::arch {
 std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine) {
   using S = model::DenseSpec;
   if (dense_bytes != 1 && dense_bytes != 2 && dense_bytes != 4) throw std::invalid_argument("dflash plan: dense_bytes 1 (int8), 2 (bf16) or 4 (int4 by RTN)");
+  // A DSpine2 pack is not a DFlash checkpoint: its contract (bridge.* / slot_init.* / tail_corrector.*) belongs to
+  // qwen38/dspine2_loader.cpp. Route by name instead of the misleading "dflash plan: missing fc.weight".
+  if (ck.find("bridge.core_ids") || ck.find("slot_init.up"))
+    throw std::runtime_error("dflash plan: directory holds a DSpine2 checkpoint (bridge.core_ids / slot_init.up "
+                             "tensors); use the DSpine2 loader (arch::qwen38::dspine2_loader::load_plan), not the "
+                             "DFlash plan");
   const S::Store mat = dense_bytes == 2 ? S::Store::bf16 : S::Store::i8;
   const S::Store big = dense_bytes == 4 ? S::Store::w4r : mat;  // q, o, gate | up, down
   std::vector<S> out;

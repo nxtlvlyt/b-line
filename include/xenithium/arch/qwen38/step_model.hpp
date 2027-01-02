@@ -115,6 +115,8 @@ class StepModelAdapter final : public core::StepModel {
   // With both drafters loaded the step's sequence count picks the drafter (Model::mtp_drafts); each drafter keeps its
   // own rule. The user's cap (depth_) is the DFlash one then (its block - 1); the MTP layer's is kDepth.
   int draft_depth(int sequences) const override {
+    if (m_.has_dspine2() && !m_.has_dflash() && !m_.has_drafter())
+      return m_.dspine2_draft_depth(depth_, seg_rows_max());  // chain-only: gated by the adapter's readiness
     if (!m_.has_drafter() && !m_.has_dflash()) return 0;
     if (!m_.mtp_drafts(std::max(1, sequences))) {  // the DFlash drafter: up to its block - 1, a segment's rows <= seg_rows_max()
       int cap = std::min(depth_, seg_rows_max() - 1);
@@ -246,7 +248,10 @@ class StepModelAdapter final : public core::StepModel {
       if (r < 1 || r > kernels::kGdnMaxRows) return false;
     return true;
   }
-  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override {
+    if (m_.has_dspine2()) m_.dspine2()->set_noise(slot, key, pos, inv_t);  // the DSpine2 chain walk couples too
+    m_.set_draft_noise(slot, key, pos, inv_t);
+  }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   int32_t prefill_pick() override;
@@ -345,6 +350,7 @@ class StepModelAdapter final : public core::StepModel {
   int vsegs_ = 0;            // its segments
   // accept's two drafters: the one that drafts after this verify; the other one follows the step
   std::vector<std::vector<int32_t>> accept_dflash(const std::vector<SpecAccept> &a);
+  std::vector<std::vector<int32_t>> accept_dspine2(const std::vector<SpecAccept> &a);
   std::vector<std::vector<int32_t>> accept_mtp(const std::vector<SpecAccept> &a);
   // pass 1's next tokens: each verified row's following token (rows past n[k] repeat the segment's last kept one)
   int pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) const;

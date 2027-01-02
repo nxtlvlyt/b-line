@@ -406,6 +406,36 @@ inline void clsm_gdn_inblock_wy_ref(int M,
   }
 }
 
+// The same over a whole layer, head by head, in the device kernel's layouts: S_0 [num_v_heads][hd][hd]; q, k
+// [M][num_k_heads][hd]; v, out [M][num_v_heads][hd]; g, beta [M][num_v_heads]. Consecutive value heads share a key head.
+inline void clsm_gdn_inblock_wy_heads_ref(int M,
+                                          int num_k_heads,
+                                          int num_v_heads,
+                                          int hd,
+                                          const float *S_0,
+                                          const float *q,
+                                          const float *k,
+                                          const float *v,
+                                          const float *g,
+                                          const float *beta,
+                                          float *out) {
+  const size_t h = static_cast<size_t>(hd), rows = static_cast<size_t>(M);
+  std::vector<float> qh(rows * h), kh(rows * h), vh(rows * h), gh(rows), bh(rows), oh(rows * h);
+  for (size_t j = 0; j < static_cast<size_t>(num_v_heads); ++j) {
+    const size_t kj = j / static_cast<size_t>(num_v_heads / num_k_heads);
+    for (size_t i = 0; i < rows; ++i) {
+      const size_t key = (i * static_cast<size_t>(num_k_heads) + kj) * h, val = (i * static_cast<size_t>(num_v_heads) + j) * h;
+      std::copy_n(q + key, h, qh.data() + i * h);
+      std::copy_n(k + key, h, kh.data() + i * h);
+      std::copy_n(v + val, h, vh.data() + i * h);
+      gh[i] = g[i * static_cast<size_t>(num_v_heads) + j];
+      bh[i] = beta[i * static_cast<size_t>(num_v_heads) + j];
+    }
+    clsm_gdn_inblock_wy_ref(M, hd, hd, S_0 + j * h * h, qh.data(), kh.data(), vh.data(), gh.data(), bh.data(), oh.data());
+    for (size_t i = 0; i < rows; ++i) std::copy_n(oh.data() + i * h, h, out + (i * static_cast<size_t>(num_v_heads) + j) * h);
+  }
+}
+
 // Exact sequential DeltaNet recurrence reference (mutates S_inout in-place for `steps` tokens).
 // Used to verify:
 //   1. clsm_gdn_inblock_wy_ref == sequential DeltaNet (< 1e-5) without mutating S_0.

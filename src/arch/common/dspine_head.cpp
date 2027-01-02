@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "xenithium/model/dtype.hpp"
@@ -130,6 +131,47 @@ void read_lm_head_rows_bf16(const model::Checkpoint &ck, int64_t vocab, int hidd
     pread_exact(ck, *sc, static_cast<uint64_t>(g) * static_cast<uint64_t>(n) + static_cast<uint64_t>(token0),
                 static_cast<uint64_t>(rows), 2, scol.data() + static_cast<size_t>(g) * rows);
   dequant_gptq_cols_bf16(qcol.data(), scol.data(), rows, k, 0, rows, dst);
+}
+
+// The DSpine v1 code-bridge tensor contract: the names, shapes and dtype every DSpineDraftModel checkpoint (the
+// supplied Muse-Glimmer-1.5-30B-DSpine carries exactly these) must carry for DFlash::load_dspine. Host-only and
+// device-free: the gate (tests/test_dspine.cpp) runs it on a sparse-header checkpoint, and load_dspine
+// runs it before any allocation, so the two can never diverge. The constants mirror kernels/drafter/dspine.hpp's
+// kDsCode / kDsRank (this is a host source: it cannot include the SYCL kernel header).
+void dspine_bridge_contract(const model::Checkpoint &ck, int hidden, int layers, int64_t vocab) {
+  constexpr int kBridgeCode = 1024;  // kernels/drafter/dspine.hpp kDsCode
+  constexpr int kBridgeRank = 512;   // kernels/drafter/dspine.hpp kDsRank
+  if (hidden < 1 || layers < 2 || vocab < 1) throw std::invalid_argument("dflash (DSpine): bridge contract geometry");
+  const std::vector<std::pair<std::string, std::vector<int64_t>>> want = {
+      {"selected_prefix_bridge.read_weight", {kBridgeCode, hidden}},
+      {"selected_prefix_bridge.early_read_weights", {layers - 1, kBridgeCode, hidden}},
+      {"selected_prefix_bridge.feature_write_weights", {layers, hidden, kBridgeRank}},
+      {"selected_prefix_bridge.gate.weight", {kBridgeRank, kBridgeCode}},
+      {"selected_prefix_bridge.predecessor_gate.weight", {kBridgeRank, kBridgeCode}},
+      {"selected_prefix_bridge.prev.weight", {kBridgeRank, kBridgeCode}},
+      {"selected_prefix_bridge.gate.bias", {kBridgeRank}},
+      {"selected_prefix_bridge.codebook", {vocab, kBridgeCode}},
+      {"selected_prefix_bridge.out.weight", {kBridgeCode, kBridgeRank}},
+  };
+  auto shape_str = [](const std::vector<int64_t> &s) {
+    std::string out = "[";
+    for (size_t i = 0; i < s.size(); ++i) out += (i ? ", " : "") + std::to_string(s[i]);
+    return out + "]";
+  };
+  for (const auto &w : want) {
+    const auto *ti = ck.find(w.first);
+    if (!ti) throw std::runtime_error("dflash (DSpine): missing " + w.first);
+    if (ti->dtype != model::DType::bf16)
+      throw std::runtime_error("dflash (DSpine): " + w.first + " must be bf16 (got " + ti->dtype_str + ")");
+    if (ti->shape != w.second)
+      throw std::runtime_error("dflash (DSpine): unexpected shape of " + w.first + " (expected " + shape_str(w.second) +
+                               ", got " + shape_str(ti->shape) + ")");
+  }
+  // the terminal projection is disabled in the checkpoints this serves: a nonzero one is refused
+  std::vector<uint16_t> o(static_cast<size_t>(kBridgeCode) * kBridgeRank);
+  pread_exact(ck, ck.at("selected_prefix_bridge.out.weight"), 0, o.size(), 2, o.data());
+  for (uint16_t v : o)
+    if (v & 0x7fff) throw std::runtime_error("dflash (DSpine): a nonzero terminal projection (selected_prefix_bridge.out.weight) is not implemented");
 }
 
 }  // namespace xenithium::arch::dflash

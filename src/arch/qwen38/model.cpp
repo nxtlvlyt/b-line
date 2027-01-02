@@ -1109,7 +1109,50 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.mtp_dir.empty()) load_mtp(opt.mtp_dir);
   // ---- the DFlash 2 / DSpine2 drafter, before the placement as the MTP drafter ----
   if (!opt.dflash_dir.empty() && !opt.calib && arch::dspine2::detect_dspine2_dir(opt.dflash_dir).is_dspine2) {
+    // DSpine2 is not DFlash: the factory constructs Qwen38DSpine2 from this directory and never goes through
+    // DFlashOptions. Reject the DFlash-only options that have no meaning for its eight-row block (verified as a
+    // chain, its target taps named by the checkpoint) so a direct Model-API caller cannot pass DSpine2 as DFlash.
+    if (opt.dflash_tree > 0)
+      throw std::invalid_argument("qwen38 model: DSpine2 verifies its eight-row block as a chain (no DFlash draft trees; dflash_tree must be 0)");
+    if (opt.dflash_feat_tap != 0 || opt.dflash_feat_shift != 0)
+      throw std::invalid_argument("qwen38 model: DSpine2 reads the target's features at the taps its checkpoint names (no DFlash feature capture; dflash_feat_tap / dflash_feat_shift must be 0)");
     dspine2_ = std::make_unique<Qwen38DSpine2>(fab, opt.dflash_dir, opt.slots, L);
+    // Construction stays here (before the placement): the adapter's slot slabs and draft weights come
+    // out of the VRAM the target's hot experts would get, as the MTP drafter's do. The target-state
+    // binding runs after kv_pool_alloc below -- the QSA K / V pages the bound views point into are
+    // allocated there, and binding earlier rejects every QSA tap with "no resident K / V cache".
+    {
+      const auto &qcfg = dspine2_->config();
+      // Head-table handoff + draft-weight consumption (the DFlash-proven seam): the target's embedding
+      // table and lm_head rows per card, then the checkpoint's contract tensors through the DenseStore.
+      // A malformed pack fails here by name -- the model never loads a DSpine2 draft silently.
+      {
+        Qwen38DSpine2::HeadTables ht;
+        ht.hidden = cfg_.hidden;
+        ht.vocab = cfg_.vocab;
+        for (int c = 0; c < nc_; ++c) {
+          ht.embed.push_back(head_->embed_table(c));
+          ht.lm.push_back(&head_->lm_weights(c));
+        }
+        dspine2_->bind_head(ht);
+        dspine2_->load_weights();
+      }
+      // DSpine2 capture maps: an aux feature of tap layer t is captured after the attention mixer of
+      // layer t + 1 (the reference hooks each tap's mixer input -- the completed output of layer t);
+      // the eager GDN layers' boundary rows are captured entering the layer (its mixer input).
+      ds2_feat_at_.assign(static_cast<size_t>(L), -1);
+      ds2_bnd_at_.assign(static_cast<size_t>(L), -1);
+      for (size_t j = 0; j < qcfg.aux_target_layers.size(); ++j) {
+        const int at = qcfg.aux_target_layers[j] + 1;
+        if (at < 1 || at >= L) throw std::runtime_error("qwen38 model: a DSpine2 feature tap has no attention mixer after it");
+        ds2_feat_at_[static_cast<size_t>(at)] = static_cast<int>(j);
+      }
+      const auto &eg = dspine2_->eager_gdn_layers();
+      for (size_t g = 0; g < eg.size(); ++g) {
+        if (eg[g] < 0 || eg[g] >= L) throw std::runtime_error("qwen38 model: a DSpine2 eager GDN layer is outside the target");
+        ds2_bnd_at_[static_cast<size_t>(eg[g])] = static_cast<int>(g);
+      }
+    }
   } else if (!opt.dflash_dir.empty() && !opt.calib) {
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: the DFlash drafter needs expert TP (its prompt context comes from the many-row prefill)");
     if (opt.dflash_feat_shift < 0 || opt.dflash_feat_shift > 1) throw std::invalid_argument("qwen38 model: dflash_feat_shift 0 or 1");
@@ -1259,6 +1302,85 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     const std::vector<double> vram_free = opt.calib ? std::vector<double>{} : vram_free_per_card(loader, fab, nc_);
     if (!vram_free.empty()) ls_.onednn_gib = onednn_cap_gib(*dense_, nc_);
     kv_pool_alloc(kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride)));
+  }
+
+  // ---- the DSpine2 target binding: hand the adapter the read-only, slot-indexed
+  // DSpine2TargetView of the target's resident QSA caches and GDN state (zero-KV: no separate
+  // DSpine2 KV cache is allocated; the draft reads the target's state directly). It runs here,
+  // after kv_pool_alloc, because the QSA K / V pages the views point into are allocated there.
+  // The view outlives nothing: ~Model releases dspine2_ before the cards' memory (its reset runs
+  // first there). ----
+  if (dspine2_) {
+    Qwen38DSpine2::TargetBinding tb;
+    tb.target_layers = L;
+    tb.views.assign(static_cast<size_t>(nc_), arch::dspine2::DSpine2TargetView{});
+    tb.gdn_win_pair.assign(static_cast<size_t>(nc_), {});
+    const auto &qcfg = dspine2_->config();
+    const auto &eager = dspine2_->eager_gdn_layers();
+    for (int c = 0; c < nc_; ++c) {
+      const Card &K = *cards_[static_cast<size_t>(c)];
+      auto &v = tb.views[static_cast<size_t>(c)];
+      v.cards = nc_;
+      v.card = c;
+      v.qsa_kv_split_by_tokens = (opt.kv_split == k::QsaKvSplit::tokens);
+      v.num_qsa = static_cast<int>(qcfg.qsa_target_layers.size());
+      for (size_t i = 0; i < qcfg.qsa_target_layers.size(); ++i) {
+        const int l = qcfg.qsa_target_layers[i];
+        if (std::find(qs_.layers.begin(), qs_.layers.end(), l) == qs_.layers.end())
+          throw std::invalid_argument("qwen38 model: DSpine2 QSA tap layer " + std::to_string(l) +
+                                      " is not a target QSA (full attention) layer");
+        const k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
+        v.qsa_layers[i] = l;
+        v.qsa_k_cache[i] = cc.k;
+        v.qsa_v_cache[i] = cc.v;
+      }
+      v.num_gdn = static_cast<int>(eager.size());
+      tb.gdn_win_pair[static_cast<size_t>(c)].reserve(eager.size());
+      for (size_t i = 0; i < eager.size(); ++i) {
+        const int el = eager[i];
+        if (std::find(gs_.layers.begin(), gs_.layers.end(), el) == gs_.layers.end())
+          throw std::invalid_argument("qwen38 model: DSpine2 gdn_layer_map layer " + std::to_string(el) +
+                                      " is not a target GDN (linear attention) layer");
+        const k::GdnState &st = K.gst[static_cast<size_t>(el)];
+        v.gdn_layers[i] = el;
+        v.gdn_S_readonly[i] = st.S;
+        v.gdn_win_readonly[i] = st.win[0];
+        tb.gdn_win_pair[static_cast<size_t>(c)].emplace_back(static_cast<const void *>(st.win[0]),
+                                                             static_cast<const void *>(st.win[1]));
+      }
+    }
+    // The target's own per-slot strides make the card-level views slot-indexed (the GDN shape is
+    // the same on every linear layer; the QSA ring / page table likewise on every full layer).
+    // A contract without GDN layers or without QSA taps leaves the corresponding stride at zero,
+    // which bind_target rejects by name (the supplied Qwen4 contract has both).
+    if (!eager.empty() && !qcfg.qsa_target_layers.empty()) {
+      const k::GdnState &st0 = cards_[0]->gst[static_cast<size_t>(eager.front())];
+      const k::QsaCache &qc0 = cards_[0]->qc[static_cast<size_t>(qcfg.qsa_target_layers.front())];
+      tb.strides.gdn_slot_S = st0.slot_S;
+      tb.strides.gdn_slot_win = st0.slot_win;
+      tb.strides.qsa_ring_bytes = static_cast<size_t>(k::kQsaRing) * static_cast<size_t>(k::kQsaIdxDim) * 2u;
+      tb.strides.qsa_slot_pages = qc0.slot_pages;
+      // The server's paged QSA KV layout (card 0's shape + the shared page table): draft_chain
+      // translates the requested slot's pages into the chain's flat bf16 contract through it (the
+      // zero-KV contract holds: per-pass scratch, no separate cache). The chain is a single-card
+      // pass; TP>1 degrades to plain decode, named by draft_blocked_reason().
+      const k::QsaShape sh = qs_.shape_of(0);
+      tb.qsa.present = true;
+      tb.qsa.kv = static_cast<int>(sh.kv);
+      tb.qsa.hkv = sh.hkv();
+      tb.qsa.head_dim = k::kQsaDim;
+      tb.qsa.page_tokens = sh.page_tokens();
+      tb.qsa.slot_pages = qc0.slot_pages;
+      tb.qsa.pool_pages = kvp_.pool_pages();
+      tb.qsa.pages = qc0.pages;
+      tb.qsa.ks = qc0.ks;
+      tb.qsa.vs = qc0.vs;
+      tb.qsa.k_page_bytes = k::qsa_page_kv_bytes(sh);
+      tb.qsa.v_page_bytes = k::qsa_page_v_bytes(sh);
+      tb.qsa.k_page_floats = k::qsa_page_scale_floats(sh);
+      tb.qsa.v_page_floats = k::qsa_page_vscale_floats(sh);
+    }
+    dspine2_->bind_target(tb);
   }
 
   // ---- calibration mode: one layer's TP blobs per card, filled by the caller ----
@@ -1568,6 +1690,50 @@ void Model::mark_dspine2_gdn_precommitted(int slot, int target_layer) {
   if (target_layer < 0 || target_layer >= Seq::kMaxGdnLayers || !dspine2_->is_eager_gdn_layer(target_layer))
     throw std::invalid_argument("qwen38 model: target_layer is not an eager DSpine2 GDN layer");
   seqs_[static_cast<size_t>(slot)].gdn_precommitted[target_layer] = true;
+}
+
+// DSpine2 draft routing (chain-only). The engine calls draft_depth before each step; while the
+// adapter is not draft-ready (head tables, weights or the orchestration not landed) the depth is 0
+// and the engine stays on plain decode -- never a misleading draft success.
+int Model::dspine2_draft_depth(int depth, int seg_rows) const {
+  if (!dspine2_ || !dspine2_->draft_ready()) return 0;
+  const int cap = dspine2_->config().block_proposals();
+  return std::min(depth, std::min(cap, seg_rows - 1));
+}
+
+std::vector<int32_t> Model::dspine2_first_drafts(int first, int depth, int seqs) {
+  // Chain-only routing: the anchor is the first sampled token (id `first`, not yet run through the
+  // target), so no aux/boundary capture exists for it -- the chain walks from its embedding alone.
+  if (!dspine2_ || !dspine2_->draft_ready() || depth < 1) return {};  // depth gate: plain decode, no throw
+  Qwen38DSpine2::DraftRoute route;
+  route.anchor_tok = first;
+  route.anchor_row = -1;
+  route.aux_valid = false;
+  route.h_prev = nullptr;
+  route.pos = position(slot_);
+  return dspine2_->draft_chain(slot_, route, depth);
+}
+
+std::vector<std::vector<int32_t>> Model::dspine2_after_commit(const std::vector<int> &keep, const int32_t *anchor, int depth) {
+  // Each segment drafts from the token AFTER its kept rows (the first new token, at the committed
+  // length); the commit loop recorded that segment's last committed row as the anchor row.
+  std::vector<std::vector<int32_t>> out(keep.size());
+  if (!dspine2_ || !dspine2_->draft_ready() || depth < 1) return out;  // depth gate: commit only, no throw
+  if (ds2_commit_info_.size() < keep.size())
+    throw std::logic_error("qwen38 model: dspine2_after_commit without matching commit-loop records ("
+ + std::to_string(ds2_commit_info_.size()) + " < " + std::to_string(keep.size()) + ")");
+  for (size_t k = 0; k < keep.size(); ++k) {
+    const int slot = ds2_commit_info_[k].first;
+    Qwen38DSpine2::DraftRoute route;
+    route.anchor_tok = anchor[k];
+    route.anchor_row = ds2_commit_info_[k].second;
+    route.aux_valid = true;
+    route.h_prev = nullptr;
+    route.pos = position(slot);
+    out[k] = dspine2_->draft_chain(slot, route, depth);
+  }
+  ds2_commit_info_.clear();  // consumed
+  return out;
 }
 
 void Model::use_slot(int slot) {
@@ -2091,6 +2257,7 @@ void Model::commit_batch(const std::vector<int> &n) {
     if (n[i] < 1 || n[i] > sq.run_rows) throw std::invalid_argument("qwen38 model: commit takes 1..rows of the verify");
     if (sq.run_tree && n[i] > 1) throw std::logic_error("qwen38 model: a tree segment kept past its root needs its path (commit_batch(n, paths))");
   }
+  int row_off = 0;  // the step rows laid out segment by segment: this segment's capture offset
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
     sq.path = 0, sq.run_tree = false;  // (commit_batch(n, paths) sets the path after this)
@@ -2099,11 +2266,44 @@ void Model::commit_batch(const std::vector<int> &n) {
     sq.last_rows = batch_rows_ == 1 && batch_code_ == 1 ? 0 : n[i];  // a 1-row step committed its GDN rows
     sq.gdn_par ^= 1;  // the step wrote its window / pending log at gdn_par: the next step reads them
     if (dspine2_ && sq.last_rows > 0) {
+      // The committed hidden rows: card 0's boundary captures (the eager GDN layers' mixer-input rows)
+      // at this segment's accepted prefix, host-converted to fp32 -- the ring replay advances the
+      // draft's 3-tap boundary with them. With the eager commit executor unset the host ring is the
+      // replay; the device path stands alone when the executor carries it.
+      const int ne = static_cast<int>(dspine2_->eager_gdn_layers().size());
+      const int cols = dspine2_->boundary_cols();
+      std::vector<const float *> cptrs;
+      std::vector<std::vector<float>> committed;
+      if (ne > 0 && cols > 0) {
+        const size_t off = static_cast<size_t>(row_off) * static_cast<size_t>(cols);
+        std::vector<bf16> bnd(static_cast<size_t>(sq.last_rows) * static_cast<size_t>(cols));
+        auto &q0 = fab_.compute(0);
+        q0.memcpy(bnd.data(), reinterpret_cast<const bf16 *>(dspine2_->step_boundary(0)) + off, bnd.size() * sizeof(bf16));
+        q0.wait();
+        committed.assign(static_cast<size_t>(ne), {});
+        for (int g = 0; g < ne; ++g) {
+          auto &v = committed[static_cast<size_t>(g)];
+          v.resize(static_cast<size_t>(sq.last_rows) * static_cast<size_t>(cfg_.hidden));
+          for (int r = 0; r < sq.last_rows; ++r)
+            for (int h = 0; h < cfg_.hidden; ++h)
+              v[static_cast<size_t>(r) * cfg_.hidden + h] =
+                  static_cast<float>(bnd[static_cast<size_t>(r) * cols + g * cfg_.hidden + h]);
+        }
+        for (auto &v : committed) cptrs.push_back(v.data());
+      }
       dspine2_->on_target_commit(batch_slots_[i], sq.last_rows, sq.gdn_par,
-                                 [&](int l) { sq.gdn_precommitted[l] = true; });
+                                 [&](int l) { sq.gdn_precommitted[l] = true; },
+                                 cptrs.empty() ? nullptr : cptrs.data());
+      // The post-commit chain pass anchors on this segment's last committed row (capture coordinates).
+      // Gated on readiness (F2 M1): nothing consumes this record while the adapter is not draft-ready
+      // (dspine2_after_commit early-returns on its own depth gate), so in the shipped never-ready
+      // state an ungated push would grow the vector unboundedly. The ready path is unchanged.
+      if (dspine2_->draft_ready())
+        ds2_commit_info_.push_back({batch_slots_[i], row_off + static_cast<int>(n[i]) - 1});
     }
     sq.pending = false;
     sq.pf_committed = false;  // 
+    row_off += sq.run_rows;
   }
   batch_slots_.clear();
 }
@@ -2796,6 +2996,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         mark(c, StepProfile::ple, e.up, e.conv);
         dec_stamp(c, StepProfile::ple);
       }
+      if (dspine2_ && ds2_bnd_at_[static_cast<size_t>(l)] >= 0) {  // the eager GDN layer's boundary rows: the residual entering the layer (its mixer input)
+        k::df_mean_cols(q, rows, st.residual(), hs_.shape.streams, cfg_.hidden, 0, dspine2_->step_boundary(c),
+                        dspine2_->boundary_cols(), ds2_bnd_at_[static_cast<size_t>(l)] * cfg_.hidden, cfg_.hidden);
+      }
       const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
@@ -2804,6 +3008,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           dflash_->capture(c, q, df_feat_at_[static_cast<size_t>(l)], K.xa, rows, dflash_->step_features(c));
         else
           dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
+      }
+      if (dspine2_ && ds2_feat_at_[static_cast<size_t>(l)] >= 0) {  // a DSpine2 aux feature (the tap's completed output: the mixer combined its pending block)
+        k::df_mean_cols(q, rows, st.residual(), hs_.shape.streams, cfg_.hidden, 0, dspine2_->step_features(c),
+                        dspine2_->feature_cols(), ds2_feat_at_[static_cast<size_t>(l)] * cfg_.hidden, cfg_.hidden);
       }
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
       bf16 *const att_out = pn ? nullptr : K.ya;

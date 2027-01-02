@@ -247,6 +247,7 @@ def run_self_test(cpp_verifier: Optional[Path]) -> int:
         "block_size": 8,
         "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35], "mask_token_id": 248077, "zero_draft_kv": True},
         "dspine2_config": {
+            "version": 2,
             "qsa_target_layers": [23, 27, 31, 35, 39],
             "qsa_head_dim": 256,
             "qsa_rotary_dim": 64,
@@ -274,9 +275,12 @@ def run_self_test(cpp_verifier: Optional[Path]) -> int:
     assert len(prod_schema) == 181, f"Expected 181 upstream tensors, got {len(prod_schema)}"
     print(f"[PASS] Full Qwen4-35B-A3B-DSpine2-b8 schema count == {len(prod_schema)} (exact match to HF safetensors header)")
 
-    # 2. Build compact 181-tensor synthetic upstream checkpoint (fast CPU test, exact 181 names!)
+    # 2. Build compact synthetic upstream checkpoint (fast CPU test, exact 181 names!). The config must satisfy the
+    # strict DSpine2 contract the C++ verifier applies to the converted pack: an explicit
+    # dspine2_config.version == 2 and hidden_size 2048 for Qwen4DSpine2DraftModel. The non-contract dimensions stay
+    # compact so the round-trip stays fast; the H-dependent tensors grow with hidden_size but the pack is still
+    # CPU-sized.
     test_cfg = json.loads(json.dumps(prod_cfg))
-    test_cfg["hidden_size"] = 64
     test_cfg["intermediate_size"] = 128
     test_cfg["vocab_size"] = 1024
     test_cfg["head_dim"] = 32

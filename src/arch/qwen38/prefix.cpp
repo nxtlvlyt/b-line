@@ -208,6 +208,10 @@ void Model::snap_apply(int slot, SnapRec &r) {
   drafter_ctx_flush();  // a kept DFlash pass before the slot's rings are replaced
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
   snap_copy(slot, r, false);
+  // The DSpine2 piece of the restore must be whole: read the slot's ~58 KiB persistent state back,
+  // reject a partial / truncated / corrupt / foreign snapshot with the named deserialization error,
+  // and adopt it into the adapter's host mirror.
+  if (dspine2_) dspine2_->slot_restored(slot);
   Seq &sq = seqs_[static_cast<size_t>(slot)];
   sq = Seq{};
   sq.pos = r.pos;

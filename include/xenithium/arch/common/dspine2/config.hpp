@@ -3,11 +3,13 @@
 // and Gen-2 DBlaze V4 (Hy4.1 L2-resident Causal Tail Corrector & future zero-KV drafters).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -120,6 +122,7 @@ struct CausalTailConfig {
 
 struct DSpine2Config {
   std::string architecture = "Qwen4DSpine2DraftModel";
+  int version = 0;  // dspine2_config.version; strict detection requires an explicit 2 (always 2 after a successful parse)
   int num_layers = 5;
   int hidden_size = 2048;
   int intermediate_size = 6144;
@@ -144,6 +147,7 @@ struct DSpine2Config {
   int qsa_k_sel = 2048;                // sparse selection budget (k_sel)
   int qsa_local_window = 512;
   int qsa_block_size = 4;
+  int num_target_layers = 0;           // raw dflash_config.num_target_layers (Qwen4-35B-A3B-DSpine2-b8: 40); 0 = not stated
   int mask_token_id = 248077;          // dflash_config.mask_token_id
   int aux_fusion_rank = 512;           // dspine2_config.aux_fusion_rank
   int ctx_slot_rank = 512;             // dspine2_config.ctx_slot_rank
@@ -171,6 +175,7 @@ struct DSpine2Config {
   int sdcb_n_clusters = 1024;
   int sdcb_cluster_cap = 256;
   int sdcb_top_clusters = 2;
+  int sdcb_top_m = 16;                 // dspine2_config.qsp_top_m (pass-1 top-m)
   int sdcb_read_rank = 384;
   int sdcb_spine_dim = 512;
   int sdcb_spine_heads = 8;
@@ -179,6 +184,10 @@ struct DSpine2Config {
   bool enable_causal_tail = true;
   std::string tail_mode = "causal_dual";
   CausalTailConfig tail = CausalTailConfig::qwen4_dspine2();
+
+  // Informational at the cited Qwen4 revision: describes the FP8 *target* model (Qwen4-35B-A3B-FP8), not the draft
+  // tensors, which are BF16/F32/I64. Parsing stays lenient; the loader rejects only demanded-but-absent FP8 names.
+  bool use_fp8_weights = false;
 
   int block_proposals() const { return block_size > 1 ? (block_size - 1) : 1; }
   int sdcb_k_dyn() const { return sdcb_top_clusters * sdcb_cluster_cap; }
@@ -201,6 +210,36 @@ struct DSpine2Config {
     return dspine2_state - dflash2_ring;
   }
 };
+
+// The strict DSpine2 contract: throws a named std::runtime_error on an unsupported combination. parse_dspine2_config
+// runs it, and detect_dspine2_dir() treats a throwing parse as "not DSpine2", so a malformed DSpine2 directory is
+// never silently mistaken for DSpine2 (and DFlashConfig::load names DSpine2 instead of taking it for DFlash).
+inline void validate_dspine2_contract(const DSpine2Config &c) {
+  if (c.enable_causal_tail && c.tail_mode != "causal_dual")
+    throw std::runtime_error("dspine2_config.tail_mode '" + c.tail_mode + "' is not implemented (only causal_dual)");
+  if (c.architecture == "Qwen4DSpine2DraftModel" && c.hidden_size != 2048)
+    throw std::runtime_error("Qwen4 DSpine2 hidden_size must be 2048 (got " + std::to_string(c.hidden_size) + ")");
+  const auto in_target = [&](int layer, const char *what) {
+    if (c.num_target_layers > 0 && layer >= c.num_target_layers)
+      throw std::runtime_error(std::string(what) + " layer " + std::to_string(layer) +
+                               " is past the target's num_target_layers " + std::to_string(c.num_target_layers));
+  };
+  for (int l : c.aux_target_layers) in_target(l, "aux target");
+  for (int l : c.qsa_target_layers) in_target(l, "qsa target");
+  for (size_t i = 0; i < c.gdn_layer_map.size(); ++i) {
+    const int l = c.gdn_layer_map[i];
+    if (l < -1) throw std::runtime_error("gdn_layer_map[" + std::to_string(i) + "] must be null or a target layer id");
+    const bool mode_on = i < c.gdn_modes.size() && c.gdn_modes[i] != GdnReaderMode::none;
+    if (mode_on && l < 0)
+      throw std::runtime_error("gdn_modes[" + std::to_string(i) + "] is active but gdn_layer_map[" + std::to_string(i) + "] is null");
+    if (l < 0) continue;
+    in_target(l, "gdn target");
+    for (int q : c.qsa_target_layers)
+      if (q == l)
+        throw std::runtime_error("gdn target layer " + std::to_string(l) +
+                                 " is also a qsa_target_layers tap (inconsistent QSA/GDN taps)");
+  }
+}
 
 inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   DSpine2Config c;
@@ -240,8 +279,15 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
     return (v && v->is_bool()) ? v->b : def;
   };
 
+  // Whether `architectures` explicitly names an architecture: the default above is not a declaration, and a
+  // config.json without one must never inherit the default name into DSpine2 detection (a random model dir with
+  // no architectures key would otherwise be mistaken for a Qwen4 drafter).
+  bool arch_declared = false;
   if (const json::Value *archs = root.get("architectures"); archs && archs->is_array() && !archs->arr.empty()) {
-    if (const json::Value &a0 = archs->arr[0]; a0.is_string()) c.architecture = a0.str;
+    if (const json::Value &a0 = archs->arr[0]; a0.is_string()) {
+      arch_declared = true;
+      c.architecture = a0.str;
+    }
   }
   c.num_layers = gi("num_hidden_layers", c.num_layers);
   c.hidden_size = gi("hidden_size", c.hidden_size);
@@ -270,6 +316,29 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   c.sdcb_read_rank = gi("qsp_translator_rank", gi("sdcb_read_rank", c.sdcb_read_rank));
   c.sdcb_spine_dim = gi("qsp_spine_dim", gi("sdcb_spine_dim", c.sdcb_spine_dim));
   c.sdcb_spine_heads = gi("qsp_num_heads", gi("sdcb_spine_heads", c.sdcb_spine_heads));
+  c.sdcb_top_m = gi("qsp_top_m", c.sdcb_top_m);
+  // The target's layer count: the raw dflash_config.num_target_layers (Qwen4-35B-A3B-DSpine2-b8: 40), else the root;
+  // null / absent = not stated (0), and the tap-range checks in validate_dspine2_contract then stand alone.
+  if (const json::Value *nt = df ? df->get("num_target_layers") : nullptr; nt && nt->is_number())
+    c.num_target_layers = static_cast<int>(nt->num);
+  else if (const json::Value *nt = root.get("num_target_layers"); nt && nt->is_number())
+    c.num_target_layers = static_cast<int>(nt->num);
+  // Strict detection: a DSpine2 claim needs an explicit architectures name OR an explicit
+  // dspine2_config.version == 2, and the version itself must always be present and 2 - a config that only names
+  // the architecture is rejected (QA: a DSpine2 config with missing dspine2_config.version is rejected), never
+  // silently accepted on the name alone.
+  const json::Value *ver = ds2 ? ds2->get("version") : nullptr;
+  if (!arch_declared && !ver)
+    throw std::runtime_error(
+        "dspine2 config: not a DSpine2 checkpoint (need architectures containing Qwen4DSpine2DraftModel or "
+        "BLineDBlazeV4DraftModel, or an explicit dspine2_config.version == 2)");
+  if (!ver)
+    throw std::runtime_error("dspine2 config: dspine2_config.version is missing (strict detection requires an explicit 2)");
+  if (!ver->is_number() || ver->num != 2.0)
+    throw std::runtime_error(std::string("dspine2_config.version must be 2 (DSpine2); got ") +
+                             (ver->is_number() ? std::to_string(ver->num) : (ver->is_string() ? ver->str : std::string("a non-number"))));
+  c.version = static_cast<int>(ver->num);
+  c.use_fp8_weights = gb("use_fp8_weights", false);
 
   if (const json::Value *tl = find_val("target_layer_ids"); tl && tl->is_array() && !tl->arr.empty()) {
     c.aux_target_layers.clear();
@@ -318,7 +387,30 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   c.tail.use_innov = gb("tail_use_innov", c.enable_sdcb);
   c.tail.use_self_attn = gb("tail_use_self_attn", c.tail.use_self_attn);
   c.tail.use_lm_head_emb = gb("tail_use_lm_head_emb", c.tail.use_lm_head_emb);
+  validate_dspine2_contract(c);
   return c;
+}
+
+// DSpine2 draft-checkpoint tensor contract: every draft tensor of the supplied Qwen4-35B-A3B-DSpine2-b8 checkpoint
+// is BF16/F32/I64. The use_fp8_weights in its config describes the FP8 *target* model, so the flag itself never
+// rejects a config; the loader rejects only a demanded-but-absent tensor name (a detection constraint; the
+// weight loader calls this for its plan).
+inline std::string dspine2_missing_tensor_error(const std::string &tensor_name, bool fp8_context) {
+  std::string msg = "dspine2: demanded tensor '" + tensor_name + "' is absent from the checkpoint";
+  if (fp8_context)
+    msg += " (the supplied Qwen4-35B-A3B-DSpine2-b8 draft tensors are BF16/F32/I64; use_fp8_weights describes the FP8 target model, not the draft)";
+  return msg;
+}
+
+// Contract check for loader plans and the contract tests: every demanded tensor name must be present; a missing
+// demanded name raises the named error above. Demanding nothing FP8-related with use_fp8_weights=true is never an
+// error by itself.
+inline void dspine2_check_demanded_tensors(const DSpine2Config &c,
+                                           const std::vector<std::string> &demanded,
+                                           const std::vector<std::string> &present) {
+  for (const auto &name : demanded)
+    if (std::find(present.begin(), present.end(), name) == present.end())
+      throw std::invalid_argument(dspine2_missing_tensor_error(name, c.use_fp8_weights));
 }
 
 }  // namespace xenithium::arch::dspine2

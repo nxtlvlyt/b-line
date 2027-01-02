@@ -135,6 +135,7 @@ void Model::prefill_abort() {
 }
 
 std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int seqs) {
+  if (dspine2_ && !dflash_ && !mtp_) return dspine2_first_drafts(first, depth, seqs);  // chain-only: the routing gate keeps the engine off this path while not draft-ready
   if (!dflash_ && !mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir / dflash_dir)");
   drafter_ctx_flush();  // the prompt's kept DFlash pass into the ring before the first drafts read it
   const bool mtp_drafting = mtp_drafts(seqs);

@@ -49,14 +49,6 @@ inline DSpine2CheckpointInfo detect_dspine2_dir(const std::string &dir) {
   return info;
 }
 
-// Clear user-facing refusal shared by serving frontends and host tests while DSpine2's checkpoint
-// weight loader and decode loop remain in progress.
-inline std::string dspine2_wip_message(const std::string &dir, const std::string &architecture) {
-  return "--drafter-model " + dir + ": detected " + architecture +
-         " — DSpine2 zero-KV drafter kernels are in-tree (WIP: checkpoint weight loader & serve decode loop are not wired yet); "
-         "use a DBlaze-V4 or DFlash2 drafter for now.";
-}
-
 struct DSpine2VramAccounting {
   size_t per_slot_state_bytes = 0;
   size_t total_state_bytes = 0;

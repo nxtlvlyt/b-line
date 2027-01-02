@@ -732,6 +732,11 @@ class Model {
   const Qwen38DSpine2 *dspine2() const { return dspine2_.get(); }
   bool has_dspine2() const { return dspine2_ != nullptr; }
   void mark_dspine2_gdn_precommitted(int slot, int target_layer);
+  // DSpine2 draft routing (chain-only): the depth the engine may draft this step (0 while the
+  // adapter is not draft-ready), the first drafts after prefill, and the post-commit draft pass.
+  int dspine2_draft_depth(int depth, int seg_rows) const;
+  std::vector<int32_t> dspine2_first_drafts(int first, int depth, int seqs);
+  std::vector<std::vector<int32_t>> dspine2_after_commit(const std::vector<int> &keep, const int32_t *anchor, int depth);
   // DFlash drafts after the last verify_batch + commit_batch: segment i (the verify's order) takes its verified rows as
   // the drafter's context and drafts from anchor[i] (the token after its keep[i] kept rows: the target's pick at its
   // last kept row), at most depth tokens per segment (the checkpoint's block - 1). depth 0 = context only (deferred, no
@@ -1379,6 +1384,15 @@ class Model {
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
   bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
+  // DSpine2 capture maps: ds2_feat_at_[l] = the aux-feature index captured after layer l's attention
+  // mixer (the reference hooks each tap's mixer input: the completed output of the tap layer) (-1 none);
+  // ds2_bnd_at_[l] = the eager GDN boundary index captured entering layer l (its mixer input) (-1 none).
+  std::vector<int> ds2_feat_at_;
+  std::vector<int> ds2_bnd_at_;
+  // Per-segment DSpine2 commit records, pushed by the commit loop's dspine2 branch: {slot, capture row
+  // of the segment's last committed row}. dspine2_after_commit consumes them (the post-commit chain's
+  // anchor row) and clears.
+  std::vector<std::pair<int, int>> ds2_commit_info_;
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   // XEN_PF_DFLASH_CTX in effect (pf_exact.hpp PfDfCtx), and the pass kept past its call's pick
   // (`after`): its rows from prefill_features row row0, positions pos0.., the slot, the prefill wire's parity it took,

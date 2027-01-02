@@ -12,6 +12,10 @@ namespace {
 
 constexpr int kVec = 16;
 
+// Max work-group size for 128-GRF DSpine2 kernels (a whole Xe core's threads at 128 GRF).
+// A hidden/kVec-thread work-group would exceed this on Arc Pro B60, so lanes stride instead.
+constexpr int kMaxWg = 64;
+
 template <bool StreamL2, typename T, int N>
 SYCL_ESIMD_FUNCTION inline esimd::simd<T, N> load_vocab_vec(const T *ptr) {
   if constexpr (StreamL2) {
@@ -92,18 +96,23 @@ struct Ds2WeightedGatherAccK {
 
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int row = static_cast<int>(it.get_group(0));
-    const int c = static_cast<int>(it.get_local_id(0)) * kVec;
-    if (row >= rows || c >= hidden) return;
+    if (row >= rows) return;
+    // Cap work-group at kMaxWg (B60 limit): lanes stride over this row's hidden vectors.
+    const int nvec = hidden / kVec;
+    const int lsz = (nvec < kMaxWg) ? nvec : kMaxWg;
     const size_t po = static_cast<size_t>(row) * static_cast<size_t>(num_cands);
-    esimd::simd<float, kVec> acc = 0.0f;
-    for (int i = 0; i < num_cands; ++i) {
-      const float p = probs[po + i];
-      if (p <= 0.0f) continue;
-      const int32_t tid = token_ids[po + i];
-      esimd::simd<float, kVec> ev = esimd::block_load<bf16, kVec>(embed_weight + static_cast<size_t>(tid) * static_cast<size_t>(hidden) + c);
-      acc += ev * p;
+    for (int v = static_cast<int>(it.get_local_id(0)); v < nvec; v += lsz) {
+      const int c = v * kVec;
+      esimd::simd<float, kVec> acc = 0.0f;
+      for (int i = 0; i < num_cands; ++i) {
+        const float p = probs[po + i];
+        if (p <= 0.0f) continue;
+        const int32_t tid = token_ids[po + i];
+        esimd::simd<float, kVec> ev = esimd::block_load<bf16, kVec>(embed_weight + static_cast<size_t>(tid) * static_cast<size_t>(hidden) + c);
+        acc += ev * p;
+      }
+      esimd::block_store<float, kVec>(e_out + static_cast<size_t>(row) * static_cast<size_t>(hidden) + c, acc);
     }
-    esimd::block_store<float, kVec>(e_out + static_cast<size_t>(row) * static_cast<size_t>(hidden) + c, acc);
   }
 };
 
@@ -240,7 +249,8 @@ sycl::event sdcb_weighted_gather_acc(sycl::queue &q,
                                      int hidden) {
   if (rows <= 0 || num_cands <= 0 || hidden <= 0 || (hidden % kVec) != 0)
     throw std::invalid_argument("dspine2 sdcb_weighted_gather_acc: invalid shape");
-  const size_t lsz = static_cast<size_t>(hidden / kVec);
+  const size_t nvec = static_cast<size_t>(hidden / kVec);
+  const size_t lsz = (nvec < static_cast<size_t>(kMaxWg)) ? nvec : static_cast<size_t>(kMaxWg);
   Ds2WeightedGatherAccK k{probs, token_ids, embed_weight, e_out, rows, num_cands, hidden};
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * lsz, lsz), k);
 }
