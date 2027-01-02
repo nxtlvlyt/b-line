@@ -218,7 +218,11 @@ struct Stats {
   uint64_t spec_accepted_at[kSpecPositions] = {};
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
-  uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
+  uint64_t lookup_steps = 0, lookup_accepted_tokens = 0, lookup_draft_tokens = 0;  // proposed by lookup
+  // The same split for the model's own drafter (DSpine2 / DFlash 2 / MTP / ...): drafter_* + lookup_* == spec_*.
+  // The combined spec_* numbers stay, but they are never one drafter's acceptance: a lookup-only run has
+  // spec_accepted_tokens > 0 with drafter_accepted_tokens == 0, and the report says so per drafter.
+  uint64_t drafter_steps = 0, drafter_draft_tokens = 0, drafter_accepted_tokens = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   // --thinking-budget: reasoning blocks the engine closed early (BatchConfig::thinking_budget; each forced its

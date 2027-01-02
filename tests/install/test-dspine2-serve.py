@@ -12,7 +12,8 @@
 #   4: the server's DSpine2 option refusals (fixture-gated): wrong target hidden, unsupported quantization
 #      (--q38-drafter-int4), the draft-tree / feature-capture / draft-vocab flags -- each a named OptionError.
 #   5: a real Qwen4 server smoke on a generated DSpine2 pack (env-gated): start, poll readiness, POST a completion,
-#      assert a real non-empty reply -- never a misleading success.
+#      assert a real non-empty reply -- never a misleading success -- and ZERO draft-chain degrade lines in the server
+#      log (the target's lm_head is int8-stored via DeployParams defaults; a degrade line is the startup-crash class).
 #   6: full-block serving acceptance evidence: the plan-seam routing (DSpine2 + DFlash2 fixtures, malformed
 #      contract rejection), the weightless-pack misleading-success gate, and the draft-loop E2E (env-gated).
 # Env: XEN_DSPINE2_REAL_PACK (DSpine2 pack dir), XEN_DSPINE2_TARGET_MODEL (target Qwen4 dir), XEN_SERVER_BIN,
@@ -213,7 +214,7 @@ else:
             proc = subprocess.Popen(full, env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, cwd=REPO)
             base = "http://127.0.0.1:%s" % _port
-            deadline, ready = time.time() + 240, False
+            deadline, ready, served_id = time.time() + 240, False, ""
             while time.time() < deadline:
                 if proc.poll() is not None:
                     break
@@ -221,12 +222,20 @@ else:
                     with urllib.request.urlopen(base + "/v1/models", timeout=5) as r:
                         ready = r.status == 200
                         if ready:
+                            # The id the server ACTUALLY serves (the direct-binary default served name is
+                            # the binary's own, not the checkpoint path): the completion request must
+                            # target it (model_ok compares against the served name / aliases). XEN_SERVED_NAME
+                            # still overrides; the path is the last-resort fallback.
+                            try:
+                                served_id = (json.loads(r.read().decode()).get("data") or [{}])[0].get("id", "")
+                            except Exception:
+                                served_id = ""
                             break
                 except Exception:
                     time.sleep(2)
             check("server became ready on %s within 240s" % base, ready, "server log tail: " + _tail(log_path))
             if ready:
-                body = json.dumps({"model": os.environ.get("XEN_SERVED_NAME", _target),
+                body = json.dumps({"model": os.environ.get("XEN_SERVED_NAME") or served_id or _target,
                                    "prompt": "The capital of France is", "max_tokens": 8, "temperature": 0}).encode()
                 req = urllib.request.Request(base + "/v1/completions", data=body,
                                              headers={"Content-Type": "application/json"})
@@ -241,6 +250,14 @@ else:
                     check("smoke completion request succeeded", False, "HTTP %s: %s" % (e.code, e.read()[:200]))
                 except Exception as e:
                     check("smoke completion request succeeded", False, repr(e))
+                # Regression gate: the target's lm_head is int8-stored (DeployParams
+                # default); the chain must accept that storage. A degrade line anywhere in the log --
+                # startup warm-up included -- is the class that crashed the post-repair server before
+                # HTTP listen: fail loudly, never a silent plain-decode pass.
+                log_all = open(log_path, encoding="utf-8", errors="replace").read()
+                deg = [ln.strip() for ln in log_all.splitlines() if "degraded" in ln]
+                check("smoke: zero draft-chain degrade lines (int8-stored lm_head accepted; no plain-decode fallback)",
+                      not deg, "degrade lines: %s" % deg[:3])
         finally:
             log.close()
     finally:
@@ -365,7 +382,15 @@ else:
         check("6c: the server becomes ready with the weighted DSpine2 pack", ready6c,
               "server log tail: " + _tail(_log6c))
         if ready6c:
-            body = json.dumps({"model": _target, "prompt": "The capital of France is", "max_tokens": 8,
+            models_body = urllib.request.urlopen("http://127.0.0.1:8126/v1/models", timeout=10).read().decode()
+            check("6c: GET /v1/models reports the drafter kind dspine2",
+                  '"drafter":"dspine2"' in models_body.replace(" ", ""), models_body[-300:])
+            # The id the server ACTUALLY serves (as section 5): the completion must target it.
+            try:
+                served6c = (json.loads(models_body).get("data") or [{}])[0].get("id", "") or _target
+            except Exception:
+                served6c = _target
+            body = json.dumps({"model": served6c, "prompt": "The capital of France is", "max_tokens": 8,
                                "temperature": 0}).encode()
             req = urllib.request.Request("http://127.0.0.1:8126/v1/completions", data=body,
                                          headers={"Content-Type": "application/json"})
@@ -378,9 +403,11 @@ else:
                       json.dumps(resp)[:300])
             except Exception as e:
                 check("6c: the completion request succeeded", False, repr(e))
-            models_body = urllib.request.urlopen("http://127.0.0.1:8126/v1/models", timeout=10).read().decode()
-            check("6c: GET /v1/models reports the drafter kind dspine2",
-                  '"drafter":"dspine2"' in models_body.replace(" ", ""), models_body[-300:])
+            # Regression gate: zero degrade lines in the weighted-pack server log.
+            log6c_all = open(_log6c, encoding="utf-8", errors="replace").read()
+            deg6c = [ln.strip() for ln in log6c_all.splitlines() if "degraded" in ln]
+            check("6c: zero draft-chain degrade lines (int8-stored lm_head accepted; no plain-decode fallback)",
+                  not deg6c, "degrade lines: %s" % deg6c[:3])
         stop(proc6c, log6c)
 
 print()

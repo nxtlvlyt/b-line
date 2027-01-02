@@ -56,6 +56,8 @@ struct ChainState {
   const arch::dspine2::DSpine2TargetView &view;    // the target's KV caches and GDN states on this card
   const arch::dspine2::DSpine2SlotSnapshot &slot;  // the slot's boundary rings
   const bf16 *embed = nullptr;                     // [vocab][hidden], readable by the host and the card
+  const bf16 *lm = nullptr;                        // [vocab][hidden] target lm_head rows: the scoring table for
+                                                   // hop / pass-1 / tail (D1), same pinned-host contract as embed
   const bf16 *features = nullptr;                  // the step's aux capture, [kMaxRows][n_aux * hidden]
   Qwen38DSpine2::DraftRoute route{};
   Qwen38DSpine2::NoiseRec noise{};

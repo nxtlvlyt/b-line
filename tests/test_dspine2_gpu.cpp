@@ -1375,12 +1375,34 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
       const uint32_t sign = static_cast<uint32_t>((x >> 63) & 1u);
       embed_pinned[i] = static_cast<uint16_t>((sign << 15) | (127u << 7) | mant);  // exponent 127: |v| in [1, 2)
     }
-    xenithium::kernels::DenseWeights dummy_lm;  // w=nullptr: bind_head checks the pointer only.
+    // D1: a REAL lm_head table -- the chain scores it (D1 lm scoring + D9 full-vocab pass-1), so a
+    // null placeholder would degrade the chain to empty. Deterministic synthetic values distinct from
+    // embed (different hash stride), exponent 127 so |v| in [1, 2) (no NaN/Inf bit patterns). Packed
+    // with pack_dense_bf16 -- the tile layout the device's lm_tiles_unpack inverts exactly. The packed
+    // buffer is fabric-managed (freed with the Fabric); lm_rm is freed once packed.
+    const size_t lm_elems = static_cast<size_t>(V) * H;
+    uint16_t *lm_packed = static_cast<uint16_t *>(fab.alloc_host(lm_elems * sizeof(uint16_t)));
+    {
+      std::vector<uint16_t> lm_rm(lm_elems);  // row-major [vocab][H] bf16
+      for (size_t i = 0; i < lm_elems; ++i) {
+        uint64_t x = (i + 1u) * 0xD1B54A32D192ED03ull;  // lm stride: distinct from embed's golden ratio
+        x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+        const uint32_t mant = static_cast<uint32_t>(x & 0x7Fu);  // 7-bit mantissa
+        const uint32_t sign = static_cast<uint32_t>((x >> 63) & 1u);
+        lm_rm[i] = static_cast<uint16_t>((sign << 15) | (127u << 7) | mant);  // exponent 127: |v| in [1, 2)
+      }
+      xenithium::kernels::pack_dense_bf16(lm_rm.data(), V, H, lm_packed);
+    }
+    xenithium::kernels::DenseWeights real_lm;  // packed bf16 [vocab][H]
+    real_lm.w = lm_packed;
+    real_lm.kind = xenithium::kernels::DenseKind::bf16;
+    real_lm.n = V;
+    real_lm.k = H;
     qa::Qwen38DSpine2::HeadTables ht;
     ht.hidden = H;
     ht.vocab = V;
     ht.embed.push_back(reinterpret_cast<const bf16 *>(embed_pinned));
-    ht.lm.push_back(&dummy_lm);
+    ht.lm.push_back(&real_lm);
     ad.bind_head(ht);
     // The SHIPPED honest state: weights + head are bound, yet the orchestration is not landed.
     expect(!ad.draft_ready(), "draft-half: shipped honest state -- weights + head bound, still NOT draft-ready (orchestration not landed)");
@@ -1389,7 +1411,8 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
            "draft-half: the named blocked reason is the real one (device orchestration not landed)");
 
     // One full block on each route over seeded target state. The expected tokens are chain_ref::chain_run's over the same
-    // pack and inputs.
+    // pack and inputs -- regenerated post-D1 (D1 lm scoring + D9 full-vocab pass-1 replaced the stale embed-scored
+    // values); the card's draft reproduces them deterministically (each route is drafted twice, bit-identical).
     const auto seeded = [](uint64_t i, uint64_t seed) {
       uint64_t x = (i + 1) * 0x9E3779B97F4A7C15ull + seed * 0xD1B54A32D192ED03ull;
       x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
@@ -1428,9 +1451,9 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
       bool after_commit;  // the aux capture and three boundary rows are present
       std::vector<int32_t> tokens;
     };
-    const Route routes[] = {{"the first draft", 0, false, {38708, 96760, 12184, 1726, 18828, 96153, 74661}},
-                            {"64 committed tokens", 64, false, {65649, 98534, 103994, 7148, 96342, 100720, 95753}},
-                            {"after a commit", 64, true, {65649, 97029, 508, 104406, 97048, 10492, 2447}}};
+    const Route routes[] = {{"the first draft", 0, false, {20133, 33093, 187106, 225694, 18383, 142968, 90231}},
+                            {"64 committed tokens", 64, false, {203842, 44974, 63407, 116215, 110849, 147478, 35860}},
+                            {"after a commit", 64, true, {203842, 128096, 103222, 115481, 182317, 51910, 53547}}};
     for (const Route &r : routes) {
       const float *rows[2] = {boundary[0].data(), boundary[1].data()};
       if (r.after_commit) ad.on_target_commit(0, 3, 0, [](int) {}, rows);
@@ -1472,12 +1495,31 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
       const uint32_t sign = static_cast<uint32_t>((x >> 63) & 1u);
       embed_pinned[i] = static_cast<uint16_t>((sign << 15) | (127u << 7) | mant);
     }
-    xenithium::kernels::DenseWeights dummy_lm;
+    // D1: a REAL lm_head table (as Part 2's) -- the chain scores it, so a null placeholder would
+    // degrade the chain to empty. Deterministic synthetic values, packed for the device's lm_tiles_unpack.
+    const size_t lm_elems = static_cast<size_t>(V) * H;
+    uint16_t *lm_packed = static_cast<uint16_t *>(fab.alloc_host(lm_elems * sizeof(uint16_t)));
+    {
+      std::vector<uint16_t> lm_rm(lm_elems);  // row-major [vocab][H] bf16
+      for (size_t i = 0; i < lm_elems; ++i) {
+        uint64_t x = (i + 1u) * 0xD1B54A32D192ED03ull;  // lm stride: distinct from embed's golden ratio
+        x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+        const uint32_t mant = static_cast<uint32_t>(x & 0x7Fu);  // 7-bit mantissa
+        const uint32_t sign = static_cast<uint32_t>((x >> 63) & 1u);
+        lm_rm[i] = static_cast<uint16_t>((sign << 15) | (127u << 7) | mant);  // exponent 127: |v| in [1, 2)
+      }
+      xenithium::kernels::pack_dense_bf16(lm_rm.data(), V, H, lm_packed);
+    }
+    xenithium::kernels::DenseWeights real_lm;  // packed bf16 [vocab][H]
+    real_lm.w = lm_packed;
+    real_lm.kind = xenithium::kernels::DenseKind::bf16;
+    real_lm.n = V;
+    real_lm.k = H;
     qa::Qwen38DSpine2::HeadTables ht;
     ht.hidden = H;
     ht.vocab = V;
     ht.embed.push_back(reinterpret_cast<const bf16 *>(embed_pinned));
-    ht.lm.push_back(&dummy_lm);
+    ht.lm.push_back(&real_lm);
     ad.bind_head(ht);
 
     auto &q = fab.compute(0);
@@ -1616,6 +1658,123 @@ void test_draft_chain_gpu(xenithium::Fabric &fab) {
     fab.release(vpool);
     fab.release(ksc);
     fab.release(vsc);
+    for (int i = 0; i < 2; ++i) { fab.release(ft.gdn_S[i]); fab.release(ft.win0[i]); fab.release(ft.win1[i]); }
+    fab.release(embed_pinned);
+  }
+
+  // ---- Part 4 (F-1): the target deployment's int8-stored lm_head is accepted and scored. ----
+  // The server's default DeployParams (dense_bytes = 1) store the target's lm_head on-card as int8
+  // codes with one fp32 scale per row (arch.cpp's rows-split lm_head, quantised at load); D1's
+  // validation used to reject that storage and the chain degraded on every call -- the class that
+  // crashed the post-repair server at startup. The same logical table is fed both ways:
+  // packed bf16 tiles (the proven path) and packed int8 codes whose dequantised rows are
+  // BIT-IDENTICAL (code * 2^-2 is exact in bf16), so the card's drafts must be identical across the
+  // two storages. A malformed int8 pack (no scales) fails DenseWeights::valid() and falls into the
+  // same named degrade path as Part 1's gates -- empty, never a throw.
+  {
+    qa::Qwen38DSpine2 adb(fab, pack, slots, 40);  // bf16-stored reference head
+    qa::Qwen38DSpine2 adi(fab, pack, slots, 40);  // int8-stored head (the deployment default)
+    adb.load_weights();
+    adi.load_weights();
+    const int V = adi.config().vocab_size, H = adi.config().hidden_size;
+    const auto seeded = [](uint64_t i, uint64_t seed) {
+      uint64_t x = (i + 1) * 0x9E3779B97F4A7C15ull + seed * 0xD1B54A32D192ED03ull;
+      x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+      return static_cast<float>(static_cast<int64_t>(x % 2001) - 1000) * 1e-3f;
+    };
+    auto &q = fab.compute(0);
+    const auto put_bf16 = [&](void *dst, size_t n, uint64_t seed) {
+      std::vector<bf16> v(n);
+      for (size_t i = 0; i < n; ++i) v[i] = bf16(seeded(i, seed));
+      q.memcpy(dst, v.data(), n * sizeof(bf16)).wait_and_throw();
+    };
+    // The embed table: as Part 2's (pinned host, one for both adapters).
+    const size_t embed_elems = static_cast<size_t>(V) * H;
+    uint16_t *embed_pinned = static_cast<uint16_t *>(fab.alloc_host(embed_elems * sizeof(uint16_t)));
+    for (size_t i = 0; i < embed_elems; ++i) {
+      uint64_t x = (i + 1u) * 0x9E3779B97F4A7C15ull;
+      x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+      const uint32_t mant = static_cast<uint32_t>(x & 0x7Fu);
+      const uint32_t sign = static_cast<uint32_t>((x >> 63) & 1u);
+      embed_pinned[i] = static_cast<uint16_t>((sign << 15) | (127u << 7) | mant);
+    }
+    // The logical lm table: every element = code * 2^-2 with code in [-127, 127] -- exact in bf16,
+    // so the dequantised int8 rows are bit-identical to the bf16 tiles' rows (no rounding anywhere).
+    const size_t lm_elems = static_cast<size_t>(V) * H;
+    std::vector<int8_t> codes(lm_elems);
+    std::vector<uint16_t> lm_rm(lm_elems);
+    for (size_t i = 0; i < lm_elems; ++i) {
+      uint64_t x = (i + 1u) * 0xD1B54A32D192ED03ull;  // lm stride: distinct from embed's
+      x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+      const int c = static_cast<int>(x % 255u) - 127;
+      codes[i] = static_cast<int8_t>(c);
+      lm_rm[i] = ds2::f32_to_bf16_bits(static_cast<float>(c) * 0.25f);
+    }
+    uint16_t *lm_bf16_packed = static_cast<uint16_t *>(fab.alloc_host(lm_elems * sizeof(uint16_t)));
+    xenithium::kernels::pack_dense_bf16(lm_rm.data(), V, H, lm_bf16_packed);
+    int8_t *lm_i8_packed = static_cast<int8_t *>(fab.alloc_host(lm_elems));
+    xenithium::kernels::pack_dense_i8(codes.data(), V, H, lm_i8_packed);
+    float *lm_scales = static_cast<float *>(fab.alloc_host(static_cast<size_t>(V) * sizeof(float)));
+    for (int r = 0; r < V; ++r) lm_scales[r] = 0.25f;  // a power of two: the dequantisation is exact
+    xenithium::kernels::DenseWeights lm_bf16w;  // packed bf16 [vocab][H]
+    lm_bf16w.w = lm_bf16_packed;
+    lm_bf16w.kind = xenithium::kernels::DenseKind::bf16;
+    lm_bf16w.n = V;
+    lm_bf16w.k = H;
+    xenithium::kernels::DenseWeights lm_i8w;  // packed int8 codes + one fp32 scale per row
+    lm_i8w.w = lm_i8_packed;
+    lm_i8w.kind = xenithium::kernels::DenseKind::i8;
+    lm_i8w.n = V;
+    lm_i8w.k = H;
+    lm_i8w.scale = lm_scales;
+    const auto bind_head = [&](qa::Qwen38DSpine2 &ad, const xenithium::kernels::DenseWeights &w) {
+      qa::Qwen38DSpine2::HeadTables ht;
+      ht.hidden = H;
+      ht.vocab = V;
+      ht.embed.push_back(reinterpret_cast<const bf16 *>(embed_pinned));
+      ht.lm.push_back(&w);
+      ad.bind_head(ht);
+    };
+    bind_head(adb, lm_bf16w);
+    bind_head(adi, lm_i8w);
+    // The seeded target state, shared by both adapters (flat binding, as Part 2): identical KV /
+    // GDN / features, so the ONLY difference between the two chain runs is the lm_head storage.
+    const size_t kv = static_cast<size_t>(64) * adi.config().num_kv_heads * adi.config().head_dim;
+    FakeTarget ft;
+    for (int i = 0; i < 5; ++i) {
+      ft.qsa_k[i] = fab.alloc(0, kv * sizeof(bf16));
+      ft.qsa_v[i] = fab.alloc(0, kv * sizeof(bf16));
+      put_bf16(ft.qsa_k[i], kv, 200 + i);
+      put_bf16(ft.qsa_v[i], kv, 300 + i);
+    }
+    for (int i = 0; i < 2; ++i) {
+      std::vector<float> s(kGdnSlotS);
+      for (size_t j = 0; j < s.size(); ++j) s[j] = 0.1f * seeded(j, 100 + i);
+      ft.gdn_S[i] = fab.alloc(0, s.size() * sizeof(float));
+      q.memcpy(ft.gdn_S[i], s.data(), s.size() * sizeof(float)).wait_and_throw();
+      ft.win0[i] = fab.alloc(0, 4096);
+      ft.win1[i] = fab.alloc(0, 4096);
+    }
+    put_bf16(adb.step_features(0), static_cast<size_t>(adb.feature_cols()), 400);
+    put_bf16(adi.step_features(0), static_cast<size_t>(adi.feature_cols()), 400);
+    adb.bind_target(good_binding(fab, ft, 40));
+    adi.bind_target(good_binding(fab, ft, 40));
+    qa::Qwen38DSpine2::DraftRoute route;
+    route.anchor_tok = 5;
+    route.anchor_row = -1;
+    route.aux_valid = false;
+    route.pos = 0;
+    const int depth = static_cast<int>(adi.config().block_proposals());
+    const std::vector<int32_t> t_bf16 = adb.draft_chain(0, route, depth);
+    const std::vector<int32_t> t_i8 = adi.draft_chain(0, route, depth);
+    const std::vector<int32_t> t_i8b = adi.draft_chain(0, route, depth);
+    expect(!t_bf16.empty() && t_bf16.size() == static_cast<size_t>(depth),
+           "int8-lm: the bf16 reference storage drafts a full block");
+    expect(!t_i8.empty() && t_i8.size() == static_cast<size_t>(depth),
+           "int8-lm: the deployment-default int8 storage drafts a full block (no degrade)");
+    expect(t_i8 == t_i8b, "int8-lm: the card's draft is deterministic across calls (int8 storage)");
+    expect(t_i8 == t_bf16, "int8-lm: int8 storage drafts the IDENTICAL tokens to bf16 storage (exact dequantisation)");
+    for (int i = 0; i < 5; ++i) { fab.release(ft.qsa_k[i]); fab.release(ft.qsa_v[i]); }
     for (int i = 0; i < 2; ++i) { fab.release(ft.gdn_S[i]); fab.release(ft.win0[i]); fab.release(ft.win1[i]); }
     fab.release(embed_pinned);
   }

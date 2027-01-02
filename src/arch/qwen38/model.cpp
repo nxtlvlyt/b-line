@@ -1139,7 +1139,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       }
       // DSpine2 capture maps: an aux feature of tap layer t is captured after the attention mixer of
       // layer t + 1 (the reference hooks each tap's mixer input -- the completed output of layer t);
-      // the eager GDN layers' boundary rows are captured entering the layer (its mixer input).
+      // the eager GDN layers' boundary rows are captured after that layer's attention mixer (its output
+      // -- the input the layer's attention runs on, the tap-1 equivalent, D11).
       ds2_feat_at_.assign(static_cast<size_t>(L), -1);
       ds2_bnd_at_.assign(static_cast<size_t>(L), -1);
       for (size_t j = 0; j < qcfg.aux_target_layers.size(); ++j) {
@@ -1709,6 +1710,10 @@ std::vector<int32_t> Model::dspine2_first_drafts(int first, int depth, int seqs)
   route.anchor_tok = first;
   route.anchor_row = -1;
   route.aux_valid = false;
+  // D10: h_prev stays null here by design -- aux_valid=false makes the oracle ignore it (the chain walks
+  // from the anchor's embedding alone; anchor_row=-1, no capture). Upstream's first draft carries valid=true
+  // (the prefill's final hidden + aux/boundary captures); wiring that would need prefill capture and a
+  // last-prompt-row index hook in prefill.cpp -- outside Lane D's model.cpp boundary. Reported, not wired.
   route.h_prev = nullptr;
   route.pos = position(slot_);
   return dspine2_->draft_chain(slot_, route, depth);
@@ -1719,6 +1724,11 @@ std::vector<std::vector<int32_t>> Model::dspine2_after_commit(const std::vector<
   // length); the commit loop recorded that segment's last committed row as the anchor row.
   std::vector<std::vector<int32_t>> out(keep.size());
   if (!dspine2_ || !dspine2_->draft_ready() || depth < 1) return out;  // depth gate: commit only, no throw
+  // The degraded chain decodes plainly: its draft call returned nothing, the step committed a single
+  // row and the commit loop recorded nothing for it -- an entirely empty record set is that degrade
+  // path, not a wiring bug (the honest-readiness contract: a degraded chain decodes plainly, never
+  // crashes). A partial or stale record set is still a wiring bug and is named by the check below.
+  if (ds2_commit_info_.empty()) return out;  // plain decode: nothing drafted, nothing to anchor
   if (ds2_commit_info_.size() < keep.size())
     throw std::logic_error("qwen38 model: dspine2_after_commit without matching commit-loop records ("
  + std::to_string(ds2_commit_info_.size()) + " < " + std::to_string(keep.size()) + ")");
@@ -1728,7 +1738,14 @@ std::vector<std::vector<int32_t>> Model::dspine2_after_commit(const std::vector<
     route.anchor_tok = anchor[k];
     route.anchor_row = ds2_commit_info_[k].second;
     route.aux_valid = true;
-    route.h_prev = nullptr;
+    // D10: the chain's previous-hidden input is the target's real final hidden state at the anchor row
+    // (the head's final-mix output for the committed step), read back from card 0 -- not null.
+    std::vector<bf16> hbuf(static_cast<size_t>(cfg_.hidden));
+    auto &q0 = fab_.compute(0);
+    q0.memcpy(hbuf.data(), head_->card(0).out + static_cast<size_t>(route.anchor_row) * cfg_.hidden,
+              static_cast<size_t>(cfg_.hidden) * sizeof(bf16));
+    q0.wait();
+    route.h_prev = hbuf.data();
     route.pos = position(slot);
     out[k] = dspine2_->draft_chain(slot, route, depth);
   }
@@ -2996,21 +3013,21 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         mark(c, StepProfile::ple, e.up, e.conv);
         dec_stamp(c, StepProfile::ple);
       }
-      if (dspine2_ && ds2_bnd_at_[static_cast<size_t>(l)] >= 0) {  // the eager GDN layer's boundary rows: the residual entering the layer (its mixer input)
-        k::df_mean_cols(q, rows, st.residual(), hs_.shape.streams, cfg_.hidden, 0, dspine2_->step_boundary(c),
-                        dspine2_->boundary_cols(), ds2_bnd_at_[static_cast<size_t>(l)] * cfg_.hidden, cfg_.hidden);
-      }
       const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
+      if (dspine2_ && ds2_bnd_at_[static_cast<size_t>(l)] >= 0) {  // the eager GDN layer's boundary rows: the attention mixer's OUTPUT -- the input the layer's attention runs on (tap-1 equivalent, D11)
+        k::df_copy_cols(q, rows, K.xa, cfg_.hidden, 0, dspine2_->step_boundary(c),
+                        dspine2_->boundary_cols(), ds2_bnd_at_[static_cast<size_t>(l)] * cfg_.hidden, cfg_.hidden);
+      }
       if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature (the mixer combined the block)
         if (df_feat_xa_)  // the attention input: every row on every card once the mixer (and its owner share) ran
           dflash_->capture(c, q, df_feat_at_[static_cast<size_t>(l)], K.xa, rows, dflash_->step_features(c));
         else
           dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
       }
-      if (dspine2_ && ds2_feat_at_[static_cast<size_t>(l)] >= 0) {  // a DSpine2 aux feature (the tap's completed output: the mixer combined its pending block)
-        k::df_mean_cols(q, rows, st.residual(), hs_.shape.streams, cfg_.hidden, 0, dspine2_->step_features(c),
+      if (dspine2_ && ds2_feat_at_[static_cast<size_t>(l)] >= 0) {  // a DSpine2 aux feature: the attention mixer's OUTPUT -- the tap's mixer input (tap-1 equivalent, D11)
+        k::df_copy_cols(q, rows, K.xa, cfg_.hidden, 0, dspine2_->step_features(c),
                         dspine2_->feature_cols(), ds2_feat_at_[static_cast<size_t>(l)] * cfg_.hidden, cfg_.hidden);
       }
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);

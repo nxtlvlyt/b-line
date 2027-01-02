@@ -219,6 +219,14 @@ With the full settings, the server reports these tokens per model step:
 
 How much the drafter helps depends on what the model writes. Code and maths are easy to guess; free prose is hard.
 
+Acceptance is reported per drafter, never combined into one number that hides a zero-contribution drafter:
+`/metrics` carries the model drafter's own series (`xenithium:drafter_steps_total`,
+`xenithium:drafter_draft_tokens_total`, `xenithium:drafter_accepted_tokens_total`, plus the derived
+`xenithium:drafter_accepted_length`, labelled with the drafter kind from `GET /v1/models`) beside lookup's
+(`xenithium:lookup_steps_total`, `xenithium:lookup_draft_tokens_total`, `xenithium:lookup_accepted_tokens_total`).
+The combined `vllm:spec_decode_*` totals stay for vLLM compatibility, but they are the two drafters together:
+a lookup-only run shows `spec_decode_num_accepted_tokens_total` moving while `drafter_accepted_tokens_total` stays 0.
+
 ## Numbers with the drafter on and off
 
 **One card** ([proof/PROOF.md](../proof/PROOF.md); raw stream logs in `proof/RAW/`). One user, 512-token answers,

@@ -1412,6 +1412,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const int got = std::min(accepted, rk - 1);
       stats_.spec_accepted_tokens += static_cast<uint64_t>(got);
       for (int j = 0; j < got && j < Stats::kSpecPositions; ++j) stats_.spec_accepted_at[j]++;
+      // The model drafter's own share (DSpine2 / DFlash 2 / MTP): the drafts verified this step were made
+      // last step, whose lk_used says whose they were; the lookup's tokens are counted with the lookup
+      // counters below, never here.
+      if (!active_[dec[static_cast<size_t>(k)]]->lk_used) {
+        stats_.drafter_steps++;
+        stats_.drafter_draft_tokens += static_cast<uint64_t>(rk - 1);
+        stats_.drafter_accepted_tokens += static_cast<uint64_t>(got);
+      }
     }
   }
   for (int k = 0; k < N; ++k) {  // coupled drafts for sampled requests (argmax for the rest)
@@ -1434,10 +1442,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const size_t i = dec[static_cast<size_t>(k)];
     Req &r = *active_[i];
     const int rk = rv[static_cast<size_t>(k)];
-    if (rk > 1 && r.lk_used) {  // the step's drafts were the lookup's: its accepted tokens
+    if (rk > 1 && r.lk_used) {  // the step's drafts were the lookup's: its proposed and accepted tokens
       const int accepted = confirmed(k);
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.lookup_steps++;
+      stats_.lookup_draft_tokens += static_cast<uint64_t>(rk - 1);
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
     const bool slot_lk_hit = cfg_.burst_edit ? (lk_slot_hit[static_cast<size_t>(k)] != 0) : lk_step;

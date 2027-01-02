@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 
 #include "xenithium/arch/common/dspine2/chain_ref.hpp"
@@ -479,6 +480,82 @@ std::function<void(A...)> on(sycl::queue &q, sycl::event (*kernel)(sycl::queue &
   return [&q, kernel](A... a) { kernel(q, a...); };
 }
 
+// Unpacks the packed bf16 dense tile layout (the exact inverse of src/kernels/pack.cpp's dense_offset:
+// 16-row tiles x 128-column groups, kDenseCalls x kDenseCallElems per block, one k-pair = one 4-byte
+// copy) into row-major [n][k]. The lm_head arrives as packed tiles on the card; the chain scores its
+// rows from pinned host memory, so draft_chain unpacks once per pass. k % 128 != 0 carries a tail
+// group per tile; the lm_head (k = hidden) has none, but the mapping stays the packer's exact inverse.
+void lm_tiles_unpack(const uint16_t *tiles, int n, int k, uint16_t *out) {
+  const int tiles_n = n / 16;
+  const int full = k / 128;
+  const int tail_calls = (k % 128) / 16;
+  const size_t block = static_cast<size_t>(kernels::kDenseCalls) * kernels::kDenseCallElems;  // 2048 uint16 elems
+  for (int r = 0; r < n; ++r) {
+    const int t = r / 16, lane = r % 16;
+    uint16_t *row = out + static_cast<size_t>(r) * k;
+    for (int g = 0; g < full; ++g) {
+      const uint16_t *blk = tiles + static_cast<size_t>(g * tiles_n + t) * block;
+      for (int j = 0; j < 8; ++j)
+        for (int p = 0; p < 8; ++p) {
+          const uint16_t *src = blk + j * kernels::kDenseCallElems + p * 32 + lane * 2;
+          uint16_t *dst = row + g * 128 + j * 16 + p * 2;
+          dst[0] = src[0];
+          dst[1] = src[1];
+        }
+    }
+    if (tail_calls) {
+      const uint16_t *blk =
+          tiles + static_cast<size_t>(full) * tiles_n * block + static_cast<size_t>(t) * tail_calls * kernels::kDenseCallElems;
+      for (int j = 0; j < tail_calls; ++j)
+        for (int p = 0; p < 8; ++p) {
+          const uint16_t *src = blk + j * kernels::kDenseCallElems + p * 32 + lane * 2;
+          uint16_t *dst = row + full * 128 + j * 16 + p * 2;
+          dst[0] = src[0];
+          dst[1] = src[1];
+        }
+    }
+  }
+}
+
+// Unpacks the packed int8 dense tile layout (pack_dense_i8 / dense_offset's exact inverse, one byte
+// per element) into row-major [n][k] codes and dequantises each row on the way out:
+// bf16(code * scale[row]) -- RNE via ds2::f32_to_bf16_bits, the same rounding the chain's gemm
+// mirror applies to its inputs. The target deployment stores lm_head this way (int8 codes, one fp32
+// scale per row -- DeployParams' dense_bytes default), and the dequantised rows are the values the
+// on-card W8A8 head gemm scores (dense_ref_i8: acc * scale[row]). k % 128 != 0 carries a tail group
+// per tile; the lm_head (k = hidden) has none, but the mapping stays the packer's exact inverse.
+void lm_tiles_unpack_i8(const uint8_t *tiles, const float *scales, int n, int k, uint16_t *out) {
+  const int tiles_n = n / 16;
+  const int full = k / 128;
+  const int tail_calls = (k % 128) / 16;
+  const size_t block = static_cast<size_t>(kernels::kDenseCalls) * kernels::kDenseCallElems;  // 2048 int8 elems
+  for (int r = 0; r < n; ++r) {
+    const int t = r / 16, lane = r % 16;
+    const float sc = scales[r];
+    uint16_t *row = out + static_cast<size_t>(r) * k;
+    for (int g = 0; g < full; ++g) {
+      const uint8_t *blk = tiles + static_cast<size_t>(g * tiles_n + t) * block;
+      for (int j = 0; j < 8; ++j)
+        for (int p = 0; p < 8; ++p) {
+          const uint8_t *src = blk + j * kernels::kDenseCallElems + p * 32 + lane * 2;
+          uint16_t *dst = row + g * 128 + j * 16 + p * 2;
+          dst[0] = ds2::f32_to_bf16_bits(static_cast<float>(static_cast<int8_t>(src[0])) * sc);
+          dst[1] = ds2::f32_to_bf16_bits(static_cast<float>(static_cast<int8_t>(src[1])) * sc);
+        }
+    }
+    if (tail_calls) {
+      const uint8_t *blk =
+          tiles + static_cast<size_t>(full) * tiles_n * block + static_cast<size_t>(t) * tail_calls * kernels::kDenseCallElems;
+      for (int j = 0; j < tail_calls; ++j)
+        for (int p = 0; p < 8; ++p) {
+          const uint8_t *src = blk + j * kernels::kDenseCallElems + p * 32 + lane * 2;
+          uint16_t *dst = row + full * 128 + j * 16 + p * 2;
+          dst[0] = ds2::f32_to_bf16_bits(static_cast<float>(static_cast<int8_t>(src[0])) * sc);
+          dst[1] = ds2::f32_to_bf16_bits(static_cast<float>(static_cast<int8_t>(src[1])) * sc);
+        }
+    }
+  }
+}
 }  // namespace
 
 std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &route, int depth) {
@@ -552,8 +629,49 @@ std::vector<int32_t> Qwen38DSpine2::draft_chain(int slot, const DraftRoute &rout
       }
     }
   }
-  std::vector<int32_t> out =
-      run_draft_chain(card0, {cfg_, view, slot_state(slot), head_.embed[0], feat_dev_[0], route, noise(slot)}, depth);
+  // D1/D9: the chain scores the target lm_head rows at hop / pass-1 / tail (chain_ref's contract).
+  // head_.lm[0] is the packed lm_head the target deployment stores (pointer-validated at bind_head):
+  // the on-card default (DeployParams dense_bytes = 1) stores it as int8 codes with one fp32 scale
+  // per row (arch.cpp's rows-split lm_head, quantised at load), and a bf16-stored head arrives as
+  // packed bf16 tiles. Both storages are accepted: the tile layout is unpacked into row-major
+  // pinned host memory once per pass -- correctness first, the per-pass cost is accepted (todo 4
+  // caches it) -- and the int8 rows are dequantised on the way out (bf16(code * scale[row]), the
+  // values the on-card W8A8 head gemm scores), so both feed the chain the same scoring math. A
+  // missing / malformed pack degrades to plain decode with the reason named on stderr (the same
+  // contract as the QSA translation above).
+  const kernels::DenseWeights &lmw = *head_.lm[static_cast<size_t>(0)];
+  const bool lm_i8 = lmw.kind == kernels::DenseKind::i8;
+  if (!lmw.valid() || (lmw.kind != kernels::DenseKind::bf16 && !lm_i8) || lmw.n != head_.vocab ||
+      lmw.k != cfg_.hidden_size || lmw.n != cfg_.vocab_size) {
+    std::fprintf(stderr, "qwen38 dspine2: draft chain degraded to plain decode (lm_head pack missing or shape mismatch)\n");
+    release_scratch();
+    return {};
+  }
+  bf16 *lm_out = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(lmw.n) * lmw.k * sizeof(bf16)));
+  scratch.push_back(lm_out);
+  if (lm_i8) {
+    // The store's two regions copied on their own (dense_store.cpp's layout): the packed codes
+    // (pack_dense_i8's tiles, one byte per element) at the block head and the per-row scales
+    // (one fp32 per row) at scale_off -- DenseWeights::bytes()'s single span assumes no padding.
+    const size_t codes_bytes = static_cast<size_t>(lmw.n) * lmw.k;
+    std::vector<uint8_t> codes_host(codes_bytes);
+    std::vector<float> scales_host(static_cast<size_t>(lmw.n));
+    q.memcpy(codes_host.data(), lmw.w, codes_bytes).wait_and_throw();
+    q.memcpy(scales_host.data(), lmw.scale, scales_host.size() * sizeof(float)).wait_and_throw();
+    lm_tiles_unpack_i8(codes_host.data(), scales_host.data(), lmw.n, lmw.k, reinterpret_cast<uint16_t *>(lm_out));
+  } else {
+    const size_t lm_bytes = lmw.bytes();  // n * k * 2 for bf16
+    std::vector<uint8_t> lm_tiles_host(lm_bytes);
+    q.memcpy(lm_tiles_host.data(), lmw.w, lm_bytes).wait_and_throw();
+    lm_tiles_unpack(reinterpret_cast<const uint16_t *>(lm_tiles_host.data()), lmw.n, lmw.k,
+                    reinterpret_cast<uint16_t *>(lm_out));
+  }
+
+  std::vector<int32_t> out = run_draft_chain(
+      card0,
+      {cfg_, view, slot_state(slot), head_.embed[0], reinterpret_cast<const bf16 *>(lm_out), feat_dev_[0], route,
+       noise(slot)},
+      depth);
   release_scratch();
   return out;
 }
@@ -587,8 +705,14 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   const int L_c = static_cast<int>(pos);  // target QSA cache context length == committed length
   const int splits = 2;
 
+  // D1: the chain scores the target lm_head rows (hop / pass-1 / tail) and gathers the expected
+  // embedding (e_pred / e_cur / raw_e). Without either table it cannot score, so it degrades
+  // honestly (empty) -- the same gate as chain_ref::chain_run.
+  if (!in.embed || !in.lm) return {};
+
   ChainWs ws(ops);
   const bf16 *embed_tbl = in.embed;  // pinned host table, device-readable over PCIe
+  const bf16 *lm_tbl = in.lm;        // pinned host lm_head table: the scoring table (D1)
 
   // -- host<->device movers ----------------------------------------------------------------------
   auto dl = [&](const float *dev, size_t n) {
@@ -825,12 +949,17 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   {
     float *ctx_delta_dev = ws.f32(static_cast<size_t>(L) * H);
     float *raw_ctx_f32 = ws.f32(H), *ctx5_f32 = ws.f32(H);
+    // D6: upstream softmaxes the fusion weights over the tap axis (drafter.py: probs_5x6 =
+    // softmax(layer_fusion_weights, axis=-1)); the raw weights were a documented divergence.
+    std::vector<float> fusion_probs(static_cast<size_t>(n_aux + 1));
     for (int l = 0; l < L; ++l) {
+      crf::softmax_ref(layer_fusion_h.data() + static_cast<size_t>(l) * (n_aux + 1), n_aux + 1,
+                       fusion_probs.data());
       std::vector<float> res_ctx(H);
       for (int d = 0; d < H; ++d) {
         double acc = 0.0;
         for (int j = 0; j <= n_aux; ++j)
-          acc += static_cast<double>(layer_fusion_h[static_cast<size_t>(l) * (n_aux + 1) + j]) *
+          acc += static_cast<double>(fusion_probs[static_cast<size_t>(j)]) *
                  static_cast<double>(taps6_h[static_cast<size_t>(j) * H + d]);
         res_ctx[d] = crf::bf16r(static_cast<float>(acc));
       }
@@ -890,19 +1019,22 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   int32_t *core_ids_dev = ws.i32(static_cast<size_t>(rows) * k_core);
   for (int r = 0; r < rows; ++r)
     ops.copy(core_ids_dev + static_cast<size_t>(r) * k_core, core_ids_h.data(), k_core * sizeof(int32_t));
-  // Full-precision FP64-derived NeoX RoPE table (absolute positions), as the GPU tests build it.
+  // D4: the qkv_prep kernel rotates the FIXED half-split pairs (d, hd/2 + d) read from this table;
+  // upstream QSA partial RoPE (partial_rotary_factor=0.25, drafter.py _qk_prep / _rope_cs) rotates
+  // the pairs (i, i + qsa_rotary_dim/2) = (i, i + 32) over only the first 64 dims and passes
+  // [64, hd) through -- a pairing the kernel cannot express through any table values. The table is
+  // therefore the IDENTITY rotation (cos = 1, sin = 0): the kernel applies the Gemma (1 + w) norm
+  // only, and the partial RoPE + the D8 q_scale are applied on the host right after it with the
+  // oracle's own routine (ds2::apply_neox_rope_partial_f32, bit-exact -- see the QSA reader below).
   const int half = hd / 2;
   float *rope_f32 = ws.f32(static_cast<size_t>(pos + rows) * hd);
   {
-    std::vector<double> inv_freq(half);
-    for (int i = 0; i < half; ++i) inv_freq[i] = std::pow(static_cast<double>(theta), -2.0 * i / hd);
     std::vector<float> rope(static_cast<size_t>(pos + rows) * hd);
     for (int64_t p = 0; p < pos + rows; ++p) {
       float *e = rope.data() + static_cast<size_t>(p) * hd;
       for (int i = 0; i < half; ++i) {
-        const double ph = static_cast<double>(p) * inv_freq[i];
-        e[i] = static_cast<float>(std::cos(ph));
-        e[half + i] = static_cast<float>(std::sin(ph));
+        e[i] = 1.0f;        // cos
+        e[half + i] = 0.0f; // sin
       }
     }
     ul(rope_f32, rope);
@@ -932,19 +1064,28 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     read_up[hi] = mat("bridge.read_up." + hstr + ".weight");
     write_proj[hi] = mat("bridge.write_projs." + hstr + ".weight");
   }
-  std::vector<float> raw_inv_temp_h(n_hops), write_scales_h(n_hops);
+  std::vector<float> raw_inv_temp_h(n_hops), write_scales_h(n_hops), read_res_scales_h(n_hops);
   {
     const auto &t = ops.weight("bridge.raw_inv_temp");
     ops.copy(raw_inv_temp_h.data(), t.ptr, t.bytes);
     const auto &t2 = ops.weight("bridge.write_scales");
     ops.copy(write_scales_h.data(), t2.ptr, t2.bytes);
+    // D5: bridge.read_res_scales[hop] scales the read_up projection (drafter.py).
+    const auto &t3 = ops.weight("bridge.read_res_scales");
+    ops.copy(read_res_scales_h.data(), t3.ptr, t3.bytes);
   }
   const kernels::DenseWeights pfx_q = mat("bridge.pfx_q.weight"), pfx_k = mat("bridge.pfx_k.weight"),
                                pfx_v = mat("bridge.pfx_v.weight");
-  float *slopes_zeros = ws.f32(sp_nh);
+  // D7: ALiBi slopes are computed from the head count, not a weight (drafter.py _alibi:
+  // slopes[i] = -0.25 * 2^(i/max(1,nh-1))). The spine kernel subtracts slope*(m-j)
+  // (sdcb_esimd.cpp), matching the oracle's sc[j] = dot*sp_scale - alibi_slope*(m-j), so the
+  // per-head slope passed here is +0.25 * 2^(h/max(1,sp_nh-1)) -- the oracle's own values.
+  float *slopes_f32 = ws.f32(sp_nh);
   {
-    std::vector<float> z(sp_nh, 0.f);
-    ul(slopes_zeros, z);
+    std::vector<float> sl(sp_nh);
+    for (int h = 0; h < sp_nh; ++h)
+      sl[h] = 0.25f * std::pow(2.0f, static_cast<float>(h) / static_cast<float>(std::max(1, sp_nh - 1)));
+    ul(slopes_f32, sl);
   }
   float *rec_gate_b_dev = ws.f32(d_sp);  // one gate per spine channel; 1e30 opens it fully
   {
@@ -953,7 +1094,7 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
   }
 
   // The SDCB bridge hop: read shortlist -> expected embedding -> spine attention over
-  // [raw_e; e_pred] -> ratio-identity writeback (h updated in place).
+  // [raw_e; e_pred] -> upstream writeback h += rms(h) * write_scale * delta (h updated in place).
   auto hop_run = [&](float *hh, int hi) {
     float *hq = ws.f32(static_cast<size_t>(rows - 1) * H);
     ops.conv2_finish_norm(hh, read_norm_f32[hi], hq, rows - 1, H, eps);
@@ -973,12 +1114,18 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     float *h_q_f32 = ws.f32(static_cast<size_t>(rows - 1) * H);
     ops.dense_gemm(rows - 1, swg_bf16, read_up[hi], h_q_f32);
     std::vector<float> hq_lin = dl(h_q_f32, static_cast<size_t>(rows - 1) * H);
+    // D5: upstream scales the read_up projection by bridge.read_res_scales[hop] (drafter.py:
+    // read_up = W(read_up.weight) * read_res_scales[hop]); the gemm output carries that scalar.
+    const float read_res = read_res_scales_h[hi];
+    for (size_t i = 0; i < hq_lin.size(); ++i) hq_lin[i] *= read_res;
     std::vector<float> h_q_h(static_cast<size_t>(rows - 1) * H);
     for (size_t i = 0; i < h_q_h.size(); ++i) h_q_h[i] = hq_h[i] + hq_lin[i];
     ul(h_q_f32, h_q_h);
-    // shortlist: core logits -> per-row bf16-rounded top_m (ties to the lower id) -> scaled softmax.
+    // shortlist: D1 -- the core logits score the LM head rows for the core ids (drafter.py :979),
+    // never the embedding table; emb_core stays the e_pred gather below. Per-row bf16-rounded
+    // top_m (ties to the lower id) -> scaled softmax.
     float *logits_hq = ws.f32(static_cast<size_t>(rows - 1) * k_core);
-    ops.sdcb_gather_dot_2d(h_q_f32, embed_tbl, core_ids_dev, logits_hq, rows - 1, k_core, H, 1.0f);
+    ops.sdcb_gather_dot_2d(h_q_f32, lm_tbl, core_ids_dev, logits_hq, rows - 1, k_core, H, 1.0f);
     std::vector<float> logits_h = dl(logits_hq, static_cast<size_t>(rows - 1) * k_core);
     const float beta_hop = 0.5f + 11.5f * crf::sigmoid_f(raw_inv_temp_h[hi]);
     std::vector<int32_t> sel_abs(static_cast<size_t>(rows - 1) * top_m);
@@ -1002,7 +1149,8 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     float *e_in = ws.f32(static_cast<size_t>(rows) * H);
     ul(e_in, raw_e_h);
     ops.sdcb_weighted_gather_acc(probs_dev, sel_abs_dev, embed_tbl, e_in + H, rows - 1, top_m, H);
-    // spine: q from rms(hh, state_norm), k/v from rms(e_in, emb_norm); causal + alibi (zeros).
+    // spine: q from rms(hh, state_norm), k/v from rms(e_in, emb_norm); causal + ALiBi (D7: real
+    // per-head slopes, not zeros).
     float *h_rms = ws.f32(static_cast<size_t>(rows) * H), *e_rms = ws.f32(static_cast<size_t>(rows) * H);
     ops.conv2_finish_norm(hh, state_norm_f32[hi], h_rms, rows, H, eps);
     ops.conv2_finish_norm(e_in, emb_norm_f32[hi], e_rms, rows, H, eps);
@@ -1014,32 +1162,27 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     ops.dense_gemm(rows, e_rms_bf16, pfx_k, k_sp);
     ops.dense_gemm(rows, e_rms_bf16, pfx_v, v_sp);
     float *u = ws.f32(static_cast<size_t>(rows) * d_sp);
-    ops.sdcb_qsp_spine7_fused(q_sp, k_sp, v_sp, slopes_zeros, nullptr, rec_gate_b_dev, u, rows,
+    ops.sdcb_qsp_spine7_fused(q_sp, k_sp, v_sp, slopes_f32, nullptr, rec_gate_b_dev, u, rows,
                               sp_nh, sp_hd, 0);
-    // writeback: the device ratio identity -- h += ws * rms(wb_raw), wb_raw = delta * g per row.
+    // writeback (D3): upstream composes h = hf + rms(hf) * write_scale * delta with
+    // rms = sqrt(max(mean(hf^2), 1e-30)) -- NO eps, and delta is NOT renormalised by its own rms
+    // (drafter.py :816-819). The device ratio-identity kernel renormalises wb_raw by rms(wb_raw),
+    // which cannot express this, so host-compose the upstream formula exactly as the oracle does.
     float *delta = ws.f32(static_cast<size_t>(rows) * H);
     bf16 *u_bf16 = cast_d(u, static_cast<size_t>(rows) * d_sp);
     ops.dense_gemm(rows, u_bf16, write_proj[hi], delta);
     std::vector<float> hh_h = dl(hh, static_cast<size_t>(rows) * H);
     std::vector<float> delta_h = dl(delta, static_cast<size_t>(rows) * H);
     const float wsc = write_scales_h[hi];
-    std::vector<float> wb_raw(static_cast<size_t>(rows) * H);
     for (int r = 0; r < rows; ++r) {
-      const float *hr = hh_h.data() + static_cast<size_t>(r) * H;
+      float *hr = hh_h.data() + static_cast<size_t>(r) * H;
       const float *dr = delta_h.data() + static_cast<size_t>(r) * H;
-      double ms_h = 0.0, ms_d = 0.0;
-      for (int d = 0; d < H; ++d) {
-        ms_h += static_cast<double>(hr[d]) * hr[d];
-        ms_d += static_cast<double>(dr[d]) * dr[d];
-      }
-      const float rms_h = static_cast<float>(std::sqrt(ms_h / H + eps));
-      const float rms_d = static_cast<float>(std::sqrt(ms_d / H + eps));
-      const float g = rms_h / rms_d;
-      for (int d = 0; d < H; ++d) wb_raw[static_cast<size_t>(r) * H + d] = dr[d] * g;
+      double ms_h = 0.0;
+      for (int d = 0; d < H; ++d) ms_h += static_cast<double>(hr[d]) * hr[d];
+      const float rms_h = static_cast<float>(std::sqrt(std::max(ms_h / static_cast<double>(H), 1e-30)));
+      for (int d = 0; d < H; ++d) hr[d] = hr[d] + rms_h * wsc * dr[d];
     }
-    float *wb_raw_dev = ws.f32(wb_raw.size());
-    ul(wb_raw_dev, wb_raw);
-    ops.sdcb_writeback_ctx_norm(hh, wb_raw_dev, ones_f32, wsc, rows, H, eps);
+    ul(hh, hh_h);
   };
 
   // per-layer l2n on host (the conv4 kernel fuses the silu; the head norm never re-applies it).
@@ -1119,22 +1262,57 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
                          conv2_w(lp + "attn_conv.base_kernel", 0), hn_conv_f32, rows, H, 0);
     bf16 *hn_conv_bf16 = cast_d(hn_conv_f32, static_cast<size_t>(rows) * H);
 
-    // QSA reader: fused q projection (leading q_cols per row) + k/v, norm+rope, split-K over the
-    // target cache, combine with the intra-block causal rows + sink gate.
+    // QSA reader: fused q projection (D2: [qh][2*hd] per head = q | gate) + k/v, Gemma (1+w) norm
+    // in the kernel + D4 partial RoPE / D8 q_scale on the host, split-K over the target cache,
+    // combine with the intra-block causal rows + sink gate, D2 sigmoid output gate, o_proj.
     ops.dense_gemm(rows, hn_conv_bf16, mat(lp + "qsa_reader.q_proj.weight"), q_lin_f32);
     ops.dense_gemm(rows, hn_conv_bf16, mat(lp + "qsa_reader.k_proj.weight"), k_lin_f32);
     ops.dense_gemm(rows, hn_conv_bf16, mat(lp + "qsa_reader.v_proj.weight"), v_lin_f32);
+    // D2: q_proj emits [qh][2*hd] per head -- head j: q = [j*2*hd, j*2*hd + hd), gate = [+hd, +2*hd)
+    // (drafter.py qg.reshape(B, nq, 2*hd); q_raw, gate = qg[..., :hd], qg[..., hd:]; chain_ref D2).
+    // The old code read the leading q_cols of each row, which mixed the first heads' q with their
+    // gates. The gate is held for the output gate applied to attn_out before o_proj (below).
+    std::vector<float> q_gate_h;
     {
       std::vector<float> ql = dl(q_lin_f32, static_cast<size_t>(rows) * 2 * q_cols);
       std::vector<float> q_in_h(static_cast<size_t>(rows) * q_cols);
+      q_gate_h.assign(static_cast<size_t>(rows) * q_cols, 0.f);
       for (int r = 0; r < rows; ++r)
-        for (int d = 0; d < q_cols; ++d)
-          q_in_h[static_cast<size_t>(r) * q_cols + d] = ql[static_cast<size_t>(r) * 2 * q_cols + d];
+        for (int j = 0; j < qh; ++j)
+          for (int d = 0; d < hd; ++d) {
+            const float *blk =
+                ql.data() + static_cast<size_t>(r) * 2 * q_cols + static_cast<size_t>(j) * 2 * hd;
+            q_in_h[static_cast<size_t>(r) * q_cols + static_cast<size_t>(j) * hd + d] = blk[d];
+            q_gate_h[static_cast<size_t>(r) * q_cols + static_cast<size_t>(j) * hd + d] = blk[hd + d];
+          }
       ul(q_in_f32, q_in_h);
     }
+    // The kernel applies the Gemma (1 + w) norm only (identity rope table above).
     ops.clsm_qsa_qkv_prep(q_in_f32, k_lin_f32, raw_norm(lp + "qsa_reader.q_norm.weight", hd),
                           raw_norm(lp + "qsa_reader.k_norm.weight", hd), rope_f32, q_rot_f32, k_rot_f32,
                           rows, qh, kvh, hd, static_cast<int32_t>(pos), eps);
+    // D4 + D8 on the host, right after the kernel: partial RoPE over qsa_rotary_dim = 64 with the
+    // oracle's own routine (bit-exact), then the per-head (1 + q_scale) on q only (drafter.py:
+    // k gets no scale; the scale applies AFTER RoPE, over all hd dims). Position = pos + row,
+    // matching the kernel's base_pos + row. A missing q_scale tensor throws by name (no silent drop).
+    {
+      const std::vector<float> q_scale_h = raw_norm_h(lp + "qsa_reader.q_scale", static_cast<size_t>(qh) * hd);
+      std::vector<float> qr = dl(q_rot_f32, static_cast<size_t>(rows) * q_cols);
+      std::vector<float> kr = dl(k_rot_f32, static_cast<size_t>(rows) * kv_rows);
+      for (int r = 0; r < rows; ++r) {
+        const int32_t p = static_cast<int32_t>(pos) + r;
+        for (int j = 0; j < qh; ++j) {
+          float *v = qr.data() + static_cast<size_t>(r) * q_cols + static_cast<size_t>(j) * hd;
+          ds2::apply_neox_rope_partial_f32(v, hd, cfg.qsa_rotary_dim, p, theta);
+          for (int d = 0; d < hd; ++d) v[d] *= 1.0f + q_scale_h[static_cast<size_t>(j) * hd + d];
+        }
+        for (int j = 0; j < kvh; ++j)
+          ds2::apply_neox_rope_partial_f32(kr.data() + static_cast<size_t>(r) * kv_rows + static_cast<size_t>(j) * hd,
+                                           hd, cfg.qsa_rotary_dim, p, theta);
+      }
+      ul(q_rot_f32, qr);
+      ul(k_rot_f32, kr);
+    }
     const bf16 *k_tgt = static_cast<const bf16 *>(view.qsa_k_cache[li]);
     const bf16 *v_tgt = static_cast<const bf16 *>(view.qsa_v_cache[li]);
     ops.clsm_qsa_splitk_indirect(q_rot_f32, k_tgt, v_tgt, pos_list_dev, part_f32, lse_f32, rows,
@@ -1142,6 +1320,17 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     ops.clsm_qsa_combine_blk7_sink_gate(q_rot_f32, k_rot_f32, v_lin_f32, part_f32, lse_f32,
                                         raw_f32_dev(lp + "qsa_reader.sink_logits"), nullptr, attn_out_f32,
                                         rows, qh, kvh, hd, splits);
+    // D2: the elementwise sigmoid output gate is applied to the attention output BEFORE o_proj
+    // (drafter.py ao_heads = (o * sigmoid(gate)).astype(BF16); chain_ref gates attn_out in f32 and
+    // the gemm rounds its input to bf16 -- gating here in f32 + cast_d reproduces that rounding
+    // exactly). The combine kernel's gate_w param stays nullptr: it gates a PER-HEAD scalar
+    // (gate_w[qh]), but upstream's gate is elementwise over [B, nq*hd] -- the kernel param cannot
+    // express it. A missing/short gate would have been caught by the D2 split above (named throw).
+    {
+      std::vector<float> ao = dl(attn_out_f32, static_cast<size_t>(rows) * q_cols);
+      for (size_t i = 0; i < ao.size(); ++i) ao[i] *= crf::sigmoid_f(q_gate_h[i]);
+      ul(attn_out_f32, ao);
+    }
     bf16 *attn_out_bf16 = cast_d(attn_out_f32, static_cast<size_t>(rows) * q_cols);
     ops.dense_gemm(rows, attn_out_bf16, mat(lp + "qsa_reader.o_proj.weight"), o_buf_f32);
     ops.dense_gemm(rows, cast_d(o_buf_f32, static_cast<size_t>(rows) * H),
@@ -1381,15 +1570,22 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     }
   }
 
-  // ---- pass-1: the core-restricted shortlist per row (full-vocab divergence, documented) -------
-  float *logits1 = ws.f32(static_cast<size_t>(rows) * k_core);
-  ops.sdcb_gather_dot_2d(hn_f32, embed_tbl, core_ids_dev, logits1, rows, k_core, H, 1.0f);
-  std::vector<float> logits1_h = dl(logits1, static_cast<size_t>(rows) * k_core);
+  // ---- pass-1: D9 -- the FULL-vocabulary top-k_cand per row (drafter.py scores the whole lm_head;
+  // chain_ref.hpp's pass-1 is the reference): the candidate ids are absolute, no core restriction. ----
+  const int V = cfg.vocab_size;
+  std::vector<int32_t> all_vocab(static_cast<size_t>(rows) * V);
+  for (int r = 0; r < rows; ++r)
+    std::iota(all_vocab.begin() + static_cast<size_t>(r) * V, all_vocab.begin() + static_cast<size_t>(r + 1) * V, 0);
+  int32_t *all_vocab_dev = ws.i32(all_vocab.size());
+  ops.copy(all_vocab_dev, all_vocab.data(), all_vocab.size() * sizeof(int32_t));
+  float *logits1 = ws.f32(static_cast<size_t>(rows) * V);
+  ops.sdcb_gather_dot_2d(hn_f32, lm_tbl, all_vocab_dev, logits1, rows, V, H, 1.0f);
+  std::vector<float> logits1_h = dl(logits1, static_cast<size_t>(rows) * V);
   std::vector<int32_t> cand_abs(static_cast<size_t>(rows) * k_cand);
   for (int r = 0; r < rows; ++r) {
-    const std::vector<int32_t> top = crf::topk_idx(logits1_h.data() + static_cast<size_t>(r) * k_core, k_core, k_cand);
+    const std::vector<int32_t> top = crf::topk_idx(logits1_h.data() + static_cast<size_t>(r) * V, V, k_cand);
     for (int c = 0; c < k_cand; ++c)
-      cand_abs[static_cast<size_t>(r) * k_cand + c] = core_ids_h[static_cast<size_t>(top[c])];
+      cand_abs[static_cast<size_t>(r) * k_cand + c] = top[static_cast<size_t>(c)];
   }
   int32_t *cand_abs_dev = ws.i32(cand_abs.size());
   ops.copy(cand_abs_dev, cand_abs.data(), cand_abs.size() * sizeof(int32_t));
@@ -1440,9 +1636,9 @@ std::vector<int32_t> run_draft_chain(const ChainOps &ops, const ChainState &in, 
     std::vector<float> x_h(H);
     for (int d = 0; d < H; ++d) x_h[d] = hn_h[static_cast<size_t>(s) * H + d] + sw_h[d];
     ul(x_f32, x_h);
-    // the walk scores against the FULL embedding table (absolute candidate ids); only the
-    // candidate SET is core-restricted (the documented full-vocab deviation).
-    ops.sdcb_gather_dot_2d(x_f32, embed_tbl, cand_abs_dev + static_cast<size_t>(s) * k_cand,
+    // D1/D9: the walk scores the target lm_head rows for the candidate ids (drafter.py :1100); the
+    // candidate set is the full-vocab pass-1 top-k_cand (absolute ids).
+    ops.sdcb_gather_dot_2d(x_f32, lm_tbl, cand_abs_dev + static_cast<size_t>(s) * k_cand,
                            scores_f32, 1, k_cand, H, 1.0f);
     ops.tail_cand_coupled_sample(scores_f32, cand_abs_dev + static_cast<size_t>(s) * k_cand, top4_ids,
                                  top4_sc, 1, k_cand, nr.key,

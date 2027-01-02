@@ -138,7 +138,7 @@ struct ChainWeights {
   std::vector<float> spine_q, spine_k, spine_v;                     // [d_sp][H] each
   std::vector<std::vector<float>> sp_slopes;                        // [n_hops][sp_heads] alibi slopes (zeros = plain causal)
   std::vector<std::vector<float>> write_proj;                       // [n_hops][H][d_sp]
-  std::vector<float> write_scales, raw_inv_temp, read_res_scales;   // [n_hops] each (read_res_scales unused: the contract has no consumer)
+  std::vector<float> write_scales, raw_inv_temp, read_res_scales;   // [n_hops] each (read_res_scales scales the read_up projection, D5)
   std::vector<int32_t> core_ids;                                    // [k_core]
   std::vector<float> emb_core;                                      // [k_core][H]
   std::vector<float> tail_h_norm, tail_e_norm;  // [H] each
@@ -160,6 +160,10 @@ struct ChainInputs {
   std::vector<int32_t> qsa_ctx_len;           // per tap: the cache's context length
   std::vector<std::vector<int32_t>> qsa_sel;  // per tap: selected blocks (-1 = unfilled)
   const std::vector<float> *embed_full = nullptr;  // [vocab][H] (bf16-rounded values)
+  // The scoring table: the target lm_head rows [vocab][H] (bf16-rounded values). The hop / pass-1 /
+  // tail shortlists score the LM head (drafter.py :798 / :1074 / :1100), never the embedding -- the
+  // embedding rows are only ever the expected-embedding gather (e_pred / e_cur), drafter.py :803.
+  const std::vector<float> *lm_full = nullptr;
 };
 
 struct ChainOut {
@@ -277,7 +281,9 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
 
   ChainOut out;
   if (depth <= 0) return out;
-  if (!in.embed_full) return out;  // no embedding table: the chain cannot score (the caller gates depth)
+  // D1: the chain scores the target lm_head (hop / pass-1 / tail) and gathers the expected embedding
+  // (e_pred / e_cur / raw_e). Without either table it cannot score, so it degrades honestly (empty).
+  if (!in.embed_full || !in.lm_full) return out;
   depth = std::min(depth, n_prop);
 
   // ---- entry: fused readout + slot init + context projection --------------------------------
@@ -354,11 +360,15 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
   std::vector<float> base_ctx(static_cast<size_t>(H)), ctx_delta(static_cast<size_t>(L) * H, 0.f);
   gemm(1, H, (n_aux + 1) * H, taps6.data(), W.ctx_proj.data(), base_ctx.data());
   for (int l = 0; l < L; ++l) {
+    // D6: upstream softmaxes the fusion weights over the tap axis (drafter.py: probs_5x6 =
+    // softmax(layer_fusion_weights, axis=-1)); the raw weights were a documented divergence.
+    std::vector<float> fusion_probs(static_cast<size_t>(n_aux + 1));
+    softmax_ref(W.layer_fusion.data() + static_cast<size_t>(l) * (n_aux + 1), n_aux + 1, fusion_probs.data());
     std::vector<float> res_ctx(static_cast<size_t>(H));
     for (int d = 0; d < H; ++d) {
       double acc = 0.0;
       for (int j = 0; j <= n_aux; ++j)
-        acc += static_cast<double>(W.layer_fusion[static_cast<size_t>(l) * (n_aux + 1) + j]) *
+        acc += static_cast<double>(fusion_probs[static_cast<size_t>(j)]) *
                static_cast<double>(taps6[static_cast<size_t>(j) * H + d]);
       res_ctx[static_cast<size_t>(d)] = bf16r(static_cast<float>(acc));
     }
@@ -417,14 +427,18 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
             silu_f(gd_gate[static_cast<size_t>(r) * read_rank + j]) *
             gd_down[static_cast<size_t>(r) * read_rank + j]);
     gemm(rows - 1, H, read_rank, swg.data(), W.read_up[static_cast<size_t>(hi)].data(), h_q.data());
+    // D5: upstream scales the read_up projection by bridge.read_res_scales[hop] (drafter.py:
+    // read_up = W(read_up.weight) * read_res_scales[hop]); the gemm output carries that scalar.
+    const float read_res = W.read_res_scales[static_cast<size_t>(hi)];
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] *= read_res;
     for (int r = 0; r < rows - 1; ++r)
       for (int d = 0; d < H; ++d)
         h_q[static_cast<size_t>(r) * H + d] = hq[static_cast<size_t>(r) * H + d] + h_q[static_cast<size_t>(r) * H + d];
     // shortlist: bf16-rounded core logits -> top_m (ties to the lower id) -> scaled selection softmax.
-    std::vector<int32_t> rel(static_cast<size_t>(k_core));
-    std::iota(rel.begin(), rel.end(), 0);
     std::vector<float> logits_h(static_cast<size_t>(rows - 1) * k_core);
-    gather_dot_ref(h_q.data(), W.emb_core.data(), rel.data(), rows - 1, k_core, H, 1.0f, logits_h.data());
+    // D1: the hop shortlist scores the LM head rows for the core ids (drafter.py :798), never the
+    // embedding table -- emb_core is only the e_pred gather below.
+    gather_dot_ref(h_q.data(), in.lm_full->data(), W.core_ids.data(), rows - 1, k_core, H, 1.0f, logits_h.data());
     const float beta_hop = 0.5f + 11.5f * sigmoid_f(W.raw_inv_temp[static_cast<size_t>(hi)]);
     std::vector<float> sel(static_cast<size_t>(rows - 1) * top_m), probs(static_cast<size_t>(rows - 1) * top_m);
     std::vector<int32_t> sel_rel(static_cast<size_t>(rows - 1) * top_m);
@@ -474,8 +488,12 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
           const float *kj = k_sp.data() + static_cast<size_t>(j) * d_sp + static_cast<size_t>(hh2) * sp_hd;
           double dot = 0.0;
           for (int d = 0; d < sp_hd; ++d) dot += static_cast<double>(qm[d]) * kj[d];
-          sc[j] = static_cast<float>(dot * sp_scale) - W.sp_slopes[static_cast<size_t>(hi)][static_cast<size_t>(hh2)] *
-                      static_cast<float>(m - j);
+          // D7: ALiBi slopes are computed from the head count, not a weight (drafter.py _alibi:
+          // slopes[i] = -0.25 * 2^(i/max(1,nh-1))). The chain subtracts the magnitude, so the
+          // per-head slope is +0.25 * 2^(hh2/max(1,sp_nh-1)).
+          const float alibi_slope =
+              0.25f * std::pow(2.0f, static_cast<float>(hh2) / static_cast<float>(std::max(1, sp_nh - 1)));
+          sc[j] = static_cast<float>(dot * sp_scale) - alibi_slope * static_cast<float>(m - j);
           mx = std::max(mx, sc[j]);
         }
         double s = 0.0;
@@ -490,23 +508,20 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
           um[d] = static_cast<float>(acc);
         }
       }
-    // writeback: the device ratio identity -- h += wb_scale * rms(wb_raw), wb_raw = delta * g with
-    // g = rms_eps(h)/rms_eps(delta) per row (exact at eps level; the kernel does not round).
+    // writeback (D3): upstream composes h = hf + rms(hf) * write_scale * delta with
+    // rms = sqrt(max(mean(hf^2), 1e-30)) -- NO eps, and delta is NOT renormalised by its own rms
+    // (drafter.py :816-819). The device ratio-identity kernel renormalises wb_raw by rms(wb_raw),
+    // which cannot express this, so both paths host-compose the upstream formula here.
     std::vector<float> delta(static_cast<size_t>(rows) * H);
     gemm(rows, H, d_sp, u.data(), W.write_proj[static_cast<size_t>(hi)].data(), delta.data());
     const float ws = W.write_scales[static_cast<size_t>(hi)];
     for (int r = 0; r < rows; ++r) {
       float *hr = hh.data() + static_cast<size_t>(r) * H;
       const float *dr = delta.data() + static_cast<size_t>(r) * H;
-      double ms_h = 0.0, ms_d = 0.0;
-      for (int d = 0; d < H; ++d) { ms_h += static_cast<double>(hr[d]) * hr[d]; ms_d += static_cast<double>(dr[d]) * dr[d]; }
-      const float rms_h = static_cast<float>(std::sqrt(ms_h / H + eps));
-      const float rms_d = static_cast<float>(std::sqrt(ms_d / H + eps));
-      const float g = rms_h / rms_d;
-      // The kernel's rms of wb_raw: rsqrt(mean(wb^2) + eps); mean(wb^2) = g^2 * mean(delta^2).
-      const float ms_wb = g * g * static_cast<float>(ms_d / H);
-      const float inv_wb = 1.0f / std::sqrt(ms_wb + eps);
-      for (int d = 0; d < H; ++d) hr[d] = hr[d] + ws * dr[d] * g * inv_wb;
+      double ms_h = 0.0;
+      for (int d = 0; d < H; ++d) ms_h += static_cast<double>(hr[d]) * hr[d];
+      const float rms_h = static_cast<float>(std::sqrt(std::max(ms_h / static_cast<double>(H), 1e-30)));
+      for (int d = 0; d < H; ++d) hr[d] = hr[d] + rms_h * ws * dr[d];
     }
   };
 
@@ -521,7 +536,8 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
   };
   const float scale_g = std::pow(static_cast<double>(hd_g), -0.5);
   std::vector<float> ak(static_cast<size_t>(rows) * 512), hn_conv(static_cast<size_t>(rows) * H);
-  std::vector<float> q_lin(static_cast<size_t>(rows) * qh * hd), k_lin(static_cast<size_t>(rows) * kvh * hd);
+  // D2: q_proj emits [qh][2*hd] per head (q | gate interleaved), so q_lin is rows * qh * 2 * hd.
+  std::vector<float> q_lin(static_cast<size_t>(rows) * qh * 2 * hd), k_lin(static_cast<size_t>(rows) * kvh * hd);
   std::vector<float> v_lin(static_cast<size_t>(rows) * kvh * hd), attn_out(static_cast<size_t>(rows) * qh * hd);
   std::vector<float> o_buf(static_cast<size_t>(rows) * H), ad(static_cast<size_t>(rows) * hd);
   std::vector<float> ao(static_cast<size_t>(rows) * H), tmp2(static_cast<size_t>(rows) * H);
@@ -539,21 +555,36 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
     gemm(rows, 512, H, hn.data(), W.attn_kproj[static_cast<size_t>(li)].data(), ak.data());
     conv2_mirror(rows, H, hn.data(), nullptr, false, W.attn_base[static_cast<size_t>(li)][0][1].data(),
                  W.attn_base[static_cast<size_t>(li)][0][0].data(), ak.data(), 0, hn_conv.data());
-    gemm(rows, qh * hd, H, hn_conv.data(), W.qsa_q[static_cast<size_t>(li)].data(), q_lin.data());
+    // D2: q_proj emits [qh][2*hd] per head -- head j: q = [j*2*hd, j*2*hd+hd), gate = [+hd, +2*hd).
+    gemm(rows, qh * 2 * hd, H, hn_conv.data(), W.qsa_q[static_cast<size_t>(li)].data(), q_lin.data());
     gemm(rows, kvh * hd, H, hn_conv.data(), W.qsa_k[static_cast<size_t>(li)].data(), k_lin.data());
     gemm(rows, kvh * hd, H, hn_conv.data(), W.qsa_v[static_cast<size_t>(li)].data(), v_lin.data());
+    std::vector<float> q_raw(static_cast<size_t>(rows) * qh * hd), q_gate(static_cast<size_t>(rows) * qh * hd);
+    for (int r = 0; r < rows; ++r)
+      for (int j = 0; j < qh; ++j)
+        for (int d = 0; d < hd; ++d) {
+          const float *blk = q_lin.data() + static_cast<size_t>(r) * qh * 2 * hd + static_cast<size_t>(j) * 2 * hd;
+          q_raw[static_cast<size_t>(r) * qh * hd + static_cast<size_t>(j) * hd + d] = blk[d];
+          q_gate[static_cast<size_t>(r) * qh * hd + static_cast<size_t>(j) * hd + d] = blk[hd + d];
+        }
     const int L_c = in.qsa_ctx_len[static_cast<size_t>(li)];
     std::vector<int32_t> sel_blocks;
     for (int32_t b : in.qsa_sel[static_cast<size_t>(li)])
       if (b >= 0) sel_blocks.push_back(b);
     const ds2::ClsmQsaPlan plan =
         ds2::build_clsm_qsa_plan(L_c, sel_blocks, 0, 1, false, 2048, cfg.qsa_local_window, cfg.qsa_block_size);
+    // D4: partial RoPE (rd = qsa_rotary_dim = 64); D8: per-head q_scale applied after RoPE (q only).
     const ds2::ClsmQsaRefOutput qa = ds2::clsm_qsa_attend_ref(
-        rows, qh, kvh, hd, static_cast<int32_t>(in.pos), theta, eps, plan, q_lin.data(), k_lin.data(),
+        rows, qh, kvh, hd, static_cast<int32_t>(in.pos), theta, eps, plan, q_raw.data(), k_lin.data(),
         v_lin.data(), in.qsa_k_tgt[static_cast<size_t>(li)].data(), in.qsa_v_tgt[static_cast<size_t>(li)].data(),
         W.qsa_qnorm[static_cast<size_t>(li)].data(), W.qsa_knorm[static_cast<size_t>(li)].data(),
-        W.qsa_sink[static_cast<size_t>(li)].data());
+        W.qsa_sink[static_cast<size_t>(li)].data(), cfg.qsa_rotary_dim,
+        W.qsa_qscale[static_cast<size_t>(li)].data());
     attn_out = qa.out;
+    // D2: the per-head sigmoid output gate is applied to the attention output before o_proj
+    // (drafter.py ao_heads = (o * sigmoid(gate)).reshape(B, nq*hd)); gemm rounds its input to bf16,
+    // so gating here reproduces the upstream bf16(o * sigmoid(gate)) exactly.
+    for (size_t i = 0; i < attn_out.size(); ++i) attn_out[i] = attn_out[i] * sigmoid_f(q_gate[i]);
     gemm(rows, H, qh * hd, attn_out.data(), W.qsa_o[static_cast<size_t>(li)].data(), o_buf.data());
     gemm(rows, hd, H, o_buf.data(), W.oad_down[static_cast<size_t>(li)].data(), ad.data());
     for (auto &v : ad) v = silu_f(v);
@@ -702,19 +733,17 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
     }
   }
   out.hidden = hn;
-  // ---- pass-1: the core-restricted shortlist per row (full-vocab divergence, documented) -------
-  std::vector<int32_t> rel_core(static_cast<size_t>(k_core));
-  std::iota(rel_core.begin(), rel_core.end(), 0);
-  std::vector<float> logits1(static_cast<size_t>(rows) * k_core);
-  gather_dot_ref(hn.data(), W.emb_core.data(), rel_core.data(), rows, k_core, H, 1.0f, logits1.data());
-  std::vector<int32_t> cand_rel(static_cast<size_t>(rows) * k_cand);
+  // ---- pass-1: FULL-vocabulary shortlist (D9). Upstream scores the whole lm_head (drafter.py
+  // pass1_topk_cand) and takes the top-k_cand token ids directly -- no core restriction. -------
+  const int V = static_cast<int>(in.lm_full->size()) / H;
+  std::vector<int32_t> all_vocab(static_cast<size_t>(V));
+  std::iota(all_vocab.begin(), all_vocab.end(), 0);
+  std::vector<float> logits1(static_cast<size_t>(rows) * V);
+  gather_dot_ref(hn.data(), in.lm_full->data(), all_vocab.data(), rows, V, H, 1.0f, logits1.data());
   std::vector<int32_t> cand_abs(static_cast<size_t>(rows) * k_cand);
   for (int r = 0; r < rows; ++r) {
-    const std::vector<int32_t> top = topk_idx(logits1.data() + static_cast<size_t>(r) * k_core, k_core, k_cand);
-    for (int c = 0; c < k_cand; ++c) {
-      cand_rel[static_cast<size_t>(r) * k_cand + c] = top[static_cast<size_t>(c)];
-      cand_abs[static_cast<size_t>(r) * k_cand + c] = W.core_ids[static_cast<size_t>(top[static_cast<size_t>(c)])];
-    }
+    const std::vector<int32_t> top = topk_idx(logits1.data() + static_cast<size_t>(r) * V, V, k_cand);
+    for (int c = 0; c < k_cand; ++c) cand_abs[static_cast<size_t>(r) * k_cand + c] = top[static_cast<size_t>(c)];
   }
 
   // ---- the causal tail walk: `depth` steps over the shortlists --------------------------------
@@ -746,9 +775,9 @@ inline ChainOut chain_run(const DSpine2Config &cfg, const ChainWeights &W, const
     for (int d = 0; d < H; ++d)
       x[static_cast<size_t>(d)] = hn[static_cast<size_t>(s) * H + d] + sw[static_cast<size_t>(d)];
     std::vector<float> scores(static_cast<size_t>(k_cand));
-    // The walk scores against the FULL embedding table (row-indexed by the absolute candidate ids);
-    // only the candidate SET is core-restricted (the documented full-vocab deviation).
-    gather_dot_ref(x.data(), in.embed_full->data(), cand_abs.data() + static_cast<size_t>(s) * k_cand, 1,
+    // D1: the walk scores the target lm_head rows for the candidate ids (drafter.py :1100), and the
+    // candidate set is the full-vocab pass-1 top-k_cand (D9) -- not a core-restricted embedding set.
+    gather_dot_ref(x.data(), in.lm_full->data(), cand_abs.data() + static_cast<size_t>(s) * k_cand, 1,
                    k_cand, H, 1.0f, scores.data());
     std::vector<int32_t> top4_ids;
     std::vector<float> top4_sc;

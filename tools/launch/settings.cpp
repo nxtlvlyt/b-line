@@ -481,6 +481,7 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives: + decode speed when the reply copies from the prompt (rewriting a file, quoting).\n"
        "Takes: - nothing on other text.\n"
+       "Note: lookup's guesses and their acceptances are counted separately from the drafter's (/metrics: xenithium:lookup_* vs xenithium:drafter_*): the drafter's acceptance never includes lookup's tokens.\n"
        "Output: the same."},
       {"XEN_CONF_ROWS",
        "Several streams that each guess 3 tokens per step (13-16 of 16 slots, 7-8): each step checks all guesses only for the streams whose guesses the drafter is surest of; the rest check their first guess only.\n"
