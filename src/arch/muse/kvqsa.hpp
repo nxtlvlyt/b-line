@@ -80,13 +80,21 @@ class MuseKvQsa {
   void prefill_keys(int card, sycl::queue &q, int gi, int slot, int64_t pos0, int cnt,
                     const sycl::ext::oneapi::bfloat16 *xn);
 
+  // High-context sparse prefill: updates k_blk/k_raw_ring and, when pos0 >= XEN_MUSE_PF_QSA_MIN (default 16384)
+  // and XEN_MUSE_PF_QSA != 0, scores pooled query groups via Xe2 FP16 XMX DPAS and builds a GqaTrainedPrefill plan.
+  // Returns an empty plan when below the sparse threshold (caller runs dense attention).
+  // block_rows: query rows per sparse-plan block (16 for the i8/8-row kernels, 32/64 for the
+  // 16-row int4 prefill kernel). Values above 16 fall back to 16 when cnt <= 128.
+  kernels::GqaTrainedPrefill prefill_plan(int card, sycl::queue &q, int gi, int slot, int64_t pos0, int cnt,
+                                          const sycl::ext::oneapi::bfloat16 *xn, int block_rows = 16);
+
   // Decode / verify path (1 <= cnt <= 32, single slot): project [Q0..Q3|K], norm, stage/commit K,
   // score all complete prior blocks, select top-K blocks per row via on-GPU radix histogram, and compact pages/masks.
   // Returns a GqaTrainedPrefill descriptor pointing to device-resident buffers valid until the next decode_plan on this card.
   kernels::GqaTrainedPrefill decode_plan(int card, sycl::queue &q, int gi, int slot,
                                          const int32_t *pos_word_d, int cnt,
                                          const sycl::ext::oneapi::bfloat16 *xn,
-                                         bool is_speculative);
+                                         bool is_speculative, int block_rows = 16);
 
   // Multi-slot decode / verify path (1 <= n_segs <= 16, 1 <= seg_m <= 16, cnt = n_segs * seg_m <= 32):
   // Batches Q/K projection, per-slot K staging/flushing, Xe2 FP16 XMX DPAS scoring across each segment's
@@ -126,6 +134,7 @@ class MuseKvQsa {
     int32_t *plan_pages = nullptr;    // [kMaxSegments * max_pages] int32
     int32_t *plan_counts = nullptr;   // [kMaxSegments] int32
     uint16_t *plan_masks = nullptr;   // [32 * max_pages] uint16
+    uint32_t *plan_subtiles = nullptr; // [kMaxSegments * max_pages] uint32, compacted page subtile masks
     uint32_t *page_used = nullptr;    // [kMaxSegments * max_pages] uint32
     uint32_t *global_hist = nullptr;  // [32 * kQsaHistBins] uint32 fused 10-bit score histogram
     float *thresh_cut = nullptr;      // [32] deterministic FP32 score cutoff per row
@@ -136,6 +145,13 @@ class MuseKvQsa {
     float **norms_ptrs = nullptr;        // [n_global]
     CommitItem *commit_h = nullptr;      // [kMaxSegments] pinned host
     CommitItem *commit_d = nullptr;      // [kMaxSegments] device
+    // High-context sparse prefill scratch (allocated at startup when XEN_MUSE_PF_QSA != 0)
+    sycl::half *pf_q_h = nullptr;        // [rows_max * 4 * 128] FP16
+    int32_t *pf_plan_pages = nullptr;    // [(rows_max/16) * max_pages] int32
+    int32_t *pf_plan_counts = nullptr;   // [rows_max/16] int32
+    uint16_t *pf_plan_masks = nullptr;   // [rows_max * max_pages] uint16
+    uint32_t *pf_page_used = nullptr;    // [(rows_max/16) * max_pages] uint32
+    uint32_t *pf_plan_subtiles = nullptr; // [(rows_max/16) * max_pages] uint32, indexed by compacted page walk
   };
 
   int hidden_ = 0;

@@ -76,17 +76,14 @@ void check(const serve::Options &o) {
     }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
-  if (o.kv_pool_tokens > 0) {  // the shared KV pool: global layers only, tested on tp1 + int8
-    if (o.tp != 1) throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --tp 1 only (got --tp " + std::to_string(o.tp) + ")");
-    if (o.kv != "int8") throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --kv int8 only (got --kv " + o.kv + ")");
+  if (o.kv_pool_tokens > 0) {  // the shared KV pool: global layers only, tested on tp1/2/4 + int8/int4
+    if (o.tp != 1 && o.tp != 2 && o.tp != 4)
+      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --tp 1, 2 or 4 only (got --tp " + std::to_string(o.tp) + ")");
+    if (o.kv != "int8" && o.kv != "int4" && o.kv != "int4-swa8")
+      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) runs --kv int8, int4 or int4-swa8 only (got --kv " + o.kv + ")");
     if (o.kv_pool_tokens < o.context)
       throw serve::OptionError("Muse KV pool (--kv-pool-tokens " + std::to_string(o.kv_pool_tokens) + ") must be at least --context (" + std::to_string(o.context) + ")");
-    if (o.qsa_model.empty() && !muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"))) {
-      // the supported pool combinations: drafter, prefix cache, spill, vision and the Engram graft are covered
-      // (vision only replaces input embeddings, the graft only adds to the residual before layer 1; positions and KV are untouched)
-    } else {
-      throw serve::OptionError("Muse KV pool (--kv-pool-tokens N) requires --kv int8 --tp 1 without --qsa-model or XEN_MUSE_KV_HOST=1");
-    }
+    // pool + qsa / host-KV: pool only changes global page assignment; QSA/host still use the same alloc_kv path
   }
   if (!o.engram_graft.empty()) {
     if (tp2_row)
@@ -110,7 +107,7 @@ void check(const serve::Options &o) {
   }
 }
 
-int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 4096) : 1024; }
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 4096) : 2048; }
 
 bool is_tp2_row(const serve::Options &o) {
   return resolve_muse_tp2_row_policy(o.tp, muse_needs_col_split(o), std::getenv("XEN_MUSE_TP2_ROW")).row_split;

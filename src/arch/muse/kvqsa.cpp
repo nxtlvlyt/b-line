@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "xenithium/arch/common/dense_hint.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -27,6 +29,20 @@ namespace xmx = esimd::xmx;
 class MuseQsaPrefillNormK;
 class MuseQsaPrefillPoolK;
 class MuseQsaPrefillTailK;
+class MuseQsaPfPrepQGroupK;
+class MuseQsaPfPrepK;
+class MuseQsaPfPoolK;
+class MuseQsaPfTailK;
+class MuseQsaPfScoreXmxK;
+class MuseQsaPfHistK;
+class MuseQsaPfThreshK;
+class MuseQsaPfPackMasksK;
+class MuseQsaPfCompactPagesK;
+class MuseQsaPfSubtilesK;
+class MuseQsaPfSubtilesK32;
+class MuseQsaPlanSubtilesK;
+class MuseQsaPlanSubtilesK32;
+class MuseQsaPlanSubtilesMultiK;
 class MuseQsaDecodePrepK;
 class MuseQsaDecodeFlushK;
 class MuseQsaCommitAcceptedK;
@@ -109,6 +125,7 @@ MuseKvQsa::~MuseKvQsa() {
     if (cd.plan_pages) sycl::free(cd.plan_pages, q);
     if (cd.plan_counts) sycl::free(cd.plan_counts, q);
     if (cd.plan_masks) sycl::free(cd.plan_masks, q);
+    if (cd.plan_subtiles) sycl::free(cd.plan_subtiles, q);
     if (cd.page_used) sycl::free(cd.page_used, q);
     if (cd.global_hist) sycl::free(cd.global_hist, q);
     if (cd.thresh_cut) sycl::free(cd.thresh_cut, q);
@@ -118,6 +135,12 @@ MuseKvQsa::~MuseKvQsa() {
     if (cd.norms_ptrs) sycl::free(cd.norms_ptrs, q);
     if (cd.commit_h) sycl::free(cd.commit_h, q);
     if (cd.commit_d) sycl::free(cd.commit_d, q);
+    if (cd.pf_q_h) sycl::free(cd.pf_q_h, q);
+    if (cd.pf_plan_pages) sycl::free(cd.pf_plan_pages, q);
+    if (cd.pf_plan_counts) sycl::free(cd.pf_plan_counts, q);
+    if (cd.pf_plan_masks) sycl::free(cd.pf_plan_masks, q);
+    if (cd.pf_page_used) sycl::free(cd.pf_page_used, q);
+    if (cd.pf_plan_subtiles) sycl::free(cd.pf_plan_subtiles, q);
   }
 }
 
@@ -217,11 +240,45 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
   const int C = static_cast<int>(fab.size());
   st->cards_.resize(static_cast<size_t>(C));
   size_t vram0 = 0;
+  // QSA sells its [Q|K] projection to dense_gemm at the 1-8-row decode shapes. The
+  // shared Qwen4 streamed_for policy is opt-in here: the Muse TP1/TP2 A/B did not
+  // show a gain from streaming these weights (TP2 deep-decode was slower), so keep
+  // the previous cache behaviour by default. XEN_MUSE_QSA_DENSE_STREAM=1 uses the
+  // card policy, 2 forces streaming, and 0 (the default) disables it.
+  int qsa_stream_mode = 0;
+  if (const char *env = std::getenv("XEN_MUSE_QSA_DENSE_STREAM"); env && *env) {
+    qsa_stream_mode = std::atoi(env);
+  }
+  const bool pf_qsa_on = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA");
+    return !e || std::string(e) != "0";
+  }();
+  const int64_t pf_min_pos = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_MIN");
+    return (e && *e) ? std::max<int64_t>(4096, std::atoll(e)) : 16384;
+  }();
+  const int pf_topk = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_TOPK");
+    return (e && *e) ? std::max(64, std::atoi(e)) : 512;
+  }();
+  const int pf_stride = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_STRIDE");
+    int s = (e && *e) ? std::atoi(e) : 8;
+    if (s != 1 && s != 2 && s != 4 && s != 8 && s != 16) s = 8;
+    return s;
+  }();
+  size_t vram_pf0 = 0;
   for (int c = 0; c < C; ++c) {
     sycl::queue &q = fab.compute(static_cast<size_t>(c));
     CardData &cd = st->cards_[static_cast<size_t>(c)];
     cd.q = &q;
     size_t vram_c = 0;
+    const bool integrated = arch::card_integrated(fab.ze_device(static_cast<size_t>(c)));
+    const auto l2_weights = [&](kernels::DenseWeights w) {
+      if (qsa_stream_mode == 0) return w;
+      if (qsa_stream_mode == 2) return kernels::streamed(w);
+      return arch::streamed_for(w, integrated);
+    };
     cd.w_qk_buf.resize(static_cast<size_t>(st->n_global_), nullptr);
     cd.w_k_buf.resize(static_cast<size_t>(st->n_global_), nullptr);
     cd.w_qk.resize(static_cast<size_t>(st->n_global_));
@@ -238,8 +295,8 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
       q.memcpy(dk, host_w_k[static_cast<size_t>(gi)].data(), packed_k_elems * sizeof(uint16_t));
       cd.w_qk_buf[static_cast<size_t>(gi)] = dqk;
       cd.w_k_buf[static_cast<size_t>(gi)] = dk;
-      cd.w_qk[static_cast<size_t>(gi)] = kernels::DenseWeights{dqk, nullptr, kernels::DenseKind::bf16, kQkRows, st->hidden_, kernels::DenseL2::keep};
-      cd.w_k[static_cast<size_t>(gi)] = kernels::DenseWeights{dk, nullptr, kernels::DenseKind::bf16, kKRows, st->hidden_, kernels::DenseL2::keep};
+      cd.w_qk[static_cast<size_t>(gi)] = l2_weights(kernels::DenseWeights{dqk, nullptr, kernels::DenseKind::bf16, kQkRows, st->hidden_, kernels::DenseL2::keep});
+      cd.w_k[static_cast<size_t>(gi)] = l2_weights(kernels::DenseWeights{dk, nullptr, kernels::DenseKind::bf16, kKRows, st->hidden_, kernels::DenseL2::keep});
 
       cd.norms[static_cast<size_t>(gi)] = alloc_dev<float>(q, 3 * kDim, vram_c);
       q.memcpy(cd.norms[static_cast<size_t>(gi)], host_norms[static_cast<size_t>(gi)].data(), 3 * kDim * sizeof(float));
@@ -258,6 +315,7 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
     cd.plan_pages = alloc_dev<int32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(kMaxSegments), vram_c);
     cd.plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(kMaxDecodeRows) * static_cast<size_t>(st->max_pages_), vram_c);
+    cd.plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxSegments) * static_cast<size_t>(st->max_pages_), vram_c);
     cd.global_hist = alloc_dev<uint32_t>(q, static_cast<size_t>(kMaxDecodeRows) * kQsaHistBins, vram_c);
     cd.thresh_cut = alloc_dev<float>(q, static_cast<size_t>(kMaxDecodeRows), vram_c);
@@ -272,8 +330,24 @@ std::unique_ptr<MuseKvQsa> MuseKvQsa::load(const std::string &path, const Config
     cd.commit_h = sycl::malloc_host<CommitItem>(static_cast<size_t>(kMaxSegments), q);
     if (!cd.commit_h) throw std::runtime_error("muse kvqsa: host commit_h allocation failed");
     cd.commit_d = alloc_dev<CommitItem>(q, static_cast<size_t>(kMaxSegments), vram_c);
+    if (pf_qsa_on && st->rows_max_ > 32 && max_ctx > pf_min_pos) {
+      const int max_blks_wg = (st->rows_max_ + 15) / 16;
+      size_t vram_pf = 0;
+      cd.pf_q_h = alloc_dev<sycl::half>(q, static_cast<size_t>(st->rows_max_) * kHeads * kDim, vram_pf);
+      cd.pf_plan_pages = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_plan_counts = alloc_dev<int32_t>(q, static_cast<size_t>(max_blks_wg), vram_pf);
+      cd.pf_plan_masks = alloc_dev<uint16_t>(q, static_cast<size_t>(st->rows_max_) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_page_used = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      cd.pf_plan_subtiles = alloc_dev<uint32_t>(q, static_cast<size_t>(max_blks_wg) * static_cast<size_t>(st->max_pages_), vram_pf);
+      vram_c += vram_pf;
+      if (c == 0) vram_pf0 = vram_pf;
+    }
     q.wait();
     if (c == 0) vram0 = vram_c;
+  }
+  if (vram_pf0 > 0) {
+    std::fprintf(stderr, "muse: KVQSA sparse prefill active (min_pos=%lld, top_k=%d, stride=%d, %.1f MiB/card)\n",
+                 static_cast<long long>(pf_min_pos), pf_topk, pf_stride, static_cast<double>(vram_pf0) / 1048576.0);
   }
   st->vram_bytes_per_card_ = vram0;
   return st;
@@ -372,9 +446,439 @@ void MuseKvQsa::prefill_keys(int card, sycl::queue &q, int gi, int slot, int64_t
       });
 }
 
+kernels::GqaTrainedPrefill MuseKvQsa::prefill_plan(int card, sycl::queue &q, int gi, int slot, int64_t pos0, int cnt,
+                                                   const bf16 *xn, int block_rows) {
+  if (gi < 0 || gi >= n_global_ || cnt <= 0) return {};
+  const int br = (block_rows == 32 || block_rows == 64) && cnt > 128 ? block_rows : 16;
+  static const bool pf_qsa_on = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA");
+    return !e || std::string(e) != "0";
+  }();
+  static const int64_t pf_min_pos = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_MIN");
+    return (e && *e) ? std::max<int64_t>(4096, std::atoll(e)) : 16384;
+  }();
+  static const int pf_topk = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_TOPK");
+    return (e && *e) ? std::max(64, std::atoi(e)) : 512;
+  }();
+  static const int pf_stride = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_QSA_STRIDE");
+    int s = (e && *e) ? std::atoi(e) : 8;
+    if (s != 1 && s != 2 && s != 4 && s != 8 && s != 16) s = 8;
+    return s;
+  }();
+
+  const int seam_page = static_cast<int>(std::min<int64_t>(pos0 / kPageSize, max_pages_));
+  const QsaPinRange pr = qsa_pin_range(seam_page, max_blocks_, sink_pages_, recent_pages_);
+  if (!pf_qsa_on || pos0 < pf_min_pos || pr.n_cand <= pf_topk || cnt <= 32 || cnt > rows_max_) {
+    prefill_keys(card, q, gi, slot, pos0, cnt, xn);
+    return {};
+  }
+
+  CardData &cd = cards_[static_cast<size_t>(card)];
+  if (!cd.pf_q_h) {
+    prefill_keys(card, q, gi, slot, pos0, cnt, xn);
+    return {};
+  }
+
+  constexpr int kQkWidth = (kHeads + 1) * kDim;  // 640
+  const auto &wqk = cd.w_qk[static_cast<size_t>(gi)];
+  float *proj_f = cd.proj_f;
+  const float *q_norm = cd.norms[static_cast<size_t>(gi)];
+  const float *k_norm = cd.norms[static_cast<size_t>(gi)] + kDim;
+  const float *b_norm = cd.norms[static_cast<size_t>(gi)] + 2 * kDim;
+  sycl::half *k_blk_slot = cd.k_blk[static_cast<size_t>(gi)] + static_cast<size_t>(slot) * static_cast<size_t>(max_blocks_) * kDim;
+  float *k_ring_slot = cd.k_raw_ring[static_cast<size_t>(gi)] + static_cast<size_t>(slot) * kRawRing * kDim;
+  sycl::half *pf_q_h = cd.pf_q_h;
+  float *scores = cd.scores;
+  uint32_t *global_hist = cd.global_hist;
+  float *thresh_cut = cd.thresh_cut;
+  int32_t *plan_pages = cd.pf_plan_pages;
+  int32_t *plan_counts = cd.pf_plan_counts;
+  uint16_t *plan_masks = cd.pf_plan_masks;
+  uint32_t *page_used = cd.pf_page_used;
+  uint32_t *plan_subtiles = cd.pf_plan_subtiles;
+  const float eps = eps_;
+  const int max_b = max_blocks_;
+  const int max_p = max_pages_;
+  const int n_total_pages = static_cast<int>(std::min<int64_t>((pos0 + cnt + kPageSize - 1) / kPageSize, max_pages_));
+  const int n_blks_wg = (cnt + br - 1) / br;
+  const int n_qgrp = (cnt + pf_stride - 1) / pf_stride;
+  const int stride = pf_stride;
+  const int topk_val = pf_topk;
+
+  // 1. Project [Q0..Q3 | K] for all cnt rows in one XMX BF16 GEMM (n=640, k=hidden)
+  {
+    kernels::PfOut po;
+    po.f32 = proj_f;
+    po.ld = kQkWidth;
+    kernels::pf_dense(q, cnt, wqk, xn, hidden_, po);
+  }
+
+  // 2a. RMSNorm K in-place inside proj_f[:, 512..639]
+  q.parallel_for<MuseQsaPfPrepK>(
+      sycl::nd_range<1>(static_cast<size_t>(cnt) * 32, 32),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int r = static_cast<int>(it.get_group(0));
+        const int lane = static_cast<int>(it.get_local_id(0));
+        auto sg = it.get_sub_group();
+        float *row = proj_f + static_cast<size_t>(r) * kQkWidth + kHeads * kDim;
+        float v[4], ss = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+          v[i] = row[lane + i * 32];
+          ss += v[i] * v[i];
+        }
+        const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) / float(kDim) + eps);
+        for (int i = 0; i < 4; ++i) {
+          const int d = lane + i * 32;
+          row[d] = (v[i] * inv) * k_norm[d];
+        }
+      });
+
+  // 2b. Pool newly closed 4-token K blocks into k_blk_slot + update k_raw_ring
+  const int64_t b_first = pos0 / kBlockSize;
+  const int64_t b_last = (pos0 + cnt) / kBlockSize;
+  const int n_closed = static_cast<int>(std::max<int64_t>(0, b_last - b_first));
+  if (n_closed > 0) {
+    q.parallel_for<MuseQsaPfPoolK>(
+        sycl::nd_range<1>(static_cast<size_t>(n_closed) * 32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+          const int bi = static_cast<int>(it.get_group(0));
+          const int lane = static_cast<int>(it.get_local_id(0));
+          auto sg = it.get_sub_group();
+          const int64_t b = b_first + bi;
+          if (b < 0 || b >= max_b) return;
+          float m[4] = {0.f, 0.f, 0.f, 0.f};
+          for (int o = 0; o < kBlockSize; ++o) {
+            const int64_t t = b * kBlockSize + o;
+            const float *src = (t >= pos0) ? (proj_f + static_cast<size_t>(t - pos0) * kQkWidth + kHeads * kDim)
+                                           : (k_ring_slot + static_cast<size_t>(t & (kRawRing - 1)) * kDim);
+            for (int i = 0; i < 4; ++i) m[i] += src[lane + i * 32];
+          }
+          float ss = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            m[i] *= 0.25f;
+            ss += m[i] * m[i];
+          }
+          const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) / float(kDim) + eps);
+          sycl::half *dst = k_blk_slot + static_cast<size_t>(b) * kDim;
+          for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            dst[d] = static_cast<sycl::half>((m[i] * inv) * b_norm[d]);
+          }
+        });
+  }
+  const int n_tail = std::min(cnt, kBlockSize);
+  const int r_start = cnt - n_tail;
+  q.parallel_for<MuseQsaPfTailK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_tail) * 32, 32),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int ti = static_cast<int>(it.get_group(0));
+        const int lane = static_cast<int>(it.get_local_id(0));
+        const int r = r_start + ti;
+        const int64_t t = pos0 + r;
+        const float *src = proj_f + static_cast<size_t>(r) * kQkWidth + kHeads * kDim;
+        float *dst = k_ring_slot + static_cast<size_t>(t & (kRawRing - 1)) * kDim;
+        for (int i = 0; i < 4; ++i) dst[lane + i * 32] = src[lane + i * 32];
+      });
+
+  // 2c. Normalize Q0..Q3 and mean-pool `stride` consecutive rows per query group into pf_q_h [n_qgrp, 4, 128]
+  //     and zero page_used [n_blks_wg, max_p] for [0..n_total_pages) in the same launch.
+  const int qg_tot = n_qgrp * kHeads * 32;
+  q.parallel_for<MuseQsaPfPrepQGroupK>(
+      sycl::nd_range<1>(static_cast<size_t>(qg_tot), 32),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int wg = static_cast<int>(it.get_group(0));
+        const int g = wg / kHeads;
+        const int h = wg % kHeads;
+        const int lane = static_cast<int>(it.get_local_id(0));
+        const int gid = static_cast<int>(it.get_global_id(0));
+        auto sg = it.get_sub_group();
+        const int r0 = g * stride;
+        const int r1 = sycl::min(r0 + stride, cnt);
+        const float inv_n = 1.0f / static_cast<float>(r1 - r0);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int r = r0; r < r1; ++r) {
+          const float *src = proj_f + static_cast<size_t>(r) * kQkWidth + static_cast<size_t>(h) * kDim;
+          float v[4], ss = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            v[i] = src[lane + i * 32];
+            ss += v[i] * v[i];
+          }
+          const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) / float(kDim) + eps);
+          for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            acc[i] += (v[i] * inv) * q_norm[d];
+          }
+        }
+        sycl::half *dst = pf_q_h + (static_cast<size_t>(g) * kHeads + h) * kDim;
+        for (int i = 0; i < 4; ++i) dst[lane + i * 32] = static_cast<sycl::half>(acc[i] * inv_n);
+        for (int p = gid; p < n_blks_wg * n_total_pages; p += qg_tot) {
+          const int blk = p / n_total_pages;
+          const int pg = p % n_total_pages;
+          page_used[static_cast<size_t>(blk) * max_p + pg] = 0u;
+        }
+      });
+
+  // 3. Score query groups in tiles of 32 (reusing cd.scores, cd.global_hist, cd.thresh_cut -> 0 extra score VRAM)
+  const int b_lo = pr.b_lo, b_hi = pr.b_hi, sink_end = pr.sink_end, recent_beg = pr.recent_beg;
+  constexpr int H = kHeads, D = kDim, T = 8, NB = 16, KS = 16, MT = 8;
+  constexpr int kTileH = 8 * KS;
+  constexpr uint32_t kSlm = uint32_t(D / KS) * MT * kTileH * 2u;
+  constexpr int kXmxWgs = 256;
+  constexpr int kBStride = kXmxWgs * T * NB;
+  constexpr int kHistWgsPerRow = 16;
+  constexpr int kHistThreads = 256;
+  constexpr int kHistStride = kHistWgsPerRow * kHistThreads;
+  constexpr int kWays = 4;
+  constexpr int kPackWgsPerRow = 16;
+  constexpr int kPackThreads = 256;
+  constexpr int kPackStride = kPackWgsPerRow * kPackThreads;
+
+  for (int g0 = 0; g0 < n_qgrp; g0 += kMaxDecodeRows) {
+    const int tn = std::min(kMaxDecodeRows, n_qgrp - g0);
+    const int n_rchunks = (tn + 15) / 16;
+    q.memset(global_hist, 0, static_cast<size_t>(tn) * kQsaHistBins * sizeof(uint32_t));
+
+    // 3a. Xe2 FP16 XMX DPAS block scoring
+    q.parallel_for<MuseQsaPfScoreXmxK>(
+        sycl::nd_range<2>({static_cast<size_t>(n_rchunks), static_cast<size_t>(kXmxWgs) * T}, {1, T}),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlm>();
+          const int r_base = static_cast<int>(it.get_group(0)) * 16;
+          const int rem_r = tn - r_base;
+          const int n = rem_r < 16 ? rem_r : 16;
+          const int mt = (n * H + 7) / 8;
+          const int tid = static_cast<int>(it.get_local_id(1));
+          if (tid < mt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int row = 2 * tid + i / 4;
+              const int head = i % 4;
+              esimd::simd<sycl::half, D> qv(sycl::half(0.0f));
+              if (row < n) qv = esimd::block_load<sycl::half, D>(pf_q_h + (static_cast<size_t>(g0 + r_base + row) * H + head) * D);
+#pragma unroll
+              for (int kk = 0; kk < D / KS; ++kk) {
+                const uint32_t off = static_cast<uint32_t>((kk * MT + tid) * kTileH + i * KS) * 2u;
+                esimd::slm_block_store<sycl::half, KS>(off, qv.template select<KS, 1>(kk * KS));
+              }
+            }
+          }
+          esimd::barrier();
+          const uint32_t *kbase = reinterpret_cast<const uint32_t *>(k_blk_slot);
+          const esimd::simd<uint32_t, NB> idx(0, 1);
+          const int b_start = (static_cast<int>(it.get_group(1)) * T + tid) * NB;
+          for (int b0 = b_lo + b_start; b0 < b_hi; b0 += kBStride) {
+            esimd::simd<uint32_t, (D / 2) * NB> bk;
+#pragma unroll
+            for (int kk = 0; kk < D / KS; ++kk) {
+              bk.template select<8 * NB, 1>(kk * 8 * NB) =
+                  esimd::load_2d<uint32_t, 8, NB, 1, true, false>(kbase, D * 2 - 1, max_b - 1, D * 2 - 1, kk * 8, b0);
+            }
+            const int rem = (b_hi - b0) < NB ? (b_hi - b0) : NB;
+            for (int t = 0; t < mt; ++t) {
+              esimd::simd<float, 8 * NB> acc(0.0f);
+#pragma unroll
+              for (int kk = 0; kk < D / KS; ++kk) {
+                const uint32_t ab = static_cast<uint32_t>((kk * MT + t) * kTileH) * 2u;
+                const esimd::simd<sycl::half, kTileH> a = esimd::slm_block_load<sycl::half, kTileH>(ab);
+                const esimd::simd<sycl::half, 2 * 8 * NB> bh =
+                    bk.template select<8 * NB, 1>(kk * 8 * NB).template bit_cast_view<sycl::half>();
+                acc = xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(acc, bh, a);
+              }
+#pragma unroll
+              for (int ri = 0; ri < 2; ++ri) {
+                const int row = 2 * t + ri;
+                if (row >= n) break;
+                esimd::simd<float, NB> sc =
+                    esimd::max(esimd::simd<float, NB>(acc.template select<NB, 1>((ri * 4 + 0) * NB)), esimd::simd<float, NB>(0.0f)) +
+                    esimd::max(esimd::simd<float, NB>(acc.template select<NB, 1>((ri * 4 + 1) * NB)), esimd::simd<float, NB>(0.0f)) +
+                    esimd::max(esimd::simd<float, NB>(acc.template select<NB, 1>((ri * 4 + 2) * NB)), esimd::simd<float, NB>(0.0f)) +
+                    esimd::max(esimd::simd<float, NB>(acc.template select<NB, 1>((ri * 4 + 3) * NB)), esimd::simd<float, NB>(0.0f));
+                float *dst = scores + static_cast<size_t>(r_base + row) * max_b + b0;
+                if (rem == NB) esimd::block_store<float, NB>(dst, sc);
+                else esimd::scatter<float, NB>(dst, idx * 4u, sc, idx < static_cast<uint32_t>(rem));
+              }
+            }
+          }
+        });
+
+    // 3b. 4-way SLM histogram
+    q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<uint32_t, 1> wg_hist(kQsaHistBins * kWays, h);
+      h.parallel_for<MuseQsaPfHistK>(
+          sycl::nd_range<1>(static_cast<size_t>(tn) * kHistStride, kHistThreads),
+          [=](sycl::nd_item<1> it) {
+            const int wg = static_cast<int>(it.get_group(0));
+            const int r = wg / kHistWgsPerRow;
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int tid = (wg % kHistWgsPerRow) * kHistThreads + lid;
+            const int way = lid & (kWays - 1);
+            for (int i = lid; i < kQsaHistBins * kWays; i += kHistThreads) wg_hist[i] = 0u;
+            sycl::group_barrier(it.get_group());
+            const float *rsc = scores + static_cast<size_t>(r) * max_b;
+            for (int b = b_lo + tid; b < b_hi; b += kHistStride) {
+              const uint32_t bin = qsa_score_bin(rsc[b]);
+              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                               sycl::access::address_space::local_space>(wg_hist[static_cast<int>(bin) * kWays + way])
+                  .fetch_add(1u);
+            }
+            sycl::group_barrier(it.get_group());
+            for (int bin = lid; bin < kQsaHistBins; bin += kHistThreads) {
+              uint32_t sum = 0u;
+              for (int w = 0; w < kWays; ++w) sum += wg_hist[bin * kWays + w];
+              if (sum != 0u) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(global_hist[static_cast<size_t>(r) * kQsaHistBins + bin])
+                    .fetch_add(sum);
+              }
+            }
+          });
+    });
+
+    // 3c. Deterministic threshold per group
+    q.parallel_for<MuseQsaPfThreshK>(
+        sycl::nd_range<1>(static_cast<size_t>(tn) * 32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+          if (it.get_local_id(0) != 0) return;
+          const int r = static_cast<int>(it.get_group(0));
+          thresh_cut[r] = qsa_hist_cutoff(global_hist + static_cast<size_t>(r) * kQsaHistBins, topk_val);
+        });
+
+    // 3d. Pack masks for all rows covered by each group + mark union page_used per QB=16 block
+    q.parallel_for<MuseQsaPfPackMasksK>(
+        sycl::nd_range<1>(static_cast<size_t>(tn) * kPackStride, kPackThreads),
+        [=](sycl::nd_item<1> it) {
+          const int wg = static_cast<int>(it.get_group(0));
+          const int t = wg / kPackWgsPerRow;
+          const int tid = (wg % kPackWgsPerRow) * kPackThreads + static_cast<int>(it.get_local_id(0));
+          const int row0 = (g0 + t) * stride;
+          const int row1 = sycl::min(row0 + stride, cnt);
+          const int blk = row0 / br;
+          const float *rsc = scores + static_cast<size_t>(t) * max_b;
+          const float cut_f = thresh_cut[t];
+          for (int p = tid; p < seam_page; p += kPackStride) {
+            uint16_t m = 0u;
+            if (p < sink_end || p >= recent_beg) {
+              m = 0xFFFFu;
+            } else {
+              const int b0 = p * 16;
+              for (int o = 0; o < 16; ++o) {
+                if (rsc[b0 + o] >= cut_f) m |= static_cast<uint16_t>(1u << o);
+              }
+            }
+            for (int r = row0; r < row1; ++r) plan_masks[static_cast<size_t>(r) * max_p + p] = m;
+            if (m != 0u) {
+              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                               sycl::access::address_space::global_space>(page_used[static_cast<size_t>(blk) * max_p + p])
+                  .store(1u);
+            }
+          }
+          for (int p = seam_page + tid; p < n_total_pages; p += kPackStride) {
+            for (int r = row0; r < row1; ++r) plan_masks[static_cast<size_t>(r) * max_p + p] = 0xFFFFu;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(page_used[static_cast<size_t>(blk) * max_p + p])
+                .store(1u);
+          }
+        });
+  }
+
+  // 4. Compact ascending union page list per QB=16 block into pf_plan_pages / pf_plan_counts
+  q.parallel_for<MuseQsaPfCompactPagesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        auto grp = it.get_group();
+        int32_t *dst_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        const uint32_t *used = page_used + static_cast<size_t>(blk) * max_p;
+        uint32_t base = 0u;
+        for (int p0 = 0; p0 < n_total_pages; p0 += 256) {
+          const int p = p0 + lid;
+          const uint32_t flag = (p < n_total_pages && used[p] != 0u) ? 1u : 0u;
+          const uint32_t before = sycl::exclusive_scan_over_group(grp, flag, sycl::plus<uint32_t>());
+          if (flag) dst_pages[base + before] = p;
+          base += sycl::group_broadcast(grp, before + flag, 255);
+        }
+        if (lid == 0) plan_counts[blk] = static_cast<int32_t>(base);
+      });
+
+  // 5. Per compacted page, the union of row masks in 16-token subtiles. Low 4 bits are the
+  // block-wide union (what staging may skip); bits 4..7 and 8..11 are the same nibble per
+  // eight-row bundle, matching GqaTrainedPrefill's subtile convention for attn_i4.
+  if (br == 16) q.parallel_for<MuseQsaPfSubtilesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          const int r0 = blk * 16;
+          const int rn = sycl::min(r0 + 16, cnt);
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            uint16_t bits = 0u;
+            const int re = sycl::min(r + 8, rn);
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + (r - r0) / 2));
+          }
+          dst_sub[w] = work;
+        }
+      });
+
+  // 5b. For wider blocks (32/64 rows) the low 4 bits still describe the block-wide
+  // staging union, while bits 4 + 4*item hold one nibble per 16-row item so the trained
+  // kernel can skip a whole item when its row range has no selected 4-token block.
+  else if (br == 32 || br == 64) q.parallel_for<MuseQsaPfSubtilesK32>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          const int r0 = blk * br;
+          const int rn = sycl::min(r0 + br, cnt);
+          uint32_t work = 0u;
+          for (int it16 = 0; it16 < br / 16; ++it16) {
+            const int rs = r0 + it16 * 16;
+            const int re = sycl::min(rs + 16, rn);
+            uint16_t bits = 0u;
+            for (int j = rs; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble;
+            work |= nibble << (4 + 4 * it16);
+          }
+          dst_sub[w] = work;
+        }
+      });
+
+  kernels::GqaTrainedPrefill plan;
+  plan.pages = plan_pages;
+  plan.counts = plan_counts;
+  plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
+  plan.pitch = max_p;
+  plan.rows_per_group = br;
+  return plan;
+}
+
 kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int gi, int slot,
                                                   const int32_t *pos_word_d, int cnt,
-                                                  const bf16 *xn, bool is_speculative) {
+                                                  const bf16 *xn, bool is_speculative, int block_rows) {
   if (gi < 0 || gi >= n_global_ || cnt < 1 || cnt > kMaxDecodeRows) {
     throw std::invalid_argument("muse kvqsa: invalid decode_plan arguments");
   }
@@ -392,6 +896,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   int32_t *plan_pages = cd.plan_pages;
   int32_t *plan_counts = cd.plan_counts;
   uint16_t *plan_masks = cd.plan_masks;
+  uint32_t *plan_subtiles = cd.plan_subtiles;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
   float *thresh_cut = cd.thresh_cut;
@@ -402,7 +907,8 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
   const int sink_p = sink_pages_;
   const int recent_p = recent_pages_;
   const int min_sp = static_cast<int>(min_sparse_pos_);
-  const int n_blks_wg = (cnt + 15) / 16;
+  const int br = (block_rows == 32) ? 32 : 16;
+  const int n_blks_wg = (cnt + br - 1) / br;
 
   // 1. Project [Q0..Q3 | K] via native XMX BF16 dense_gemm (n=640, k=6656)
   kernels::dense_gemm(q, cnt, xn, wqk, proj_f);
@@ -724,7 +1230,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
         const int seam_page = sycl::min(pos0 / kPageSize, max_p);
         const QsaPinRange pr = qsa_pin_range(seam_page, max_b, sink_p, recent_p);
         const int n_total_pages = sycl::min((pos0 + cnt + kPageSize - 1) / kPageSize, max_p);
-        const int blk = r / 16;
+        const int blk = r / br;
         uint16_t *rmask = plan_masks + static_cast<size_t>(r) * max_p;
 
         if (pos0 < min_sp || pr.n_cand <= top_k) {
@@ -762,12 +1268,9 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
       });
 
   // 5. Compact ascending union page list per QB=16 row-block into plan_pages / plan_counts
-  q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> scan(256, h);
-    sycl::local_accessor<uint32_t, 1> base_out(1, h);
-    h.parallel_for<MuseQsaCompactPagesK>(
-        sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
-        [=](sycl::nd_item<1> it) {
+  q.parallel_for<MuseQsaCompactPagesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
           const int blk = static_cast<int>(it.get_group(0));
           const int lid = static_cast<int>(it.get_local_id(0));
           const int pos0 = pos_word_d[0];
@@ -783,37 +1286,82 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan(int card, sycl::queue &q, int 
           }
 
           const uint32_t *used = page_used + static_cast<size_t>(blk) * max_p;
-          if (lid == 0) base_out[0] = 0u;
-          sycl::group_barrier(it.get_group());
-
+          auto grp = it.get_group();
+          uint32_t base = 0u;
           for (int p0 = 0; p0 < n_total_pages; p0 += 256) {
             const int p = p0 + lid;
             const uint32_t flag = (p < n_total_pages && used[p] != 0u) ? 1u : 0u;
-            scan[lid] = flag;
-            sycl::group_barrier(it.get_group());
-            // Hillis-Steele inclusive scan in SLM (8 steps for 256 items)
-            for (int off = 1; off < 256; off <<= 1) {
-              const uint32_t val = (lid >= off) ? (scan[lid] + scan[lid - off]) : scan[lid];
-              sycl::group_barrier(it.get_group());
-              scan[lid] = val;
-              sycl::group_barrier(it.get_group());
-            }
-            const uint32_t chunk_base = base_out[0];
-            if (flag) dst_pages[chunk_base + scan[lid] - 1u] = p;
-            sycl::group_barrier(it.get_group());
-            if (lid == 0) base_out[0] = chunk_base + scan[255];
-            sycl::group_barrier(it.get_group());
+            const uint32_t before = sycl::exclusive_scan_over_group(grp, flag, sycl::plus<uint32_t>());
+            if (flag) dst_pages[base + before] = p;
+            base += sycl::group_broadcast(grp, before + flag, 255);
           }
-          if (lid == 0) plan_counts[blk] = static_cast<int32_t>(base_out[0]);
+          if (lid == 0) plan_counts[blk] = static_cast<int32_t>(base);
         });
-  });
+
+  // Per compacted page, 16-token subtile union masks for the decode/verify
+  // kernel.  Low 4 bits gate staging; bits 4+4*rg gate each 8-row item.
+  if (n_blks_wg > 0 && br == 16) q.parallel_for<MuseQsaPlanSubtilesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * 16;
+        const int rn = sycl::min(r0 + 16, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            const int re = sycl::min(r + 8, rn);
+            uint16_t bits = 0u;
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + 4 * ((r - r0) / 8)));
+          }
+          dst_sub[w] = work;
+        }
+      });
+  else if (n_blks_wg > 0 && br == 32) q.parallel_for<MuseQsaPlanSubtilesK32>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blks_wg) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * 32;
+        const int rn = sycl::min(r0 + 32, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int it16 = 0; it16 < 2; ++it16) {
+            const int rs = r0 + it16 * 16;
+            const int re = sycl::min(rs + 16, rn);
+            uint16_t bits = 0u;
+            for (int j = rs; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble;
+            work |= nibble << (4 + 4 * it16);
+          }
+          dst_sub[w] = work;
+        }
+      });
 
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
   plan.counts = plan_counts;
   plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
-  plan.rows_per_group = 16;
+  plan.rows_per_group = br;
   return plan;
 }
 
@@ -839,6 +1387,7 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
   int32_t *plan_pages = cd.plan_pages;
   int32_t *plan_counts = cd.plan_counts;
   uint16_t *plan_masks = cd.plan_masks;
+  uint32_t *plan_subtiles = cd.plan_subtiles;
   uint32_t *page_used = cd.page_used;
   uint32_t *global_hist = cd.global_hist;
   float *thresh_cut = cd.thresh_cut;
@@ -1176,12 +1725,9 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
   }
 
   // 6. Compact ascending union page list per segment s into plan_pages[s * max_p] / plan_counts[s]
-  q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> scan(256, h);
-    sycl::local_accessor<uint32_t, 1> base_out(1, h);
-    h.parallel_for<MuseQsaMultiCompactPagesK>(
-        sycl::nd_range<1>(static_cast<size_t>(n_segs) * 256, 256),
-        [=](sycl::nd_item<1> it) {
+  q.parallel_for<MuseQsaMultiCompactPagesK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_segs) * 256, 256),
+      [=](sycl::nd_item<1> it) {
           const int s = static_cast<int>(it.get_group(0));
           const int lid = static_cast<int>(it.get_local_id(0));
           const int32_t *srec = seg_rec_d + static_cast<size_t>(s) * kernels::kSegRec;
@@ -1203,34 +1749,50 @@ kernels::GqaTrainedPrefill MuseKvQsa::decode_plan_multi(int card, sycl::queue &q
           }
 
           const uint32_t *used = page_used + static_cast<size_t>(s) * max_p;
-          if (lid == 0) base_out[0] = 0u;
-          sycl::group_barrier(it.get_group());
-
+          auto grp = it.get_group();
+          uint32_t base = 0u;
           for (int p0 = 0; p0 < n_total_pages; p0 += 256) {
             const int p = p0 + lid;
             const uint32_t flag = (p < n_total_pages && used[p] != 0u) ? 1u : 0u;
-            scan[lid] = flag;
-            sycl::group_barrier(it.get_group());
-            for (int off = 1; off < 256; off <<= 1) {
-              const uint32_t val = (lid >= off) ? (scan[lid] + scan[lid - off]) : scan[lid];
-              sycl::group_barrier(it.get_group());
-              scan[lid] = val;
-              sycl::group_barrier(it.get_group());
-            }
-            const uint32_t chunk_base = base_out[0];
-            if (flag) dst_pages[chunk_base + scan[lid] - 1u] = p;
-            sycl::group_barrier(it.get_group());
-            if (lid == 0) base_out[0] = chunk_base + scan[255];
-            sycl::group_barrier(it.get_group());
+            const uint32_t before = sycl::exclusive_scan_over_group(grp, flag, sycl::plus<uint32_t>());
+            if (flag) dst_pages[base + before] = p;
+            base += sycl::group_broadcast(grp, before + flag, 255);
           }
-          if (lid == 0) plan_counts[s] = static_cast<int32_t>(base_out[0]);
+          if (lid == 0) plan_counts[s] = static_cast<int32_t>(base);
         });
-  });
+
+  if (n_segs > 0) q.parallel_for<MuseQsaPlanSubtilesMultiK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_segs) * 256, 256),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int count = plan_counts[blk];
+        const int32_t *src_pages = plan_pages + static_cast<size_t>(blk) * max_p;
+        uint32_t *dst_sub = plan_subtiles + static_cast<size_t>(blk) * max_p;
+        const int r0 = blk * seg_m;
+        const int rn = sycl::min(r0 + seg_m, cnt);
+        for (int w = lid; w < count; w += 256) {
+          const int pg = src_pages[w];
+          uint32_t work = 0u;
+          for (int r = r0; r < rn; r += 8) {
+            const int re = sycl::min(r + 8, rn);
+            uint16_t bits = 0u;
+            for (int j = r; j < re; ++j) bits |= plan_masks[static_cast<size_t>(j) * max_p + pg];
+            const uint32_t nibble = static_cast<uint32_t>((bits & 0x000fu) != 0u) |
+                                    (static_cast<uint32_t>((bits & 0x00f0u) != 0u) << 1) |
+                                    (static_cast<uint32_t>((bits & 0x0f00u) != 0u) << 2) |
+                                    (static_cast<uint32_t>((bits & 0xf000u) != 0u) << 3);
+            work |= nibble | (nibble << (4 + 4 * ((r - r0) / 8)));
+          }
+          dst_sub[w] = work;
+        }
+      });
 
   kernels::GqaTrainedPrefill plan;
   plan.pages = plan_pages;
   plan.counts = plan_counts;
   plan.masks = plan_masks;
+  plan.subtiles = plan_subtiles;
   plan.pitch = max_p;
   plan.rows_per_group = seg_m;
   return plan;

@@ -47,15 +47,35 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     float *qat_sa,
     sycl::ext::oneapi::bfloat16 *qat_rs,
     int ng_pad,
-    const QatCorrIn &corr = {},           // reduce-scatter wire only; its rs may be qat_rs (same ng_pad)
-    const L2AheadSet *ahead = nullptr);  // from an L2AheadPool; reduce-scatter wire only: prefetched by the items that have no block to exchange
+    const QatCorrIn &corr = {},           // TP1 / TP2 int8 wire / TP4 reduce-scatter wire; its rs must not alias qat_rs
+    const L2AheadSet *ahead = nullptr);   // from an L2AheadPool; TP2 int8 wire / TP4 reduce-scatter wire
 
+// TP1 / TP2-packed bf16-input form of muse_pair_post_norm_rmsnorm_qat (for XEN_MUSE_PF_BF16=1 and XEN_MUSE_DEC_BF16=1).
+sycl::event muse_pair_post_norm_rmsnorm_qat_bf16(
+    sycl::queue &q,
+    const sycl::ext::oneapi::bfloat16 *part,
+    sycl::ext::oneapi::bfloat16 *res,
+    const sycl::ext::oneapi::bfloat16 *post_gain,
+    const sycl::ext::oneapi::bfloat16 *pre_gain,
+    int n,
+    float post_eps,
+    float pre_eps,
+    int rows,
+    bool pre_centered,
+    sycl::ext::oneapi::bfloat16 *xn_out,
+    int8_t *qat_aq,
+    float *qat_sa,
+    sycl::ext::oneapi::bfloat16 *qat_rs,
+    int ng_pad,
+    const PairRowsWire *wire = nullptr,
+    int parity = 0,
+    const L2AheadSet *ahead = nullptr);
 
-// ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
+// ---- TP2/TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
 // A row "blob" = n int8 codes (+127 bias) then n/32 bf16 scales: exactly the int8-g32 wire's payload, row-contiguous.
 constexpr size_t muse_lane_stride(int n) { return static_cast<size_t>(n) + static_cast<size_t>(n / 32) * 2; }
-// part (fp32 [rows][n]) -> blob rows (same quantisation as the in-kernel int8 wire). dep: an earlier event the stores must follow.
-sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep);
+// part (fp32 or bf16 [rows][n]) -> blob rows (same quantisation as the in-kernel int8 wire). dep: an earlier event the stores must follow.
+sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep, const QatCorrIn &corr = {});
 sycl::event muse_lane_quant(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *part, int rows, int n, uint8_t *blob, const sycl::event *dep);
 // pair = deq(own) + deq(peer) (fp32), re-quantised into out (hop 2's payload).
 sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_t *own, const uint8_t *peer, uint8_t *out, const sycl::event *dep);
@@ -90,5 +110,8 @@ sycl::event muse_rs_post_norm_rmsnorm_qat(
 // 32 columns (the slots of the same PairWire, left empty again). Every card writes the same out bits.
 sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out,
                                 const L2AheadSet *ahead = nullptr);  // from an L2AheadPool: prefetched by 64 items of its own
+// TP2 packed 16x416 7-line int8 mailbox reduce for the drafter (112 lines/row vs 208 bf16 / 130 i8-26x256).
+sycl::event muse_pair_reduce_tp2_pack(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, sycl::ext::oneapi::bfloat16 *out,
+                                      const L2AheadSet *ahead = nullptr);
 
 }  // namespace xenithium::kernels

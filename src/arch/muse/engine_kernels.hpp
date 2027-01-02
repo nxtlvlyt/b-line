@@ -83,6 +83,13 @@ void qk_prep_i8(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *
                 const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
                 const int32_t *page_table = nullptr);
 
+
+struct CorrIn {
+  const bf16 *rs = nullptr;
+  const bf16 *corr = nullptr;
+  int ng = 0, ng_pad = 0, ld = 0;
+};
+
 // Same prep with an int4 KV cache (QsaKv::i4 of gqa_fa): randomized Hadamard rotation (1/sqrt(128)) * H_128 * diag(s)
 // on Q, K, and V, then per-64-dim asymmetric int4 [0..15] packed uint8 [pages][kv_heads][64][64] + packed (bf16 s, bf16 z)
 // uint32 [pages][kv_heads][64][2]. 72 B / token-head (4.5 bits/elem). head_dim must be 128.
@@ -93,7 +100,7 @@ void qk_prep_i4(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 int ld_q = 0, int ld_k = 0, int ld_v = 0,
                 int slot_id = 0, int slot_pages = 0,
                 const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
-                const int32_t *page_table = nullptr);
+                const int32_t *page_table = nullptr, const CorrIn &corr = {});
 void qk_prep_i4(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, uint8_t *kcache, uint8_t *vcache,
                 uint32_t *kscale, uint32_t *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
                 float qk_scale, float eps, bool rope, int ring_pages,
@@ -127,7 +134,7 @@ void kv_compact_i8_layers(sycl::queue &q, const KvCompactLayer *tab, int layers,
 // XEN_MUSE_FAST_HELPERS=1: the ESIMD forms of qk_prep_i4, the unrotating gate and swiglu (off by default)
 bool fast_helpers();
 // The fast gate into row sums of its own (rs_bf16 may be a buffer the matmul before it still needs).
-void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs_bf16);
+void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, bf16 *rs_bf16, const CorrIn &corr = {});
 
 // The gated output: attn[i] = bf16(bf16(attn[i]) * bf16(sigmoid(bf16(gate[i])))) (the gqa merge's rounding points, the
 // gate from the separate gate_proj fp32 output).
@@ -160,7 +167,7 @@ void swiglu_qat_prequant(sycl::queue &q, const bf16 *gu, int inter, int rows, in
 // s8 x s4 product only; g, u += sum_i rs_in[r][i] corr[i][col] (fp32, i ascending over ng_in_pad), rs_in [rows][ng_in_pad],
 // corr [ng_in_pad][2 inter] (onednn_qat_g256_repack's). rs_in must not alias rs_bf16.
 void swiglu_qat_prequant_corr(sycl::queue &q, const float *gu, int inter, int rows, const bf16 *rs_in, int ng_in_pad, const bf16 *corr,
-                              int8_t *aq, float *sa, bf16 *rs_bf16);
+                              int8_t *aq, float *sa, bf16 *rs_bf16, int ng_in = 0);
 
 // dst[i] = float(src[i]): the two-card sum's bf16 output back to fp32 for post_norm_add (TP2).
 void bf16_to_f32(sycl::queue &q, const bf16 *src, float *dst, size_t n);

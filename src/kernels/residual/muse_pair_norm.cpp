@@ -246,6 +246,22 @@ template <class T> struct MuseLaneQuantK;
 struct MuseLaneRequantK;
 struct MuseLaneWaitK;
 
+inline void add_corr_256(esimd::simd<float, kGroupCols> &v, const bf16 *c_rs, const bf16 *c_w, int row, int c0, int c_ng, int c_pad, int c_ld) SYCL_ESIMD_FUNCTION {
+  const bf16 *rr = c_rs + static_cast<size_t>(row) * static_cast<size_t>(c_pad);
+#pragma unroll 1
+  for (int i0 = 0; i0 < c_ng; i0 += 16) {
+    const esimd::simd<float, 16> xv = esimd::simd<bf16, 16>(esimd::block_load<bf16, 16>(rr + i0));
+    const int lim = (c_ng - i0) < 16 ? (c_ng - i0) : 16;
+#pragma unroll 1
+    for (int k = 0; k < lim; ++k) {
+      const bf16 *cr = c_w + static_cast<size_t>(i0 + k) * static_cast<size_t>(c_ld) + static_cast<size_t>(c0);
+      const float xk = xv[k];
+      v.template select<128, 1>(0) += esimd::simd<float, 128>(esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(cr))) * xk;
+      v.template select<128, 1>(128) += esimd::simd<float, 128>(esimd::simd<bf16, 128>(esimd::block_load<bf16, 128>(cr + 128))) * xk;
+    }
+  }
+}
+
 inline float slm_sum_groups(uint32_t bank_off, int ng) SYCL_ESIMD_FUNCTION {
   esimd::simd<float, 32> s0 = esimd::slm_block_load<float, 32>(bank_off);
   const esimd::simd<int, 32> idx0(0, 1);
@@ -285,7 +301,7 @@ sycl::event launch_fused(
     const L2AheadSet *ahead = nullptr) {
   const bf16 *const c_rs = cin.rs, *const c_w = cin.corr;
   const int c_ng = cin.ng, c_pad = cin.ng_pad, c_ld = cin.ld;
-  constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4 && WIRE_MODE != 5);
+  constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4 && WIRE_MODE != 5 && WIRE_MODE != 7);
   const int ng = n / kGroupCols;
   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
   uint32_t *const wire_peer = (kHasWire && !QUAD) ? wire->peer_inbox : nullptr;
@@ -302,18 +318,24 @@ sycl::event launch_fused(
   const size_t at0 = kHasWire ? static_cast<size_t>(parity & 1) * static_cast<size_t>(wire->rows_max) : 0ull;
   const int wire_n_max = kHasWire ? wire->n_max : 0;
 
-  // XEN_MUSE_FAST_HELPERS=1: the QAT scales and row sums of a row go through SLM and one item writes them in blocks (a 4- and a 2-byte store per item into
-  // shared lines cost about 1 us per launch). The same values.
-  static const bool gather_on = [] { const char *e = std::getenv("XEN_MUSE_FAST_HELPERS"); return e && std::string(e) == "1"; }();
+  // XEN_MUSE_FAST_HELPERS: the QAT scales and row sums of a row go through SLM and one item writes them in blocks (on by default; =0 disables).
+  static const bool gather_on = [] { const char *e = std::getenv("XEN_MUSE_FAST_HELPERS"); return !e || std::string(e) != "0"; }();
   const bool gather = gather_on && ng >= 16 && ng <= 32 && ng_pad == 32;
+  const size_t n_groups = static_cast<size_t>(rows) + ((WIRE_MODE == 3 && !QUAD && ahead != nullptr) ? 1u : 0u);
   return q.parallel_for<MusePairNormQatK<WIRE_MODE, DO_QAT, WRITE_XN, QUAD>>(
-      sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(ng), static_cast<size_t>(ng)),
+      sycl::nd_range<1>(n_groups * static_cast<size_t>(ng), static_cast<size_t>(ng)),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         // Two disjoint 256-byte SLM banks (bank 0 = ss1, bank 1 = ss2) eliminate any cross-barrier overwrite hazard.
-        constexpr uint32_t kSumBank = 2u * kSlmBankBytes + (WIRE_MODE == 6 ? kRsBlocks * kRsCols * 2u : 0u);  // the QAT row sums (gather)
+        constexpr uint32_t kSumBank = 2u * kSlmBankBytes + ((WIRE_MODE == 6 || WIRE_MODE == 8 || WIRE_MODE == 9) ? kRsBlocks * kRsCols * 2u : 0u);  // the QAT row sums (gather)
         esimd::slm_init<kSumBank + kSlmBankBytes>();
         const int row = static_cast<int>(it.get_group(0));
         const int g = static_cast<int>(it.get_local_id(0));
+        if constexpr (WIRE_MODE == 3 && !QUAD) {
+          if (row == rows) {
+            l2_ahead(ahead, g, ng);
+            return;
+          }
+        }
         const int c0 = g * kGroupCols;
         const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(n);
         const size_t base = row_off + static_cast<size_t>(c0);
@@ -322,7 +344,40 @@ sycl::event launch_fused(
         esimd::simd<bf16, kGroupCols> o_bf16;
         esimd::simd<float, kChunk> ss1_v(0.0f);
 
-        if constexpr (WIRE_MODE == 6) {
+        if constexpr (WIRE_MODE == 8 || WIRE_MODE == 9) {
+          // TP2 packed 16x416-col 7-line int8 mailbox exchange: 112 lines/row (vs 130) and 16 round-trips (vs 52).
+          // WIRE_MODE == 8 reads fp32 partials; WIRE_MODE == 9 reads bf16 partials directly from onednn_qat_g256_gemm_b16.
+          if (ahead && g >= kRsBlocks) l2_ahead(ahead, row * (ng - kRsBlocks) + g - kRsBlocks, rows * (ng - kRsBlocks));
+          if (g < kRsBlocks) {
+            const size_t at = (at0 + static_cast<size_t>(row)) * static_cast<size_t>(wire_n_max) + static_cast<size_t>(g) * kRsWords;
+            esimd::simd<float, kRsCols> v;
+            if constexpr (WIRE_MODE == 9) {
+              const bf16 *src = reinterpret_cast<const bf16 *>(part) + row_off + static_cast<size_t>(g) * kRsCols;
+#pragma unroll
+              for (int ch = 0; ch < 6; ++ch) v.template select<64, 1>(ch * 64) = esimd::simd<bf16, 64>(esimd::block_load<bf16, 64>(src + ch * 64));
+              v.template select<32, 1>(384) = esimd::simd<bf16, 32>(esimd::block_load<bf16, 32>(src + 384));
+            } else {
+              const float *src = part + row_off + static_cast<size_t>(g) * kRsCols;
+#pragma unroll
+              for (int ch = 0; ch < 6; ++ch) v.template select<64, 1>(ch * 64) = esimd::block_load<float, 64>(src + ch * 64);
+              v.template select<32, 1>(384) = esimd::block_load<float, 32>(src + 384);
+            }
+            const esimd::simd<uint32_t, kRsWords> mw = rs_pack(v);
+            rs_store(wire_peer + at, mw);
+            const esimd::simd<uint32_t, kRsWords> pw = rs_take(wire_inbox + at, wait_cycles, wire_error, spin_backoff);
+            v = rs_unpack(mw) + rs_unpack(pw);
+            esimd::simd<bf16, kRsCols> ob = v;
+            const esimd::simd<float, kRsCols> of = ob;
+            esimd::simd<float, kRsCols> s2 = of * of;
+#pragma unroll
+            for (int ch = 0; ch < 6; ++ch) {
+              ss1_v += s2.template select<64, 1>(ch * 64);
+              esimd::slm_block_store<bf16, 64>(2u * kSlmBankBytes + static_cast<uint32_t>(g * kRsCols + ch * 64) * 2u, ob.template select<64, 1>(ch * 64));
+            }
+            ss1_v.template select<32, 1>(0) += s2.template select<32, 1>(384);
+            esimd::slm_block_store<bf16, 32>(2u * kSlmBankBytes + static_cast<uint32_t>(g * kRsCols + 384) * 2u, ob.template select<32, 1>(384));
+          }
+        } else if constexpr (WIRE_MODE == 6) {
           // reduce-scatter through the mailboxes: the first 16 items exchange a block each, the row passes to the 256-column items in SLM
           if (ahead && g >= kRsBlocks) l2_ahead(ahead, row * (ng - kRsBlocks) + g - kRsBlocks, rows * (ng - kRsBlocks));
           if (g < kRsBlocks) {
@@ -468,6 +523,7 @@ sycl::event launch_fused(
           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
             mine_f.template select<kChunk, 1>(ch * kChunk) = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
           }
+          if (c_rs) add_corr_256(mine_f, c_rs, c_w, row, c0, c_ng, c_pad, c_ld);
           esimd::simd<float, kGroupCols> sum_f =
               i8_exchange_256(mine_f, wire_peer + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff, ahead, row * ng + g, rows * ng);
 #pragma unroll
@@ -523,12 +579,27 @@ sycl::event launch_fused(
             const esimd::simd<float, kChunk> of = esimd::simd<bf16, kChunk>(o_bf16.template select<kChunk, 1>(ch * kChunk));
             ss1_v += of * of;
           }
-        } else {
-          // TP1 (no wire): round fp32 partial -> bf16 (matches post_norm_add_rmsnorm bf16_round).
+        } else if constexpr (WIRE_MODE == 7) {
+          // TP1 bf16 input (no wire, for XEN_MUSE_PF_BF16=1).
+          const bf16 *pb = reinterpret_cast<const bf16 *>(part) + base;
+          o_bf16.template select<128, 1>(0) = esimd::block_load<bf16, 128>(pb);
+          o_bf16.template select<128, 1>(128) = esimd::block_load<bf16, 128>(pb + 128);
 #pragma unroll
           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
-            const esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
-            const esimd::simd<bf16, kChunk> ob = pf;
+            const esimd::simd<float, kChunk> of = esimd::simd<bf16, kChunk>(o_bf16.template select<kChunk, 1>(ch * kChunk));
+            ss1_v += of * of;
+          }
+        } else {
+          // TP1 (no wire): optional QAT corr + round fp32 partial -> bf16 (matches post_norm_add_rmsnorm bf16_round).
+          esimd::simd<float, kGroupCols> mine_f;
+#pragma unroll
+          for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+            mine_f.template select<kChunk, 1>(ch * kChunk) = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
+          }
+          if (c_rs) add_corr_256(mine_f, c_rs, c_w, row, c0, c_ng, c_pad, c_ld);
+#pragma unroll
+          for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+            const esimd::simd<bf16, kChunk> ob = esimd::simd<float, kChunk>(mine_f.template select<kChunk, 1>(ch * kChunk));
             o_bf16.template select<kChunk, 1>(ch * kChunk) = ob;
             const esimd::simd<float, kChunk> of = ob;
             ss1_v += of * of;
@@ -548,7 +619,7 @@ sycl::event launch_fused(
         }
 
         esimd::barrier();
-        if constexpr (WIRE_MODE == 6)
+        if constexpr (WIRE_MODE == 6 || WIRE_MODE == 8 || WIRE_MODE == 9)
           o_bf16 = esimd::slm_block_load<bf16, kGroupCols>(2u * kSlmBankBytes + static_cast<uint32_t>(c0) * 2u);
 
         const float total_ss1 = slm_sum_groups(0u, ng);
@@ -739,9 +810,13 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
     }
     if (!wire->inbox || !wire->peer_inbox || !wire->error || rows > wire->rows_max || n > wire->n_max)
       throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: wire shape/buffer mismatch");
+    static const bool tp2_pack = [] { const char *e = std::getenv("XEN_MUSE_TP2_PACK"); return !e || std::string(e) != "0"; }();
+    if (wire->i8 && tp2_pack && n == kRsBlocks * kRsCols && !corr.rs)
+      return dispatch_out<8, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr, ahead);
     if (wire->i8)
       return dispatch_out<3, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, {}, ahead);
+                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr, ahead);
     if (wire->bf16)
       return dispatch_out<2, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
@@ -749,16 +824,55 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
                                   xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
   }
   return dispatch_out<0, false>(q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, corr, nullptr);
+}
+
+sycl::event muse_pair_post_norm_rmsnorm_qat_bf16(
+    sycl::queue &q,
+    const bf16 *part,
+    bf16 *res,
+    const bf16 *post_gain,
+    const bf16 *pre_gain,
+    int n,
+    float post_eps,
+    float pre_eps,
+    int rows,
+    bool pre_centered,
+    bf16 *xn_out,
+    int8_t *qat_aq,
+    float *qat_sa,
+    bf16 *qat_rs,
+    int ng_pad,
+    const PairRowsWire *wire,
+    int parity,
+    const L2AheadSet *ahead) {
+  if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0 || (n / kGroupCols) > kMaxGroups)
+    throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat_bf16: invalid shape");
+  if (!part || !res || !post_gain || !pre_gain || (!xn_out && !qat_aq))
+    throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat_bf16: null required buffer");
+  if (qat_aq && (!qat_sa || !qat_rs || ng_pad < n / kGroupCols || (reinterpret_cast<uintptr_t>(qat_aq) & 3u) != 0))
+    throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat_bf16: invalid qat scratch");
+  if (wire) {
+    if (wire->split || wire->quad.on() || !wire->i8 || n != kRsBlocks * kRsCols || !wire->inbox || !wire->peer_inbox || !wire->error ||
+        rows > wire->rows_max || n > wire->n_max)
+      throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat_bf16: requires TP2 i8 6656-col PairRowsWire");
+    return dispatch_out<9, false>(q, reinterpret_cast<const float *>(part), wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows,
+                                  pre_centered, xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, {}, ahead);
+  }
+  return dispatch_out<7, false>(q, reinterpret_cast<const float *>(part), nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows,
+                                pre_centered, xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
 }
 
 
 template <class T>
-static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, int n, uint8_t *blob, const sycl::event *dep) {
+static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, int n, uint8_t *blob, const sycl::event *dep,
+                                     const QatCorrIn &corr = {}) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0) throw std::invalid_argument("muse_lane_quant: shape");
   const int ng = n / kGroupCols;
   const size_t stride = muse_lane_stride(n);
   const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
+  const bf16 *const c_rs = corr.rs, *const c_w = corr.corr;
+  const int c_ng = corr.ng, c_pad = corr.ng_pad, c_ld = corr.ld;
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
     // a work-group per row: the row and the column group come without a division (64-bit ones are emulated and were most of this kernel's time)
@@ -769,6 +883,7 @@ static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, in
 #pragma unroll
       for (int ch = 0; ch < kChunksPerGroup; ++ch)
         v.template select<kChunk, 1>(ch * kChunk) = esimd::simd<float, kChunk>(esimd::block_load<T, kChunk>(part + row * static_cast<size_t>(n) + static_cast<size_t>(g) * kGroupCols + static_cast<size_t>(ch) * kChunk));
+      if (c_rs) add_corr_256(v, c_rs, c_w, static_cast<int>(row), g * kGroupCols, c_ng, c_pad, c_ld);
       esimd::simd<uint32_t, kI8CodeWords> codes;
       esimd::simd<uint32_t, kI8SubGroups / 2> sw;
       i8_quant_256(v, codes, sw);
@@ -778,8 +893,12 @@ static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, in
     });
   });
 }
-sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep) { return muse_lane_quant_t(q, part, rows, n, blob, dep); }
-sycl::event muse_lane_quant(sycl::queue &q, const bf16 *part, int rows, int n, uint8_t *blob, const sycl::event *dep) { return muse_lane_quant_t(q, part, rows, n, blob, dep); }
+sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep, const QatCorrIn &corr) {
+  return muse_lane_quant_t<float>(q, part, rows, n, blob, dep, corr);
+}
+sycl::event muse_lane_quant(sycl::queue &q, const bf16 *part, int rows, int n, uint8_t *blob, const sycl::event *dep) {
+  return muse_lane_quant_t<bf16>(q, part, rows, n, blob, dep, {});
+}
 
 sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_t *own, const uint8_t *peer, uint8_t *out, const sycl::event *dep) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0) throw std::invalid_argument("muse_lane_pair_requant: shape");
@@ -970,6 +1089,41 @@ sycl::event muse_pair_reduce_rs(sycl::queue &q, int rows, int n, const float *pa
       for (int k = 1; k < 4; ++k) rs_store(box[card ^ k] + at + hop + g * kRsWords, w);
       v = rs_unpack(w);
     }
+    esimd::simd<bf16, kRsCols> o = v;
+#pragma unroll
+    for (int ch = 0; ch < 6; ++ch) esimd::block_store<bf16, 64>(out + cell + ch * 64, o.template select<64, 1>(ch * 64));
+    esimd::block_store<bf16, 32>(out + cell + 384, o.template select<32, 1>(384));
+  });
+}
+
+struct MusePairReduceTp2PackK;
+sycl::event muse_pair_reduce_tp2_pack(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire, int parity, bf16 *out, const L2AheadSet *ahead) {
+  if (rows < 1 || rows > kPairRows || n != kRsBlocks * kRsCols || wire.quad.on() || !wire.inbox || !wire.peer_inbox || !wire.error)
+    throw std::invalid_argument("muse_pair_reduce_tp2_pack: 1..kPairRows rows of 6656 columns on a direct two-card wire");
+  const size_t at0 = static_cast<size_t>(parity & 1) * kPairRows * static_cast<size_t>(n);
+  uint32_t *const inbox = wire.inbox, *const peer = wire.peer_inbox, *const error = wire.error;
+  const uint64_t wait = wire.wait_cycles;
+  const uint32_t backoff = wire.spin_backoff;
+  constexpr int kAheadItems = 64;
+  const int blocks = rows * kRsBlocks;
+  const int total = blocks + (ahead ? kAheadItems : 0);
+  return q.parallel_for<MusePairReduceTp2PackK>(sycl::nd_range<1>(static_cast<size_t>(total), kRsBlocks), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int id = static_cast<int>(it.get_global_id(0));
+    if (id >= blocks) {
+      l2_ahead(ahead, id - blocks, kAheadItems);
+      return;
+    }
+    const int row = id / kRsBlocks, g = id % kRsBlocks;
+    const size_t at = at0 + static_cast<size_t>(row) * n + static_cast<size_t>(g) * kRsWords;
+    const size_t cell = static_cast<size_t>(row) * n + static_cast<size_t>(g) * kRsCols;
+    esimd::simd<float, kRsCols> v;
+#pragma unroll
+    for (int ch = 0; ch < 6; ++ch) v.template select<64, 1>(ch * 64) = esimd::block_load<float, 64>(part + cell + ch * 64);
+    v.template select<32, 1>(384) = esimd::block_load<float, 32>(part + cell + 384);
+    const esimd::simd<uint32_t, kRsWords> mw = rs_pack(v);
+    rs_store(peer + at, mw);
+    const esimd::simd<uint32_t, kRsWords> pw = rs_take(inbox + at, wait, error, backoff);
+    v = rs_unpack(mw) + rs_unpack(pw);
     esimd::simd<bf16, kRsCols> o = v;
 #pragma unroll
     for (int ch = 0; ch < 6; ++ch) esimd::block_store<bf16, 64>(out + cell + ch * 64, o.template select<64, 1>(ch * 64));

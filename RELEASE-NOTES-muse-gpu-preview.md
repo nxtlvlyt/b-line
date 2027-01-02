@@ -15,14 +15,7 @@ B-Line is our modified fork of Niluthon's Xenithium. This is the **GPU preview f
 scripts/build-muse-gpu.sh                      # standalone SYCL forward; see docs/muse-gpu-preview.md for the server
 build/xenithium-muse-gpu --model <muse-text-w4g32 pack> --prompt "..."
 ```
-Full commands, flags, numbers and limits: `docs/muse-gpu-preview.md`. The pack (`muse-text-w4g32`, 16.11 GB) is staged on octo and **not yet on Hugging Face**.
-
-## Not in this preview, and next steps
-
-- **1 card only** (no TP2); **bf16 KV only** — int8 KV and 1M context come next (int8 KV 7 GB fits; bf16 1M is tight on 32 GB). Tool parser, vision, DFlash-2 drafter, MTP: later.
-- w4g32 is a plain RTN pack (no calibration): "The capital of…" answers "Italy" — the pack's own output, identical on CPU and GPU. Head-to-head: KL 0.0267 vs official INT4 0.0352 (as run W4A16), task accuracy 57 % vs 22 % → W4-g32 is the ship pick; IQ4_XS is closer to BF16 but needs a new dense kernel; the official INT4 pack needs a gs=256 layout.
-- Raw needle: 853 tokens PASS; 5,533-token raw prompt FAILS (format drift / uncalibrated pack without chat template) — chat-template needles and cage bars not run.
-- The pack is not on HF yet; the GPU preview ships with it staged locally.
+Full commands, flags, numbers and limits: `docs/muse-gpu-preview.md`.
 
 ## Credits and licences
 

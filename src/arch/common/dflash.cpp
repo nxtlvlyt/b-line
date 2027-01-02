@@ -398,7 +398,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.feat_step = static_cast<bf16 *>(dev((R + k::kStepRows16) * fcols_ * 2));
     cd.feat_save = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_pf = static_cast<bf16 *>(dev(static_cast<size_t>(opt.prefill_rows) * fcols_ * 2));
-    for (bf16 **pp : {&cd.t, &cd.tn, &cd.res, &cd.xn, &cd.xc, &cd.mix, &cd.mlp, &cd.hout}) *pp = static_cast<bf16 *>(dev(R * H * 2));
+    for (bf16 **pp : {&cd.t, &cd.tn, &cd.res, &cd.xn, &cd.xc, &cd.mix, &cd.mlp}) *pp = static_cast<bf16 *>(dev(R * H * 2));
+    // Single-segment DFlash-2 skips anchor row 0 and launches lm_gemm / dense_gemm from row 1 with (rb - 1) rows.
+    // An INT4 head with zero points splits 15 rows into 8 + 7 and runs the 8-row kernel on rows 9..16 (and dense_gemm
+    // pads 9..16 rows to 16), reaching row R; keep one spare zeroed row in hout, logits, and hp.
+    cd.hout = static_cast<bf16 *>(dev((R + 1) * H * 2));
     cd.part = static_cast<float *>(dev(R * H * 4));
     cd.dyn = static_cast<float *>(dev(R * std::max(proj_n, 16) * 4));
     cd.yq = static_cast<float *>(dev(R * hq_ * D * 4));
@@ -413,8 +417,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.silu = static_cast<float *>(dev(static_cast<size_t>(k::kSiluTabSize) * 4));
     k::swiglu_table(q, cd.silu);
     cd.h = static_cast<bf16 *>(dev(R * ipc_ * 2));
-    cd.logits = static_cast<float *>(dev(R * vpc * 4));
-    cd.hp = static_cast<float *>(dev(R * std::max(cfg_.sel_rank, 16) * 4));
+    cd.logits = static_cast<float *>(dev((R + 1) * vpc * 4));
+    cd.hp = static_cast<float *>(dev((R + 1) * std::max(cfg_.sel_rank, 16) * 4));
     cd.topk_scratch = dev(k::df_topk_scratch_bytes(vpc));
     cd.keys = static_cast<uint64_t *>(dev(R * k::kDfTopK * 8));
     cd.rec = static_cast<int32_t *>(dev(k::kMaxSegs * k::kSegRec * 4));
@@ -428,7 +432,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memcpy(cd.cos, cs.data(), cs.size() * 2);
     q.memcpy(cd.sin, sn.data(), sn.size() * 2);
     // GEMM inputs past the live rows stay finite: zero every activation once
-    for (bf16 *p : {cd.t, cd.tn, cd.res, cd.xn, cd.xc, cd.mix, cd.mlp, cd.hout}) q.memset(p, 0, R * H * 2);
+    for (bf16 *p : {cd.t, cd.tn, cd.res, cd.xn, cd.xc, cd.mix, cd.mlp}) q.memset(p, 0, R * H * 2);
+    q.memset(cd.hout, 0, (R + 1) * H * 2);
     q.memset(cd.feat_step, 0, (R + k::kStepRows16) * fcols_ * 2);
     q.memset(cd.attn, 0, R * hq_ * D * 2);
     q.memset(cd.h, 0, R * ipc_ * 2);
@@ -920,17 +925,22 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   // row's fp32 partial through the mailboxes; the same bits ((p0 + p1) + (p2 + p3) either way). A card writes its rows
   // into its peers' `out`: safe by the pass's order, because the next sum into the same buffer completes on a card only
   // after every peer sent the partial of that sum, and a peer's GEMM that makes it is queued behind its readers of `out`.
-  // XEN_DF_AHEAD="x,a,r": KB of the next matrix brought into L2 during an exchange (x, at r GB/s, default 300) and of o during attention (a, at once); default none
-  static const std::array<int, 3> ahead_kb = [] {
+  // XEN_DF_AHEAD="x,a,r": KB of the next matrix brought into L2 during an exchange (x, at r GB/s, default 300) and of o during attention (a, at once).
+  // Defaults to 1024,1024,300 on direct-peer TP2 (saves ~1.6 ms/step on Muse DFlash-2), 0 elsewhere; XEN_DF_AHEAD=0 disables.
+  static const std::pair<bool, std::array<int, 3>> ahead_env = [] {
     std::array<int, 3> v{0, 0, 300};
     const char *e = std::getenv("XEN_DF_AHEAD");
+    if (!e || !*e) return std::make_pair(false, v);
     for (size_t i = 0; e && *e && i < v.size(); ++i) {
       v[i] = std::max(0, std::atoi(e));
       e = std::strchr(e, ',');
       if (e) ++e;
     }
-    return v;
+    return std::make_pair(true, v);
   }();
+  const std::array<int, 3> ahead_kb = ahead_env.first
+      ? ahead_env.second
+      : ((C == 2 && !fab_.host_staged()) ? std::array<int, 3>{1024, 1024, 300} : std::array<int, 3>{0, 0, 300});
   auto ahead_mat = [&](sycl::queue &q, const void *w, size_t bytes, int kb, bool paced) -> const k::L2AheadSet * {
     if (!w || kb <= 0) return nullptr;
     k::L2AheadSet a;
@@ -947,6 +957,11 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     const bool use_own = C == 4 && rows >= own_min;
     if (!use_own && opt_.rs_wire && C == 4 && H == 6656 && !fab_.host_staged() && !cd.wire.quad.hop1_inbox[static_cast<size_t>(cd.wire.quad.card)] && wire_of(cd) == &cd.wire) {
       k::muse_pair_reduce_rs(q, rows, H, cd.part, cd.wire, parity, cd.*out, ahead);
+      return;
+    }
+    static const bool tp2_pack_df = [] { const char *e = std::getenv("XEN_MUSE_TP2_PACK"); return !e || std::string(e) != "0"; }();
+    if (!use_own && tp2_pack_df && C == 2 && H == 6656 && !fab_.host_staged() && !cd.wire.quad.on() && wire_of(cd) == &cd.wire && cd.wire.i8 && cd.wire.inbox && cd.wire.peer_inbox) {
+      k::muse_pair_reduce_tp2_pack(q, rows, H, cd.part, cd.wire, parity, cd.*out, ahead);
       return;
     }
     if (!use_own) {
@@ -1086,13 +1101,20 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     });
   }
   if (rb > 0) {
+    // For single-segment DFlash-2, block row 0 is the already-accepted anchor token and is never read by df_tree/df_select/probs_of.
+    const bool skip_row0 = (ns == 1 && block_rows >= 2 && cfg_.kind != DFlashConfig::Kind::dspine);
+    const int h0 = skip_row0 ? 1 : 0;
+    const int hr = rb - h0;
     for (size_t c = 0; c < C; ++c) {
       Card &cd = cards_[c];
       auto &q = fab_.compute(c);
-      k::rms_norm_plain(q, rb, H, cd.res, cfg_.kind == DFlashConfig::Kind::dspine ? nullptr : cd.mlp, cd.fnorm, eps, cd.hout);
+      k::rms_norm_plain(q, hr, H, cd.res + static_cast<size_t>(h0) * H,
+                        cfg_.kind == DFlashConfig::Kind::dspine ? nullptr : (cd.mlp + static_cast<size_t>(h0) * H),
+                        cd.fnorm, eps, cd.hout + static_cast<size_t>(h0) * H);
       const LmMat &hw = head_w_.empty() ? tgt_.lm[c] : head_w_[c];
-      lm_gemm(q, rb, cd.hout, hw, cd.logits);
-      k::df_topk(q, cd.logits, hw.n, rb, hw.n, static_cast<int>(c) * hw.n, cd.topk_scratch, C > 1 ? &cd.tw : nullptr, cd.keys);
+      lm_gemm(q, hr, cd.hout + static_cast<size_t>(h0) * H, hw, cd.logits + static_cast<size_t>(h0) * hw.n);
+      k::df_topk(q, cd.logits + static_cast<size_t>(h0) * hw.n, hw.n, hr, hw.n, static_cast<int>(c) * hw.n, cd.topk_scratch,
+                 C > 1 ? &cd.tw : nullptr, cd.keys + static_cast<size_t>(h0) * k::kDfTopK);
     }
     // card 0 selects only after both cards' merges are queued: a device-to-host copy can block the submitting thread
     // until its queue drains, and card 0's merge waits on card 1's list (a 1 s mailbox timeout per pass)
@@ -1108,7 +1130,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       else
         k::ds_select(q, ns, block_rows, cd.keys, cd.bpacked, cd.tsv, cd.tg, cd.bbias, tail, sub_k_, sub_s0_, cd.drafts, cd.noise);
     } else {
-      k::dense_gemm(q, rb, cd.hout, cd.sel, cd.hp);
+      k::dense_gemm(q, hr, cd.hout + static_cast<size_t>(h0) * H, cd.sel, cd.hp + static_cast<size_t>(h0) * cfg_.sel_rank);
       q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
       const int vmap_n = static_cast<int>(vocab_map_h_.size());
       if (tree > 0)  // the best-first tree (its words in the drafts' buffers)

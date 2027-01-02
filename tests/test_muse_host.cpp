@@ -324,12 +324,12 @@ void test_muse_v152_ux_policies() {
     const auto p_tp4 = resolve_muse_tp2_row_policy(4, true, "1");
     CHECK(!p_tp4.row_split && !p_tp4.conflict, "TP4 always uses weight split");
     CHECK(muse_kv_host_env_on("1") && !muse_kv_host_env_on("0") && !muse_kv_host_env_on(nullptr), "muse_kv_host_env_on helper");
-    CHECK(muse_pf_kv_stage_on("1", true, true, false), "PF_KV_STAGE=1 with host KV, int8 KV, weight split -> on");
+    CHECK(muse_pf_kv_stage_on("1", true, true, false), "PF_KV_STAGE=1 with host KV, quantized KV, weight split -> on");
     CHECK(!muse_pf_kv_stage_on(nullptr, true, true, false) && !muse_pf_kv_stage_on("0", true, true, false) &&
               !muse_pf_kv_stage_on("", true, true, false),
           "PF_KV_STAGE unset / 0 / empty -> off");
     CHECK(!muse_pf_kv_stage_on("1", false, true, false), "PF_KV_STAGE needs XEN_MUSE_KV_HOST=1");
-    CHECK(!muse_pf_kv_stage_on("1", true, false, false), "PF_KV_STAGE needs --kv int8");
+    CHECK(!muse_pf_kv_stage_on("1", true, false, false), "PF_KV_STAGE needs quantized KV");
     CHECK(!muse_pf_kv_stage_on("1", true, true, true), "PF_KV_STAGE is off with the TP2 row split");
     CHECK(muse_prefill_tail_needed(false, 2048, 2048), "a prompt's last call: the lane with the sampled row runs the whole last layer");
     CHECK(!muse_prefill_tail_needed(false, 1344, 2048), "a prompt's last call: the lanes before it stop at their K / V");

@@ -91,9 +91,9 @@ sycl::event df_mean_cols(sycl::queue &q, int rows, const df_bf16 *src, int strea
 }
 
 // ---- conv -----------------------------------------------------------------------------------------
-// XEN_DF_FAST=1: the ESIMD forms of df_conv, df_topk and df_tree (off by default)
+// XEN_DF_FAST: the ESIMD forms of df_conv, df_topk and df_tree (on by default; XEN_DF_FAST=0 disables)
 static bool df_fast() {
-  static const bool v = [] { const char *e = std::getenv("XEN_DF_FAST"); return e && std::string(e) == "1"; }();
+  static const bool v = [] { const char *e = std::getenv("XEN_DF_FAST"); return !e || std::string(e) != "0"; }();
   return v;
 }
 
@@ -664,7 +664,9 @@ sycl::event topk_merge_lists(sycl::queue &q, int rows, const uint64_t *a0, const
 // XEN_DF_FAST=1: steps 1 and 2 of df_topk as one launch, the same keys. A work-group per row, 64 items with n / 64 columns each. The 16th best of the items'
 // maxima bounds the row's 16th best key from below (16 items hold a key at least as good), so an item takes out only its keys down to that bound (few, never
 // more than 16); a key's place is the number of better ones. A column's key in 32 bits: ordered bf16 | 0xffff - column (n <= 57,344).
-constexpr int kFastTopkItems = 64, kFastTopkCols = 896;
+constexpr int kFastTopkItems = 64, kFastTopkCols = 896, kFastTopkMaxSlice = 57344;
+class DfTopkFastSlices;
+class DfTopkMergeSlices;
 static sycl::event topk_fast(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, uint64_t *rk) {
   namespace esimd = sycl::ext::intel::esimd;
   constexpr int NI = kFastTopkItems, NC = kFastTopkCols;
@@ -735,6 +737,98 @@ static sycl::event topk_fast(sycl::queue &q, const float *logits, int ld, int ro
   });
 }
 
+// Multi-slice ESIMD topk_fast for wide vocabularies (TP2 n=101024 -> 2 slices of 50512, TP1 n=202048 -> 4 slices of 50512).
+static sycl::event topk_fast_sliced(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, int slices, int sw, uint64_t *ck) {
+  namespace esimd = sycl::ext::intel::esimd;
+  constexpr int NI = kFastTopkItems, NC = kFastTopkCols;
+  const int per = (((sw + NI - 1) / NI) + 63) & ~63;
+  return q.parallel_for<DfTopkFastSlices>(sycl::nd_range<1>(static_cast<size_t>(rows) * slices * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<(NI + NI * kDfTopK) * 4>();
+    const int grp = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    const int r = grp / slices, sl = grp % slices;
+    const int s0 = sl * sw;
+    const int sn = s0 + sw < n ? sw : (n - s0);
+    const int c0 = i * per, c1 = c0 + per < sn ? c0 + per : sn;
+    const float *row = logits + static_cast<size_t>(r) * ld + s0;
+    esimd::simd<uint32_t, NC> key(0u);
+    const esimd::simd<uint32_t, 64> lane(0, 1);
+#pragma unroll 1
+    for (int c = c0; c < c1; c += 64) {
+      esimd::simd<float, 64> f(0.f);
+      if (c + 64 <= sn) f = esimd::block_load<float, 64>(row + c);
+      else
+        for (int k = 0; k < 64 && c + k < sn; k += 16) {
+          const esimd::simd<float, 16> t = esimd::block_load<float, 16>(row + c + k);
+          f.template select<16, 1>(k) = t;
+        }
+      esimd::simd<bf16, 64> h = f;
+      esimd::simd<uint32_t, 64> b = h.template bit_cast_view<uint16_t>();
+      const esimd::simd_mask<64> nan = (b & 0x7fffu) > 0x7f80u;
+      b.merge(0u, b == 0x8000u);
+      esimd::simd<uint32_t, 64> o = b | 0x8000u;
+      o.merge(~b & 0xffffu, (b & 0x8000u) != 0u);
+      o.merge(0u, nan);
+      o = (o << 16) | (0xffffu - (lane + static_cast<uint32_t>(c)));
+      o.merge(0u, lane + static_cast<uint32_t>(c) >= static_cast<uint32_t>(c1));
+      key.template select<64, 1>(c - c0) = o;
+    }
+    uint32_t best = esimd::hmax<uint32_t>(key);
+    esimd::slm_block_store<uint32_t, 1>(static_cast<uint32_t>(i) * 4u, esimd::simd<uint32_t, 1>(best));
+    esimd::barrier();
+    uint32_t bound;
+    {
+      esimd::simd<uint32_t, NI> mx = esimd::slm_block_load<uint32_t, NI>(0);
+#pragma unroll 1
+      for (int k = 0; k < kDfTopK - 1; ++k) mx.merge(0u, mx == esimd::hmax<uint32_t>(mx));
+      bound = esimd::hmax<uint32_t>(mx);
+    }
+    esimd::simd<uint32_t, kDfTopK> mine(0u);
+    int cnt = 0;
+#pragma unroll 1
+    while (cnt < kDfTopK && best != 0u && best >= bound) {
+      mine.template select<1, 1>(cnt) = best;
+      ++cnt;
+      key.merge(0u, key == best);
+      best = esimd::hmax<uint32_t>(key);
+    }
+    esimd::slm_block_store<uint32_t, kDfTopK>(static_cast<uint32_t>(NI + i * kDfTopK) * 4u, mine);
+    esimd::barrier();
+    if (cnt == 0) return;
+    esimd::simd<uint32_t, NI * kDfTopK> all(0u);
+#pragma unroll
+    for (int k = 0; k < NI * kDfTopK; k += 64) all.template select<64, 1>(k) = esimd::slm_block_load<uint32_t, 64>(static_cast<uint32_t>(NI + k) * 4u);
+#pragma unroll 1
+    for (int k = 0; k < cnt; ++k) {
+      const uint32_t v = mine[k];
+      esimd::simd<uint16_t, NI * kDfTopK> gt(0);
+      gt.merge(1, all > v);
+      const uint32_t place = esimd::reduce<uint32_t>(gt, std::plus<>());
+      if (place >= kDfTopK) break;
+      esimd::simd<uint32_t, 2> w;
+      w[0] = 0xFFFFFFFEu - (static_cast<uint32_t>(col_base + s0) + 0xffffu - (v & 0xffffu)), w[1] = v >> 16;
+      esimd::block_store<uint32_t, 2>(reinterpret_cast<uint32_t *>(ck + (static_cast<size_t>(r) * slices + sl) * kDfTopK + place), w);
+    }
+  });
+}
+
+static sycl::event topk_merge_slices(sycl::queue &q, int rows, int slices, const uint64_t *ck, uint64_t *dst) {
+  return q.parallel_for<DfTopkMergeSlices>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) {
+    const int r = static_cast<int>(id[0]);
+    const uint64_t *base = ck + static_cast<size_t>(r) * slices * kDfTopK;
+    int idx[8] = {};
+    for (int i = 0; i < kDfTopK; ++i) {
+      uint64_t best = 0ull;
+      int bs = 0;
+      for (int s = 0; s < slices; ++s) {
+        const uint64_t v = base[static_cast<size_t>(s) * kDfTopK + idx[s]];
+        if (v > best) best = v, bs = s;
+      }
+      dst[static_cast<size_t>(r) * kDfTopK + i] = best;
+      ++idx[bs];
+    }
+  });
+}
+
 sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const DfTopkWire *wire, uint64_t *keys) {
   if (rows < 1 || rows > kMaxRows || n < kDfTopK || ld < n) throw std::invalid_argument("df_topk: shape");
   const int chunks = (n + kTopkChunk - 1) / kTopkChunk;
@@ -742,8 +836,19 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
   auto *ck = static_cast<uint64_t *>(scratch);                                // [rows][chunks][16]
   uint64_t *rk = ck + static_cast<size_t>(kMaxRows) * chunks * kDfTopK;       // [rows][16] this card's best
   const int fast_per = (((n + kFastTopkItems - 1) / kFastTopkItems) + 63) & ~63;
-  if (df_fast() && (n % 16) == 0 && n >= kFastTopkItems * kDfTopK && fast_per <= kFastTopkCols) topk_fast(q, logits, ld, rows, n, col_base, rk);
-  else {
+  const int fast_slices = (n + kFastTopkMaxSlice - 1) / kFastTopkMaxSlice;
+  const int fast_sw = fast_slices > 1 ? (((n + fast_slices - 1) / fast_slices + 15) & ~15) : n;
+  const int fast_sw_per = (((fast_sw + kFastTopkItems - 1) / kFastTopkItems) + 63) & ~63;
+  const bool use_fast_1 = df_fast() && (n % 16) == 0 && n >= kFastTopkItems * kDfTopK && fast_per <= kFastTopkCols;
+  const bool use_fast_ms = !use_fast_1 && df_fast() && (n % 16) == 0 && fast_slices >= 2 && fast_slices <= 8 && fast_slices <= chunks &&
+                           fast_sw <= kFastTopkMaxSlice && fast_sw_per <= kFastTopkCols && (n - (fast_slices - 1) * fast_sw) >= kFastTopkItems * kDfTopK;
+  if (use_fast_1) {
+    topk_fast(q, logits, ld, rows, n, col_base, rk);
+  } else if (use_fast_ms) {
+    topk_fast_sliced(q, logits, ld, rows, n, col_base, fast_slices, fast_sw, ck);
+    if (!wire) return topk_merge_slices(q, rows, fast_slices, ck, keys);
+    topk_merge_slices(q, rows, fast_slices, ck, rk);
+  } else {
   // 1: per (row, chunk) the 16 best keys
   q.parallel_for<DfTopkChunks>(sycl::nd_range<1>(static_cast<size_t>(rows) * chunks * kTopkItems, kTopkItems), [=](sycl::nd_item<1> it) {
     const int g = static_cast<int>(it.get_group(0)), r = g / chunks, ch = g % chunks, lid = static_cast<int>(it.get_local_id(0));

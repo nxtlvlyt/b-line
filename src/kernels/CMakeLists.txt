@@ -7,7 +7,7 @@
 # the threads per EU, which slows a kernel that does not spill.
 
 xenithium_kernel_family(gemm
-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
+  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp qat_g256_rows.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention

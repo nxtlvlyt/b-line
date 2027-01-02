@@ -72,6 +72,16 @@ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8
                                  const sycl::ext::oneapi::bfloat16 *rs_bf16, const uint8_t *w_ba_s4,
                                  const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
                                  float *out, int ldc, bool with_corr = true);
+// Native 128-GRF ESIMD XMX decode form for m <= 32: single-launch fused main + corr directly on w_ba_s4.
+sycl::event esimd_qat_g256_rows(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa,
+                                const sycl::ext::oneapi::bfloat16 *rs_bf16, const uint8_t *w_ba_s4,
+                                const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
+                                float *out, int ldc, bool with_corr = true);
+// Fused decode gate|up QAT g256 GEMM + SwiGLU + QAT g256 int8 prequant for m <= 16 (zero gu_f DRAM traffic).
+sycl::event esimd_qat_g256_glu_qat(sycl::queue &q, int m, int inter, int k, const int8_t *aq, const float *sa,
+                                   const sycl::ext::oneapi::bfloat16 *rs_bf16, const uint8_t *w_ba_s4,
+                                   const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
+                                   int8_t *aq_out, float *sa_out, sycl::ext::oneapi::bfloat16 *rs_out);
 void onednn_qat_g256_prof_dump();
 
 // onednn_qat_g256_gemm with a bf16 output: the correction is written first (rounded), the main matmul adds onto it in fp32 and rounds once.
